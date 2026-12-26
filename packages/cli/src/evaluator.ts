@@ -48,6 +48,7 @@ import { READ_SETTINGS } from "./git.ts";
 import { INCIDENT_FIELDS, type IncidentFieldId, type IncidentFields } from "./incident.ts";
 import type { IssueSections } from "./issue.ts";
 import type { LeftoverSweep } from "./leftover-processes.ts";
+import { testKeysOf } from "./llm-keys.ts";
 import {
   type ProblemReport,
   parseReports,
@@ -836,6 +837,8 @@ export type EvaluatorPromptInput = {
   readonly gate: Pick<GateResult, "skippedStages" | "observed" | "rewrites" | "baseRewrites">;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
+  /** テスト用の LLM の鍵（llm-keys.ts。#460）を検証ゲートのコマンドに渡し、評価役には渡していないか */
+  readonly testKeysWithheld?: boolean;
   /** ①② で現在の動作の記録と違った入力の id。なければ空 */
   readonly baselineIds?: readonly string[];
   /** ①② で変わった E2E のテストのファイル（設定の e2e.tests の中）。なければ空 */
@@ -942,6 +945,10 @@ function gateStatusSection(gate: EvaluatorPromptInput["gate"], baselineChanged: 
   return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}${rewritesNote(gate.rewrites, gate.baseRewrites ?? null)}\nworktree には、作業役と検証の段が作った、管理外のファイルと無視されるファイル（ビルドの出力・キャッシュなど）が残っています。コミットには入らないので、合格の根拠にしないでください。\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
 }
 
+/** 評価役が動かし直したテストが、鍵がないだけで落ちたのを、変更のせいにさせない（docs/decisions.md「#460」） */
+const TEST_KEYS_NOTE =
+  "\n検証ゲートのコマンドには、テスト用の LLM の API の鍵を渡しました。あなたの環境にはその鍵がありません。テストのコマンドを動かし直して、鍵がないために落ちるか飛ばされたときは、変更のせいにせず、検証ゲートの記録で判定してください。落ちた理由が鍵だけだと、出力とコードの両方で確かめたときに限ります。変更が鍵の有無で分かれる処理を足した・変えたなら、鍵があるときに完了条件を本当に確かめているかをコードで読んでください。読んでも分からなければ、合格の根拠にしないでください。";
+
 /**
  * 評価役へのプロンプト。指示はこの関数が書く文だけで、Issue の中身は JSON の文字列として、
  * 差分はフェンスで囲んで埋め込む。作業役の会話や最後の応答は入れない。
@@ -1040,7 +1047,7 @@ ${
     : `${e2eStep}. 下の「検証ゲートの結果」の「E2E のテストの変更」（${e2eList}）は、E2E のテストの置き場所の中の、作業役が変えたファイルです。1 つずつ差分を読み、Issue の求める仕様の変化に沿った変更かを判定して e2eTestChanges に書く。追加したファイルは、Issue の求める振る舞いを確かめるもので、ほかのテストの動き方（共有の設定・fixture・前準備）を変えたりテストを飛ばしたりしないなら true。書き換え・削除は、Issue の求める仕様の変化に合わせて期待値を直す・事例を足す範囲なら true。Issue から読み取れない期待値の変更、確かめることを減らす変更（アサーションや事例を消す・緩める、skip を足す）、期待値をいまの出力に合わせただけで Issue の求める振る舞いと食い違うものは intended を false にする。1 つでも false なら不合格になる
 `
 }${reproductionText}${linkText}
-${gateStatusSection(input.gate, baselineIds.length > 0)}
+${gateStatusSection(input.gate, baselineIds.length > 0)}${input.testKeysWithheld === true ? TEST_KEYS_NOTE : ""}
 ${input.investigation ?? ""}
 ## 使えるもの
 - 作業ディレクトリは worktree の中のプロジェクトのディレクトリ（リポジトリのルートから \`${input.projectDir}\`）です。ファイルは読めますが、作る・書き換える・消すことはできません
@@ -1259,6 +1266,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     gate: options.gate,
     gateOutDir,
     testCommands,
+    testKeysWithheld: testKeysOf(options.env ?? process.env).passed.length > 0,
     baselineIds,
     e2eTestChanges: options.gate.e2eTestChanges,
     reproduction: options.gate.reproduction,

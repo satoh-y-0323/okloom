@@ -876,8 +876,9 @@ async function spawnShell(
   const child = guard.spawnShell(command, {
     cwd,
     // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
-    // 依存を取らないので、読み取り専用のトークンも渡さない（出力は記録としてコミットされる。#418）
-    env: withoutCloudCredentials(env, { readTokens: false }),
+    // 依存を取らないので、読み取り専用のトークンも渡さない（出力は記録としてコミットされる。#418）。LLM の応答は毎回
+    // 変わり、記録にならないので、テスト用の鍵も渡さない（#460）
+    env: withoutCloudCredentials(env, { readTokens: false, testKeys: false }),
   });
   const out: Buffer[] = [];
   const err: Buffer[] = [];

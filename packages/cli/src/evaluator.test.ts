@@ -465,6 +465,12 @@ test("①② がすべて合格なら、合格と書く", () => {
   const prompt = buildEvaluatorPrompt(promptInput);
   assert.match(prompt, /- ①型・lint・テスト: 合格\n- ②E2E: 合格\n/);
   assert.doesNotMatch(prompt, /合格の根拠にできません/);
+  // テスト用の LLM の鍵を使う実行でだけ、評価役の環境にはないことを伝える（#460）
+  assert.doesNotMatch(prompt, /LLM の API の鍵/);
+  assert.match(
+    buildEvaluatorPrompt({ ...promptInput, testKeysWithheld: true }),
+    /あなたの環境にはその鍵がありません.*出力とコードの両方で確かめたときに限ります.*鍵があるときに完了条件を本当に確かめているか.*合格の根拠にしない/,
+  );
 });
 
 test("observe で落ちた段を合格と書かず、落ちた段と理由を示す（M4 #87）", () => {

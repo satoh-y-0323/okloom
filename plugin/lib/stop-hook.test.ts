@@ -167,6 +167,40 @@ test("チェックが通らなければ止め、コマンドと出力を示す",
   assert.doesNotMatch(output.reason, /コミットしていない変更/);
 });
 
+test("check には、人が別名で置いた LLM の鍵だけを元の名前で渡し、値を伏せる（#460）", async () => {
+  const names = ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"];
+  const { repo, base } = makeRepo(".", {
+    check: {
+      commands: [
+        `node -e "for (const n of ${JSON.stringify(names).replaceAll('"', "'")}) console.log(n + '=' + process.env[n]); process.exit(1)"`,
+      ],
+    },
+  });
+  writeFileSync(join(repo, "ok.txt"), "変えた\n");
+  git(repo, "commit", "-q", "-am", "change");
+  // 作業役の claude に渡る形：claude の認証の鍵、別名のままの鍵、元の名前に写した鍵
+  const given: Record<string, string> = {
+    ANTHROPIC_API_KEY: "own-anthropic-0123",
+    GEMINI_API_KEY: "own-gemini-0123",
+    OPENAI_API_KEY: "test-openai-0123",
+    OKLOOM_TEST_ANTHROPIC_API_KEY: "test-anthropic-0123",
+    OKLOOM_PASSED_TEST_KEYS: "OKLOOM_TEST_ANTHROPIC_API_KEY,OPENAI_API_KEY",
+  };
+  const before = Object.keys(given).map((name) => [name, process.env[name]] as const);
+  Object.assign(process.env, given);
+  try {
+    const output = await runStopHook(input(repo), { env: envOf(base) });
+    assert.ok("decision" in output);
+    assert.match(output.reason, /ANTHROPIC_API_KEY=\[REDACTED:ANTHROPIC_API_KEY\]/);
+    assert.match(output.reason, /GEMINI_API_KEY=undefined/);
+    assert.match(output.reason, /OPENAI_API_KEY=\[REDACTED:OPENAI_API_KEY\]/);
+  } finally {
+    for (const [name, value] of before)
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+  }
+});
+
 test("何もコミットしておらず未コミットの変更もなければ、check が落ちる（依存がない）worktree でも動かさずに通す（M4 #135）", async () => {
   // ベースのままでは落ちる check（依存が入っていない worktree の tsc のように）
   const { repo, base } = makeRepo(".", {

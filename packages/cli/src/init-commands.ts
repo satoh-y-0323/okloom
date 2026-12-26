@@ -7,7 +7,7 @@ import { isAbsolute, join, posix, relative } from "node:path";
 import { BASELINE_COMMAND, BASELINE_FILE, existsBaseline } from "./baseline.ts";
 import { commandTimeoutBudgetNotice, formatDuration } from "./budget.ts";
 import type { Output } from "./cli.ts";
-import { withheldTokensNote } from "./cloud-env.ts";
+import { withheldKeysNote, withheldTokensNote } from "./cloud-env.ts";
 import {
   type Candidate,
   commandsJson,
@@ -33,6 +33,7 @@ import {
   attemptTimeOf,
   createTempWorktree,
   type Executor,
+  type GapKind,
   inspectRepository,
   type ProjectReport,
   READINESS_FILE,
@@ -94,6 +95,14 @@ function candidateLines(candidate: Candidate, runs: number): string[] {
 
 /** 対象にしないプロジェクトの外し方（取り込んだ外部のソースなど。#409） */
 export const DROP_PROJECT_HINT = `対象にしないプロジェクト（取り込んだ外部のソースなど）は、${STACK_FILE} の projects から消す（消したままにすれば、init をかけ直しても戻らない。戻るのは --force で作り直したときだけ）`;
+
+/** コマンドを動かして落ちたことを示す、足りないもの */
+const FAILED_COMMAND_GAPS: readonly GapKind[] = [
+  "setup-failed",
+  "check-not-passing",
+  "flaky",
+  "e2e-not-passing",
+];
 
 const STAGE_LABELS = { setup: "setup", check: "check", e2e: "E2E" } as const;
 
@@ -518,6 +527,12 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     report.projects.some((project) => project.gaps.some((gap) => gap.kind === "setup-failed"))
   )
     say(`setup が落ちたとき: ${withheld}\n`);
+  const keysNote = withheldKeysNote(process.env);
+  if (
+    keysNote !== null &&
+    report.projects.some((p) => p.gaps.some((gap) => FAILED_COMMAND_GAPS.includes(gap.kind)))
+  )
+    say(`コマンドが落ちたとき: ${keysNote}\n`);
   if (options.json) output.stdout(`${JSON.stringify(report, null, 2)}\n`);
   say(
     `${READINESS_FILE} に書きました。worktree は消しました。準備完了かどうかは okloom ready で判定できます。\n`,

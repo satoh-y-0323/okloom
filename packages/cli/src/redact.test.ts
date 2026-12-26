@@ -10,6 +10,7 @@ import {
   createOutputRedactor,
   createRedactor,
   isSecretEnvName,
+  MARKED_PATTERN_DATA,
   SECRET_PATTERN_DATA,
   StreamRedactor,
   secretValueForms,
@@ -172,7 +173,8 @@ test("コミットの作者と画面の種類の環境変数は、秘密に数�
 });
 
 test("秘密の形のデータには、すべて出典がある", () => {
-  for (const { id, sources, pattern, flags } of SECRET_PATTERN_DATA) {
+  for (const { id, sources, pattern, flags } of [...SECRET_PATTERN_DATA, ...MARKED_PATTERN_DATA]) {
+    assert.doesNotMatch(pattern, /\{\{/, id);
     assert.ok(sources.length > 0, id);
     for (const source of sources) {
       assert.match(source.url, /^https?:\/\//, id);
@@ -213,6 +215,7 @@ test("値が次の行に来る名前は、改行の形・行の前の部分・�
     `[{ "name": "Cookie",\n${`  "value": "a=${VALUE}" }, { "name": "X-Token",\n`.repeat(5)}  "value": "${VALUE}" }]\n`,
     `rawHeaders: [\n  'Cookie',\n  'a=${VALUE}',\n  'Host'\n]\n`,
     `'set-cookie': [\n  'a=${VALUE}',\n  'b=${"c".repeat(700)}',\n  'd=${VALUE}'\n],\nlast\n`,
+    `'set-cookie': [\n  'cart=[]; Path=/',\n  'sid=${VALUE}; HttpOnly'\n]\nlast\n`,
   ];
   for (const text of [...texts, ...texts.map((t) => t.replaceAll("\n", "\r\n"))]) {
     const whole = redact(text);

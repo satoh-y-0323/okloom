@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { boundChild, boundNote } from "./bounded-child.ts";
-import { withoutReadAliases } from "./cloud-env.ts";
+import { sourceCommandEnv } from "./cloud-env.ts";
 import {
   type InvestigationSettings,
   type InvestigationSource,
@@ -33,9 +33,10 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 import { mkdirPrivate } from "./private-dir.ts";
 import {
   declareSecretEnvNames,
-  isSecretEnvName,
-  MIN_SECRET_LENGTH,
+  MARKED_PATTERNS,
+  SECRET_PATTERN_DATA,
   SECRET_PATTERNS,
+  secretEnvEntries,
   secretValuePattern,
   withoutPartialLine,
 } from "./redact.ts";
@@ -63,7 +64,7 @@ export type InvestigationSourceRecord = {
   /** 渡した中身の大きさ（バイト。伏せて切り詰めた後。見出しを除く） */
   readonly bytes: number;
   readonly truncated: boolean;
-  /** 伏せた数（種類ごと） */
+  /** 当てた形ごとに数えた、伏せた数（種類ごと）。同じ所を既知の値と秘密の形の両方で伏せると、両方に数える */
   readonly redactions: Readonly<Record<string, number>>;
 };
 
@@ -146,8 +147,10 @@ function looksLikeIpv6(text: string): boolean {
 const PII_RULES: readonly Rule[] = [
   {
     kind: "email",
-    pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
-    replace: () => mark("email"),
+    // 名前に使える文字の並びを必ず最後まで読み、後ろに @ とドメインが続くものだけを伏せる。途中から試し直さないので、
+    // 区切りのない長い並びでも長さに比例した時間で終わり、続けて並んだアドレスも 1 つずつ当たる
+    pattern: /[A-Za-z0-9._%+-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})?/g,
+    replace: (_match, [domain]) => (domain === undefined ? null : mark("email")),
   },
   {
     kind: "card",
@@ -174,21 +177,44 @@ const PII_RULES: readonly Rule[] = [
   {
     kind: "ipv4",
     pattern:
-      /(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.])/g,
+      /(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\w|\.\d)/g,
     replace: () => mark("ipv4"),
   },
 ];
 
+/** 前に伏せた跡だけでできている値 */
+const ONLY_MARKS = /^(?:\[REDACTED(?::[^\]\r\n]*)?\]\s*)+$/;
+
 /** redact.ts の秘密の形。置き換えの `$1` は残す部分 */
-const SECRET_RULES: readonly Rule[] = SECRET_PATTERNS.map(([pattern, replacement]) => ({
+const secretRule = (
+  [pattern, replacement]: (typeof SECRET_PATTERNS)[number],
+  keeps: (value: string, match: string) => boolean,
+): Rule => ({
   kind: "secret",
   pattern,
-  // 認証情報の値として先に伏せた跡（Bearer [REDACTED:credential] など）は、もう一度は伏せない
-  replace: (match, groups) =>
-    match.includes("[REDACTED:")
-      ? null
-      : replacement.replace("[REDACTED]", mark("secret")).replace("$1", groups[0] ?? ""),
-}));
+  replace: (match, groups) => {
+    const kept = replacement.startsWith("$1") ? (groups[0] ?? "") : "";
+    return keeps(match.slice(kept.length), match) ? null : `${kept}${mark("secret")}`;
+  },
+});
+
+/** 始まりと終わりで決まる、行をまたぐ範囲の形。途中に伏せた跡があっても、1 回目に範囲ごと伏せる */
+const RANGE_IDS: ReadonlySet<string> = new Set(["private-key", "cookie-list"]);
+
+const SECRET_RULES: readonly Rule[] = [
+  // 認証情報の値として先に伏せた跡（Bearer [REDACTED:credential] など）を含むものは、次の回に任せる
+  // （範囲の形を除く）
+  ...SECRET_PATTERNS.map((item, index) =>
+    secretRule(item, (value, match) =>
+      RANGE_IDS.has(SECRET_PATTERN_DATA[index]?.id ?? "")
+        ? ONLY_MARKS.test(value)
+        : match.includes("[REDACTED:"),
+    ),
+  ),
+  // 値の全体が跡なら、種類の名前を残す。跡のほかにも文字があれば、1 行に並んだ別の値かもしれないので、範囲ごと
+  // 伏せる（docs/decisions.md「#460」）
+  ...MARKED_PATTERNS.map((item) => secretRule(item, (value) => ONLY_MARKS.test(value))),
+];
 
 export type Redactor = (text: string) => {
   readonly text: string;
@@ -211,14 +237,13 @@ export function createInvestigationRedactor(
   } = {},
 ): Redactor {
   const credentials = new Set(investigationCredentialNames(settings).map(envKey));
-  const values = secretValuePattern(
-    Object.entries(env).filter(
+  const values = secretValuePattern([
+    ...secretEnvEntries(env),
+    ...Object.entries(env).filter(
       (entry): entry is [string, string] =>
-        typeof entry[1] === "string" &&
-        ((credentials.has(envKey(entry[0])) && entry[1].length >= 4) ||
-          (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
+        typeof entry[1] === "string" && credentials.has(envKey(entry[0])) && entry[1].length >= 4,
     ),
-  );
+  ]);
   const rules: Rule[] = [];
   if (values !== null) {
     rules.push({
@@ -250,7 +275,8 @@ export function createInvestigationRedactor(
         ) as (string | undefined)[];
         const replaced = rule.replace(match, groups);
         if (replaced === null) return match;
-        counts[rule.kind] = (counts[rule.kind] ?? 0) + 1;
+        // 1 回目に数えた値を 2 回目に広げて伏せ直すときは、もう数えない
+        if (!match.includes(mark(rule.kind))) counts[rule.kind] = (counts[rule.kind] ?? 0) + 1;
         return replaced;
       });
     }
@@ -339,7 +365,7 @@ export async function runSourceCommand(
   const guard = await guardCommand(cwd);
   const child = spawn(program as string, args, {
     cwd,
-    env: withoutReadAliases(env),
+    env: sourceCommandEnv(env, source.credentials),
     stdio: ["ignore", "pipe", "pipe"],
     shell: false,
     // 子孫ごと止めるため

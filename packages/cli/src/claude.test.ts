@@ -432,6 +432,7 @@ test("書ける場所を絞るサンドボックスでは、hook の取り決め
     join(old, ".claude-plugin", "plugin.json"),
     JSON.stringify({ name: "okloom", version: "0.4.1" }),
   );
+  const warnings: string[] = [];
   const launch = async (dir: string, limitsWrites: boolean) => {
     const { run, calls } = setup({ runs: [{ result: "できた" }] }, { pluginDirs: [dir] });
     writeFileSync(
@@ -440,7 +441,12 @@ test("書ける場所を絞るサンドボックスでは、hook の取り決め
 process.exit(spawnSync(process.execPath, ${JSON.stringify([fakeClaude, ...buildArgs(run)])}, { stdio: "inherit" }).status);
 `,
     );
-    const result = await runClaude({ ...run, sandbox: passthrough(limitsWrites) });
+    warnings.length = 0;
+    const result = await runClaude({
+      ...run,
+      sandbox: passthrough(limitsWrites),
+      onOutdatedPlugin: (warning) => warnings.push(warning),
+    });
     if (result.ok) assert.equal(calls()[0]?.env.OKLOOM_HOOK_RECORDS, "hooks");
     return result;
   };
@@ -468,12 +474,15 @@ process.exit(spawnSync(process.execPath, ${JSON.stringify([fakeClaude, ...buildA
   const later = await runClaude({ ...run, sandbox: passthrough(true) });
   assert.ok(!later.ok);
   assert.notEqual(later.kind, "plugin_outdated");
-  // 書ける場所を絞らないなら、前の版の hook も記録を書けるので止めない
+  // 書ける場所を絞らないなら、前の版の hook も記録を書けるので止めず、上げ方を 1 回だけ知らせる（#460）
   for (const [dir, limits] of [
     [old, false],
     [plugin, true],
   ] as const) {
     const result = await launch(dir, limits);
     assert.ok(result.ok, JSON.stringify(result));
+    assert.equal(warnings.length, dir === old ? 1 : 0);
+    for (const warning of warnings)
+      assert.match(warning, /古い版です。.*claude plugin update okloom@okloom/);
   }
 });

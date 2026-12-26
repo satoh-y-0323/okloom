@@ -33,6 +33,9 @@
  * （git-env.ts）。パスワードを答えるプログラム（`GIT_ASKPASS`・`core.askPass`・`SSH_ASKPASS`）は git に使わせず、端末でも
  * 聞かせない。SSH のエージェントと鍵は、依存を取るのに使うプロジェクトがあるので残す。
  *
+ * LLM の API の鍵（#460）は、claude には認証に要るものだけを渡し、プロジェクトのコマンドには渡さない。人が
+ * `OKLOOM_TEST_<名前>` に置いた値だけを、元の名前でプロジェクトのコマンドと作業役に渡す（llm-keys.ts。Stop hook も使う）。
+ *
  * 限り：docker のログインと、`~/.npmrc`・`~/.cargo`・`~/.m2`・`~/.nuget`・`~/.pypirc`・`~/.gem`・`~/.netrc` は、依存の
  * 取得や道具の動きを変えずには動かせないので、ここでは守れない（1 層目で止める。docs/decisions.md「#418」）。
  * Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
@@ -42,6 +45,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { passedReadTokens, READ_TOKENS_ENV } from "./config.ts";
 import { dropsGitSettings, withoutGitCredentials } from "./git-env.ts";
+import {
+  isClaudeAuthOnly,
+  isLlmKeyName,
+  TEST_ALIAS_PREFIX,
+  testKeysOf,
+  withoutLlmKeys,
+} from "./llm-keys.ts";
+import { isSecretEnvName } from "./redact.ts";
 
 /** クラウドの種類（claude の認証のために残す単位） */
 export type Cloud = "aws" | "google" | "azure" | "cloudflare" | "other";
@@ -128,6 +139,11 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
   APPLE_API_ISSUER: "other",
   // パッケージの公開だけに使うもの（#418）。読み取りの別名は効かない
   GEM_HOST_API_KEY: "other",
+  GEM_HOST_OTP_CODE: "other",
+  GRADLE_PUBLISH_KEY: "other",
+  GRADLE_PUBLISH_SECRET: "other",
+  HEX_OTP: "other",
+  NPM_CONFIG_OTP: "other",
   HATCH_INDEX_AUTH: "other",
   FLIT_PASSWORD: "other",
   COCOAPODS_TRUNK_TOKEN: "other",
@@ -165,8 +181,21 @@ export const READ_ALIAS_PREFIX = "OKLOOM_READ_";
 const REGISTRY_READ_ENV: readonly string[] = [
   "NPM_TOKEN",
   "NODE_AUTH_TOKEN",
+  // npm・pnpm・Yarn（v1）の設定を環境変数で上書きする形。`_auth`・`_authToken`・`_password` と、レジストリごとの形
   "NPM_CONFIG_TOKEN",
   "npm_config_//*",
+  "npm_config__auth",
+  "npm_config__auth*",
+  "npm_config__password",
+  "pnpm_config_//*",
+  "pnpm_config__auth",
+  "pnpm_config__auth*",
+  "pnpm_config__password",
+  "yarn_//*",
+  "yarn__auth",
+  "yarn__auth*",
+  "yarn__password",
+  "BUN_CONFIG_TOKEN",
   "YARN_NPM_AUTH_TOKEN",
   "YARN_NPM_AUTH_IDENT",
   "CARGO_REGISTRY_TOKEN",
@@ -241,9 +270,12 @@ const CLAUDE_PROVIDERS: readonly (readonly [string, Cloud])[] = [
 const truthy = (value: string | undefined): boolean =>
   value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
 
+/** どの OS でも、読む道具が大文字小文字を区別しない環境変数の頭（npm・pnpm・Yarn の設定。docs/decisions.md「#460」） */
+const CASELESS_PREFIX = /^(?:p?npm_config_|yarn_)/i;
+
 /** 環境変数の名前を比べる形。Windows の環境変数の名前は大文字小文字を区別しない */
 function keyOf(name: string, platform: NodeJS.Platform): string {
-  return platform === "win32" ? name.toUpperCase() : name;
+  return platform === "win32" || CASELESS_PREFIX.test(name) ? name.toUpperCase() : name;
 }
 
 function matchesName(
@@ -258,6 +290,18 @@ function matchesName(
       ? key === head
       : key.length > head.length + tail.length && key.startsWith(head) && key.endsWith(tail);
   });
+}
+
+/** 名前の頭の後ろが利用者の決めた名前のもの（Gradle のプロジェクトのプロパティ）。秘密らしい名前だけを除く */
+const NAMED_REGISTRY_PREFIX = "ORG_GRADLE_PROJECT_";
+
+/** パッケージのレジストリの、依存を読むのにも公開にも使う環境変数か */
+function isRegistryName(name: string, platform: NodeJS.Platform): boolean {
+  return (
+    matchesName(REGISTRY_READ_ENV, name, platform) ||
+    (keyOf(name, platform).startsWith(NAMED_REGISTRY_PREFIX) &&
+      isSecretEnvName(name.slice(NAMED_REGISTRY_PREFIX.length)))
+  );
 }
 
 export type ReadTokens = {
@@ -284,7 +328,7 @@ export function readTokensOf(
       .map(([name]) => name)
       .filter(
         (name) =>
-          matchesName(REGISTRY_READ_ENV, name, platform) &&
+          isRegistryName(name, platform) &&
           !aliases.has(keyOf(name, platform)) &&
           !already.has(keyOf(name, platform)),
       )
@@ -294,7 +338,7 @@ export function readTokensOf(
       .filter(
         (name) =>
           keyOf(name, platform).startsWith(READ_ALIAS_PREFIX) &&
-          !matchesName(REGISTRY_READ_ENV, name.slice(READ_ALIAS_PREFIX.length), platform),
+          !isRegistryName(name.slice(READ_ALIAS_PREFIX.length), platform),
       )
       .sort(),
   };
@@ -310,25 +354,72 @@ function readAliases(
     if (value === undefined || value === "") continue;
     if (!keyOf(alias, platform).startsWith(READ_ALIAS_PREFIX)) continue;
     const name = alias.slice(READ_ALIAS_PREFIX.length);
-    if (matchesName(REGISTRY_READ_ENV, name, platform))
-      aliases.set(keyOf(name, platform), { name, value });
+    if (isRegistryName(name, platform)) aliases.set(keyOf(name, platform), { name, value });
   }
   return aliases;
 }
 
-/** 読み取りの別名を除いた環境。封じをかけずに起動するコマンド（調査キットの情報源）に使う */
-export function withoutReadAliases(
+/**
+ * 調査キットの情報源のコマンドに渡す環境。クラウドの封じをかけずに起動するので、読み取りの別名と LLM の鍵だけを除く。
+ * 設定の credentials に書かれた名前（credentials）は、利用者が渡すと決めたものなので残す
+ */
+export function sourceCommandEnv(
   env: NodeJS.ProcessEnv,
+  credentials: readonly string[],
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
+  const declared = new Set(credentials.map((name) => keyOf(name, platform)));
+  const rest = withoutLlmKeys(env, { testKeys: false });
   return Object.fromEntries(
-    Object.entries(env).filter(([name]) => !keyOf(name, platform).startsWith(READ_ALIAS_PREFIX)),
+    Object.entries(env).filter(
+      ([name]) =>
+        !keyOf(name, platform).startsWith(READ_ALIAS_PREFIX) &&
+        ((name in rest && !isUnusedTestAlias(name)) || declared.has(keyOf(name, platform))),
+    ),
   );
 }
 
+/** LLM の鍵ではないものに付いた、鍵らしい名前の別名（使わず、どこにも渡さない） */
+const isUnusedTestAlias = (name: string): boolean => {
+  if (!name.toUpperCase().startsWith(TEST_ALIAS_PREFIX)) return false;
+  const target = name.slice(TEST_ALIAS_PREFIX.length);
+  return !isLlmKeyName(target) && isSecretEnvName(target);
+};
+
+/** 案内に並べる名前の数。残りは件数だけにする */
+const SHOWN_KEYS = 5;
+
+const shownNames = (names: readonly string[]): string =>
+  `${names.slice(0, SHOWN_KEYS).join("・")}${names.length > SHOWN_KEYS ? ` ほか ${names.length - SHOWN_KEYS} 件` : ""}`;
+
+/**
+ * プロジェクトのコマンドが落ちたときの案内。環境にあったのに渡さなかった LLM の鍵があるときだけ返す（名前だけ）。
+ * 利用者の環境の様子なので端末にだけ出し、Issue・PR と作業役への差し戻しには入れない（docs/decisions.md「#460」）
+ */
+export function withheldKeysNote(env: NodeJS.ProcessEnv): string | null {
+  const withheld = testKeysOf(env).withheld.filter((name) => !isClaudeAuthOnly(name));
+  const [first] = withheld;
+  if (first === undefined) return null;
+  return `環境変数 ${shownNames(withheld)} は、LLM の API の鍵なのでプロジェクトのコマンドに渡していません。テストが LLM の API を呼ぶなら、上限額の低い専用の鍵を ${TEST_ALIAS_PREFIX}<元の名前>（例: ${TEST_ALIAS_PREFIX}${first}）に置いてください（使い方ガイド 3.15）`;
+}
+
+/**
+ * 現在の動作の記録が落ちたときの案内。記録のコマンドには、別名で置いた LLM の鍵も渡さない（端末にだけ出す）
+ */
+export function baselineKeysNote(env: NodeJS.ProcessEnv): string | null {
+  const { passed, withheld } = testKeysOf(env);
+  const names = [...passed, ...withheld].filter((name) => !isClaudeAuthOnly(name)).sort();
+  if (names.length === 0) return null;
+  return `現在の動作の記録と差分テストのコマンドには、LLM の API の鍵（${shownNames(names)}）を、${TEST_ALIAS_PREFIX} の別名で置いても渡しません。LLM の API を呼ばない入力だけを記録してください（使い方ガイド 3.15）`;
+}
+
 /** 別名を使う実行の始めに知らせる文（名前だけ）。使わなければ空 */
-export function readTokensNotice(env: NodeJS.ProcessEnv): string {
+export function aliasNotice(env: NodeJS.ProcessEnv): string {
   const { passed, ignored } = readTokensOf(env);
+  const testKeys = testKeysOf(env).passed;
+  const unused = Object.keys(env)
+    .filter((name) => isUnusedTestAlias(name))
+    .sort();
   return [
     ...(passed.length === 0
       ? []
@@ -340,6 +431,14 @@ export function readTokensNotice(env: NodeJS.ProcessEnv): string {
       : [
           `次の別名は、パッケージのレジストリのトークンではないので使いません: ${ignored.join("・")}\n`,
         ]),
+    ...(testKeys.length === 0
+      ? []
+      : [
+          `テスト用として置かれた LLM の API の鍵を、作業役と検証のコマンドに渡します: ${testKeys.join("・")}（使った分の料金がかかります）\n`,
+        ]),
+    ...(unused.length === 0
+      ? []
+      : [`次の別名は、LLM の API の鍵ではないので使いません: ${unused.join("・")}\n`]),
   ].join("");
 }
 
@@ -365,6 +464,11 @@ export type CloudEnvOptions = {
   readonly sealedDir?: string;
   /** false なら、読み取り専用の別名の値も渡さない（アプリの動作の記録など、依存を取らないコマンド） */
   readonly readTokens?: boolean;
+  /**
+   * LLM の鍵の別名の値を渡すか（#460）。省略時は、プロジェクトのコマンドなら渡し、claude なら渡さない。claude では
+   * 作業役だけが true にする
+   */
+  readonly testKeys?: boolean;
 };
 
 /** claude に残すクラウド（claude をクラウドの Claude で動かすときだけ） */
@@ -399,16 +503,20 @@ export function withoutCloudCredentials(
   const aliases = passing ? readAliases(env, platform) : new Map<string, never>();
   const already = new Set(
     (passing ? passedReadTokens(env) : [])
-      .filter((name) => matchesName(REGISTRY_READ_ENV, name, platform))
+      .filter((name) => isRegistryName(name, platform))
       .map((name) => keyOf(name, platform)),
   );
   const passed: string[] = [];
 
+  const allowed = withoutLlmKeys(withoutGitCredentials(env, platform), {
+    forClaude: options.forClaude === true,
+    ...(options.testKeys === undefined ? {} : { testKeys: options.testKeys }),
+  });
   const result: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(withoutGitCredentials(env, platform))) {
+  for (const [name, value] of Object.entries(allowed)) {
     const key = keyOf(name, platform);
-    if (key === READ_TOKENS_ENV || aliases.has(key)) continue;
-    if (matchesName(REGISTRY_READ_ENV, name, platform)) {
+    if (key === READ_TOKENS_ENV || aliases.has(key) || isUnusedTestAlias(name)) continue;
+    if (isRegistryName(name, platform)) {
       if (already.has(key)) {
         result[name] = value;
         passed.push(name);

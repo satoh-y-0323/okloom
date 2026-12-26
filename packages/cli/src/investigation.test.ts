@@ -12,6 +12,7 @@ import {
   withoutCredentials,
   writeInvestigationFiles,
 } from "./investigation.ts";
+import { createRedactor } from "./redact.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-investigation-"));
 
@@ -82,6 +83,142 @@ test("伏せる：時刻・日付・版・Luhn を通らない数字・C++ の�
     "std::vector a::b order 4111-1111-1111-1112 port 8080",
   ].join("\n");
   assert.deepEqual(redact(text), { text, counts: {} });
+});
+
+// 作り物の値。見本の行に、伏せた跡と並んで残ってはいけないもの
+const VALUES = {
+  user: "app1user",
+  token: "Tk5".repeat(6),
+  first: "Zx9Kd83hfQ0z",
+  second: "Qw7Lm2Rt5Yp8",
+  jwt: ["eyJ", ".", "."].map((head) => head + "aB3x".repeat(4)).join(""),
+};
+const { user, token, first, second, jwt } = VALUES;
+const pem = (edge: string): string => `-----${edge} PRIVATE KEY-----`;
+
+test("ふつうの伏せ方と調査キットの伏せ方のどちらも、1 行に並んだ値を残さない（#460）", () => {
+  const env = { PGUSER: user, LOG_TOKEN: token };
+  const investigation = createInvestigationRedactor(
+    settingsOf([command("a", "", { credentials: ["PGUSER", "LOG_TOKEN"] })]),
+    env,
+  );
+  const redactors = {
+    redact: createRedactor(env),
+    investigation: (text: string) => investigation(text).text,
+  };
+  const lines = [
+    `Cookie: sid=${first}; id_token=${jwt}`,
+    `Cookie: id_token=${jwt}; sid=${first}`,
+    `Set-Cookie: sid=${first}; next=https://e.example/?sig=${second}`,
+    `Authorization: Digest response="${first}", nonce="${jwt}"`,
+    `Authorization: Bearer ${jwt}, sig ${first}`,
+    `Authorization: Bearer ${token} ${first}`,
+    `curl -H 'Authorization: Digest a=${jwt}, b=${first}' x`,
+    `{"cookie":"a=${jwt}; b=${first}","status":200}`,
+    `{"name":"Cookie","value":"a=${jwt}; b=${first}"}`,
+    `["Cookie","a=${jwt}; b=${first}"]`,
+    `set-cookie: ["a=${jwt}","b=${first}"]`,
+    `postgres://${user}:${first}@db.example/app`,
+    `https://${token}:${first}@h.example/x https://u:${second}@h.example/`,
+    `password="${jwt} ${first}"`,
+    `password=${token}.${first} api_key=${second}`,
+    `token: ${jwt}-${first}`,
+    `--password ${token}${first}`,
+    `DB_PASS=${first} STRIPE_KEY=${token}${second}`,
+    `Bearer ${token}${first}`,
+    // 伏せた跡の後ろに、値に使える文字や、違う種類の引用符が続く
+    ...["!", ":", "#", "%2B", "$", "+", "/", "*"].map((c) => `password=${token}${c}${first}`),
+    `"password": "${token}' ${first}"`,
+    `password='${token}" ${first}'`,
+    `https://${token}_ro:${first}@h.example/x`,
+    `https://${token}${first}@h.example/x`,
+    `https://u:${token}${first}@h.example/x`,
+    `?sig=${token}#${first} credentials: "${second}"`,
+    // Cookie の一覧の後ろに、別の名前と値が続く
+    `set-cookie: ["sid=${token}; Path=/"] token="${first}"`,
+    `Set-Cookie: ['sid=${token}'], api_key='${first}'`,
+    `{ cookie: ["a=${token}"], token="${first}" }`,
+    `cookie: [a=${token}] password="${first}"`,
+    `cookie: ${token} password="${first}"`,
+    `cookie: " a=${first}`,
+    `cookie: [a=[REDACTED] password="${first}"\ntoken=${token}\n]`,
+    `set-cookie: ["sid=${token}]${first}"]`,
+    `cookie:[a=${token}]password:${first}`,
+    `{"log":"{\\"cookie\\":[\\"a=${token}\\"]\\"password\\":\\"${first}\\"}"}`,
+    `Cookie:["a=${token}"]password\\":${first}`,
+    // 引用符の中の ] は、一覧の終わりではない
+    `Set-Cookie: ["cart=[1,2]","sid=${first}; HttpOnly"]`,
+    `"set-cookie":["cart=[]; Path=/","sid=${first}; HttpOnly"]`,
+    `'set-cookie': [ 'cart=[]', 'sid=${first}; HttpOnly' ]`,
+    `{"log":"{\\"set-cookie\\":[\\"cart=[${token}]\\",\\"sid=${first}\\"]}"}`,
+    `set-cookie: ["cart=[]","sid=${first}"] password="${second}"`,
+    // PEM の途中に既知の値がある（改行を文字で書いた形と、終わりの行がない形も）
+    `${pem("BEGIN")}\n${first}\n${token}\n${second}\n${pem("END")}`,
+    `${pem("BEGIN")}\\n${first}${token}${second}\\n${pem("END")}`,
+    `${pem("BEGIN")}\n${first}\n${token}\n${second}`,
+  ];
+  for (const [name, redact] of Object.entries(redactors)) {
+    for (const line of lines) {
+      const out = redact(line);
+      for (const value of [token, first, second, jwt])
+        assert.ok(!out.includes(value), `${name}: ${line} → ${out}`);
+      assert.equal(redact(out), out, `${name}: もう一度当てても変わらない`);
+    }
+  }
+  // 値の全体が先に伏せた跡なら、種類の名前を残す
+  assert.equal(
+    redactors.investigation(`Authorization: Bearer ${token} token=${token}`),
+    "Authorization: Bearer [REDACTED:credential] token=[REDACTED:credential]",
+  );
+  assert.equal(
+    redactors.investigation(`postgres://${user}:${first}@db/app`),
+    "postgres://[REDACTED:credential]:[REDACTED:secret]@db/app",
+  );
+  // 引用符の中の行に書いたヘッダーの後ろの、ほかの項目は消さない
+  for (const name of ["Authorization", "Cookie"]) {
+    assert.equal(
+      redactors.investigation(`{"msg":"got ${name}: ${token}","status":200,"path":"/?a=b"}`),
+      `{"msg":"got ${name}: [REDACTED:credential]","status":200,"path":"/?a=b"}`,
+    );
+  }
+  // 1 つの所を既知の値と秘密の形の両方で伏せると、両方に数える
+  assert.deepEqual(investigation(`password=${token}!abcd`).counts, { credential: 1, secret: 1 });
+});
+
+test("伏せる：後ろに文の終わりの点や記号が続く IP アドレスなどの個人情報も伏せる（#460）", () => {
+  const redact = createInvestigationRedactor(settingsOf([]), {});
+  const cases = [
+    ["from 203.0.113.5.", "from [REDACTED:ipv4]."],
+    ["203.0.113.5... 203.0.113.5:443", "[REDACTED:ipv4]... [REDACTED:ipv4]:443"],
+    ["from 2001:db8::1.", "from [REDACTED:ipv6]."],
+    ["mail a@b.example. tel 03-1234-5678.", "mail [REDACTED:email]. tel [REDACTED:phone]."],
+    ["alice@example.com%2Cbob@example.com", "[REDACTED:email][REDACTED:email]"],
+    ["alice@example.com_bob@example.com", "[REDACTED:email][REDACTED:email]"],
+    ["version 1.2.3.4.5", "version 1.2.3.4.5"],
+  ] as const;
+  for (const [text, expected] of cases) assert.equal(redact(text).text, expected);
+});
+
+// 時間は合否の目安ではなく、量の 2 乗で伸びたことを見分けるための上限（比例なら 1 秒もかからない）
+test("伏せる：区切りのない長い入力でも、量に比例した時間で終わる（#460）", () => {
+  const env = { LOG_TOKEN: token };
+  const investigation = createInvestigationRedactor(settingsOf([]), env);
+  const units = ["a", "1.", "a-", "a@", "aB3x+", "[REDACTED]", "token=[REDACTED]"];
+  units.push(
+    "authorization: [REDACTED] ",
+    `authorization: ${token} `,
+    "a@b.example_",
+    "a@b.example%2C",
+  );
+  units.push(`password=${token}!`, `https://${token}:`, `cookie: "[REDACTED] `);
+  for (const redact of [investigation, createRedactor(env)]) {
+    for (const unit of units) {
+      const start = process.hrtime.bigint();
+      redact(unit.repeat(200_000 / unit.length));
+      const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+      assert.ok(seconds < 20, `${unit}: ${seconds} 秒`);
+    }
+  }
 });
 
 test("認証情報の環境変数を取り除く。調査キットがなければそのまま", () => {

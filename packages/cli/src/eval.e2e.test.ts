@@ -100,8 +100,14 @@ writeFileSync("deps/installed.txt", "installed\\n");
 const DEPS_CHECK = `import { existsSync } from "node:fs";
 if (!existsSync("deps/installed.txt")) process.exit(1);
 `;
+// 期待と違う値なら、渡された LLM の鍵も標準出力と標準エラーに出す（採点の記録で伏せるかの確かめ。#460）
 const SHOW = `import { readFileSync } from "node:fs";
-process.stdout.write(readFileSync("src/value.txt", "utf8"));
+const value = readFileSync("src/value.txt", "utf8");
+process.stdout.write(value);
+if (value !== "ok\\n") {
+  console.log("key " + process.env.OPENAI_API_KEY);
+  console.error("key " + process.env.OPENAI_API_KEY);
+}
 `;
 
 const body = (goal: string): string =>
@@ -250,6 +256,7 @@ function scenario(name: string, runs: FakeRun[], extraEnv: NodeJS.ProcessEnv = {
 test("何も変えない・合う・合わない・人に回るのが正しい・途中で止まった事例を採点し、表と版付きの JSON を出す（GitHub を使わない）。トレースを残して検査し、秘密は残さない", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
   const secret = "e2e-secret-value-0123456789";
+  const llmKey = "fake-test-openai-0123456789";
   const s = scenario(
     "all",
     [
@@ -303,7 +310,11 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
       evaluator("src/value.txt が ok になっている", true),
       evaluator(CRITERION, false, 0.1),
     ],
-    { E2E_API_TOKEN: secret },
+    {
+      E2E_API_TOKEN: secret,
+      OKLOOM_TEST_OPENAI_API_KEY: llmKey,
+      GEMINI_API_KEY: "fake-own-0123456789abcdef",
+    },
   );
   const out = join(workDir, "copy");
   const result = s.cli("--out", out);
@@ -519,8 +530,21 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   assert.ok(existsSync(join(ok.runDir, "grading", "trace.jsonl")));
   // 秘密は、トレースにも、採点の置き場所（実行記録・結果・表）のどのファイルにも残らない
   for (const file of filesUnder(join(evalsDirOf(repo), evalId))) {
-    assert.ok(!readFileSync(file, "utf8").includes(secret), `${file} に秘密が残っています`);
+    for (const value of [secret, llmKey])
+      assert.ok(!readFileSync(file, "utf8").includes(value), `${file} に秘密が残っています`);
   }
+  // 採点の command にも別名の鍵を渡し、記録では伏せる。落ちたら、渡さなかった鍵を端末に知らせる（#460）
+  const graded = json.runs.find((run) => run.caseId === "wrong-answer");
+  const shown = graded?.checks.find((c) => c.kind === "command");
+  assert.match(shown?.detail ?? "", /key \[REDACTED:OPENAI_API_KEY\]/, result.detail);
+  assert.equal(
+    readFileSync(join(graded?.runDir ?? "", shown?.log ?? ""), "utf8").split(
+      "key [REDACTED:OPENAI_API_KEY]",
+    ).length,
+    3,
+    result.detail,
+  );
+  assert.match(result.stderr, /okloom eval: 環境変数 GEMINI_API_KEY は、/, result.detail);
 
   // 検査の結果：run.json・result.json・表（検査は合否を変えない。solve-ok は上で合ったことを確かめた）
   const statuses = ok.inspections.map((i) => [i.attempt, i.role, i.id, i.status]);

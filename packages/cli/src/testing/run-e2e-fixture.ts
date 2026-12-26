@@ -22,8 +22,9 @@ import { fileURLToPath } from "node:url";
 import { INCIDENT_FIELDS } from "../incident.ts";
 import { readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./cli-run.ts";
-import type { FakeCall, FakeRun } from "./fake-claude.ts";
+import type { FakeCall, FakeRun, FakeTry } from "./fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./fake-gh.ts";
+import { SECRET_PROJECT_FILES } from "./secret-e2e.ts";
 
 export const baseEnv = (() => {
   // node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
@@ -84,8 +85,6 @@ export const RUNNER_ENV_NAMES = [
 /** 調査キットのファイルの情報源（本番のログの代わり。リポジトリの外）。M6 #202 */
 export const PROD_LOG = join(workDir, "prod-logs", "app.log");
 /** 調査キットのコマンドの情報源に渡す認証情報（ランナーの環境にだけ置く） */
-/** 読み取り専用のトークンとして置く偽の値（#418） */
-export const NPM_READ_TOKEN = "fake-read-0123456789abcdef";
 export const LOG_API_TOKEN = "logtoken-e2e-0123456789abcdef";
 
 export const config = {
@@ -247,6 +246,13 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "install.mjs", "show-token.mjs"],
     issueLabels: ["okloom", "example:read-token"],
   },
+  // check に LLM の鍵が要り、その値を出力してしまうプロジェクト（#460）
+  "test-key": {
+    ...config,
+    check: { commands: ["node show-key.mjs"] },
+    protectedPaths: [...config.protectedPaths, "show-key.mjs"],
+    issueLabels: ["okloom", "example:test-key"],
+  },
   // コマンドの時間の上限（#410）を短くしたプロジェクト。check は値が hang なら終わらない。上限は、遅い実行環境でも
   // ほかのコマンドが終わる余裕を取る
   "command-timeout": {
@@ -384,19 +390,7 @@ if (!existsSync("deps/installed.txt")) {
 }
 `,
   "base-broken/src/value.txt": "broken\n",
-  // 別名そのものが見えても落ちる
-  "read-token/install.mjs": `const token = process.env.NPM_TOKEN;
-console.log("install: token=" + token);
-if (Object.keys(process.env).some((name) => name.startsWith("OKLOOM_READ_"))) process.exit(4);
-if (token !== ${JSON.stringify(NPM_READ_TOKEN)}) {
-  console.error("install: 401 Unauthorized");
-  process.exit(3);
-}
-`,
-  "read-token/show-token.mjs": `import { readFileSync } from "node:fs";
-console.log("show " + process.env.NPM_TOKEN);
-if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
-`,
+  ...SECRET_PROJECT_FILES,
   "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");
 process.exit(3);
 `,
@@ -629,6 +623,15 @@ export function scenario(
             .split("\n")
             .filter(Boolean)
             .map((line) => JSON.parse(line) as FakeCall)
+        : [],
+    /** 偽の claude が、作業役と評価役の環境で動かしたコマンド（台本の tryCommands）の名前と終了コード */
+    tries: () =>
+      existsSync(`${script}.tries.jsonl`)
+        ? readFileSync(`${script}.tries.jsonl`, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as FakeTry)
+            .map(({ name, status }) => [name, status])
         : [],
     run: (...args: string[]) => cli("run", ...args),
     /** okloom のほかのコマンド（retry・clean） */

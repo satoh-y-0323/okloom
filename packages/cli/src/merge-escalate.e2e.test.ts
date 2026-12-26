@@ -85,16 +85,22 @@ test("取り込み後の不合格：取り込んだ後の ①② で落ちたら
   const f = fixture("gate-failed");
   const side = f.sideCommit({ "app/src/rules.txt": "no-ok\n" });
   f.gh([issueOf(3)]);
-  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator], [], {
+    OKLOOM_TEST_OPENAI_API_KEY: "fake-test-0123456789",
+    GEMINI_API_KEY: "fake-own-0123456789",
+  });
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /取り込んだ後の検証ゲートで落ちました/, result.detail);
+  // 別名の LLM の鍵は取り込んだ後のゲートにも渡り、渡さなかった鍵は端末にだけ知らせる（#460）
+  assert.match(result.stderr, /^okloom: 環境変数 GEMINI_API_KEY は、/m, result.detail);
+  assert.doesNotMatch(JSON.stringify(f.state()), /GEMINI_API_KEY|fake-test/, result.detail);
 
   const [pr] = f.state().pullRequests ?? [];
   assert.ok(pr);
   assert.deepEqual(pr.labels, ["okloom:needs-review"]);
   assert.match(
     pr.comments?.[0] ?? "",
-    /「①型・lint・テスト」で不合格[\s\S]*check: ok is not allowed/,
+    /「①型・lint・テスト」で不合格[\s\S]*check: ok is not allowed \(key \[REDACTED:OPENAI_API_KEY\]\)/,
   );
   assert.equal(f.remoteMain(), side);
   // 取り込んだコミットは push しない（PR のブランチは判定したコミットのまま）

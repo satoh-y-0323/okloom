@@ -15,6 +15,8 @@ const SHARED_FILES: readonly (readonly [string, string])[] = [
   ["plugin/lib/bounded-child.ts", "packages/cli/src/bounded-child.ts"],
   ["plugin/lib/config.ts", "packages/cli/src/config.ts"],
   ["plugin/lib/git.ts", "packages/cli/src/git.ts"],
+  ["plugin/lib/llm-keys.ts", "packages/cli/src/llm-keys.ts"],
+  ["plugin/lib/llm-keys.json", "packages/cli/src/llm-keys.json"],
   ["plugin/lib/output-encoding.ts", "packages/cli/src/output-encoding.ts"],
   ["plugin/lib/production-commands.ts", "packages/cli/src/production-commands.ts"],
   ["plugin/lib/production-tools.ts", "packages/cli/src/production-tools.ts"],
