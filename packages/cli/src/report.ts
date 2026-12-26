@@ -500,10 +500,55 @@ export function formatMergeHandOffComment(input: MergeHandOffInput): string {
   if (input.rounds.length > 0) {
     lines.push(formatMergeRoundsTable(input.rounds), "");
   }
+  const issueClosed = input.rounds
+    .at(-1)
+    ?.approval?.hits.some((hit) => hit.rule === "issue_closed");
   lines.push(
-    `\`${LABEL_NEEDS_REVIEW}\` を付けたので、Okloom はこの PR をもうマージしません。確かめて、人がマージするか閉じてください。閉じると、次の \`okloom run\` が Issue をベースの最新から取り込み直します。`,
+    `\`${LABEL_NEEDS_REVIEW}\` を付けたので、Okloom はこの PR をもうマージしません。確かめて、人がマージするか閉じてください。${
+      issueClosed === true
+        ? "Issue は閉じられているので、開き直さなければ Okloom は取り込みません。"
+        : "閉じると、次の `okloom run` が Issue をベースの最新から取り込み直します。"
+    }`,
   );
   return lines.join("\n");
+}
+
+/** 自動マージの結果を確かめられなかったときの、PR のコメント（decisions.md「#467」） */
+export function formatMergeUnknownComment(input: {
+  readonly runId: string;
+  readonly issueNumber: number;
+  readonly reason: string;
+  /** 失敗したマージの操作と、読み直して分かったこと */
+  readonly details: string;
+}): string {
+  return [
+    `Okloom はこの PR の自動マージを試み、結果を確かめられないまま人に回しました（実行 ID \`${input.runId}\`）。`,
+    "",
+    `理由：${input.reason}`,
+    "",
+    clip(input.details, FEEDBACK_MAX_CHARS),
+    "",
+    "この PR の状態を見て、次のとおりにしてください。",
+    "",
+    `- マージされていれば：Okloom はマージ後の検証をしていないので、ベースブランチで検証のコマンドが通ることを確かめ、Issue #${input.issueNumber} が開いたままなら閉じる`,
+    "- マージキューに入っているか、マージの処理の途中なら：終わるのを待ってから、上か下のとおりにする",
+    `- 開いていれば：中身を確かめて、マージするか閉じる。もう一度 Okloom に任せるなら、PR を閉じて、Issue の \`${LABEL_NEEDS_HUMAN}\` を外す`,
+  ].join("\n");
+}
+
+/** PR が、判定と違うコミットかブランチでマージされていたときの、PR のコメント（decisions.md「#467」） */
+export function formatMergedElsewhereComment(input: {
+  readonly runId: string;
+  readonly issueNumber: number;
+  readonly reason: string;
+}): string {
+  return [
+    `${input.reason}（実行 ID \`${input.runId}\`）。`,
+    "",
+    "Okloom は、このマージの中身を判定しておらず、マージ後の検証もしていません。",
+    "",
+    `中身と、マージ先のブランチで検証のコマンドが通ることを確かめ、Issue #${input.issueNumber} が片付いていれば閉じてください。もう一度 Okloom に任せるなら、Issue の \`${LABEL_NEEDS_HUMAN}\` を外してください。`,
+  ].join("\n");
 }
 
 export type BaseFailedInput = {

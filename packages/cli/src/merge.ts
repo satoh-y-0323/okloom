@@ -10,8 +10,9 @@
  *    取り込んだ後の差分でやり直す。PR に `okloom:needs-review` が付いていたら（人が止めた）マージしない
  * 4. 取り込んだコミットを PR のブランチに push し、GitHub の CI（PR の head に付くチェックと、ブランチ保護が
  *    求めるもの）を待つ。落ちたら人に回す
- * 5. マージの直前にベースが進んでいたら 2 に戻る（3 巡まで）。Issue の題名か本文が変わっていたら人に回す。
- *    どちらでもなければ squash でマージする
+ * 5. マージの直前にベースが進んでいたら 2 に戻る（3 巡まで）。Issue を読み直し（ラベル・閉じられたか・題名と本文）、
+ *    承認判定をやり直して、規則に当たれば人に回す。どちらでもなければ squash でマージする。マージの操作を
+ *    送ったら、返事によらず PR を読み直して事実を確かめる（decisions.md「#467」）
  * 6. マージの後、ベースブランチの先端で ①② をもう一度回す。落ちたら Issue を作って人に知らせる。
  *    自動ではリバートしない
  *
@@ -48,6 +49,7 @@ import {
   ForgeError,
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
+  MERGE_IN_PROGRESS,
   type PullRequestView,
 } from "./forge.ts";
 import {
@@ -78,7 +80,12 @@ import {
   waitForLock,
 } from "./remote-lock.ts";
 import { fetchBranch } from "./repo-remote.ts";
-import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import {
+  formatBaseFailedIssue,
+  formatMergedElsewhereComment,
+  formatMergeHandOffComment,
+  formatMergeUnknownComment,
+} from "./report.ts";
 import {
   announceRewrites,
   type BaseRewrites,
@@ -90,7 +97,7 @@ import {
 import { createLockFile, logWriteErrorOf } from "./safe-write.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
-import { type AnswerRef, readIssueEdit } from "./trust.ts";
+import { type AnswerRef, type IssueNow, readIssueNow } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 import { checkedCwd, runGit, WorktreeChangedError } from "./worktree-guard.ts";
 import { assertNoLinkedDirs, WorktreeLinksError } from "./worktree-links.ts";
@@ -100,6 +107,8 @@ const REMOTE = "origin";
 export const MERGE_LOCK_FILE = "merge.lock";
 /** ベースが進み続けたときに、取り込み直す回数の上限 */
 export const MAX_MERGE_ROUNDS = 3;
+/** マージの操作を送った後に、結果が決まるまで PR を読む回数の上限 */
+export const MERGE_RESULT_READS = 3;
 
 export type MergeTiming = {
   /** GitHub と順番待ちを読み直す間隔 */
@@ -277,12 +286,16 @@ export type MergeStep =
     };
 
 /**
- * PR の状態から、次にすることを決める。headCommit は push した（判定した）コミット、ci は来るはずの CI が
+ * PR の状態から、次にすることを決める。headCommit は push した（判定した）コミット、baseBranch は実行の対象のブランチ、ci は来るはずの CI が
  * そろって終わったか（ci-expectation.ts の ciProgress）
  */
 export function nextMergeStep(
   view: PullRequestView,
-  expected: { readonly headCommit: string; readonly ci: CiProgress },
+  expected: {
+    readonly headCommit: string;
+    readonly baseBranch: string;
+    readonly ci: CiProgress;
+  },
 ): MergeStep {
   if (view.state === "MERGED") return { kind: "stop", reason: "PR はすでにマージされていました" };
   if (view.state !== "OPEN") return { kind: "stop", reason: "PR が閉じられていました" };
@@ -290,6 +303,12 @@ export function nextMergeStep(
     return { kind: "stop", reason: `PR に \`${LABEL_NEEDS_REVIEW}\` が付いていました` };
   }
   if (view.isDraft) return { kind: "stop", reason: "PR が下書きに戻されていました" };
+  if (view.baseRefName !== expected.baseBranch) {
+    return { kind: "stop", reason: `PR のベースが ${view.baseRefName} に変えられていました` };
+  }
+  if (view.mergeStateStatus === MERGE_IN_PROGRESS) {
+    return { kind: "wait", reason: "置き場所がマージを処理しているのを待っています" };
+  }
   if (expected.ci.kind === "hand_off") {
     return { kind: "hand_off", outcome: "escalated", reason: expected.ci.reason };
   }
@@ -337,6 +356,65 @@ export function nextMergeStep(
   }
   if (expected.ci.kind === "wait") return { kind: "wait", reason: expected.ci.reason };
   return { kind: "merge" };
+}
+
+/** マージの操作を送った後に、PR を読み直して分かったこと */
+export type MergeResult =
+  | { readonly kind: "merged"; readonly mergeCommit: string | null }
+  /** 判定したコミットか対象のブランチと違う形でマージされていた */
+  | { readonly kind: "elsewhere"; readonly reason: string }
+  | { readonly kind: "closed"; readonly reason: string }
+  /** 開いたまま。stopped は、読み直す間に見つけた緊急停止の理由 */
+  | { readonly kind: "open"; readonly stopped: string | null }
+  | { readonly kind: "unknown"; readonly error: string };
+
+/**
+ * マージの操作を送った後に、PR を読み直して事実を確かめる（decisions.md「#467」）。置き場所の中でマージがまだ
+ * 進んでいることがあるので、マージされたか閉じられたと分かるまで、MERGE_RESULT_READS 回まで読む。緊急停止の合図
+ * （stop。読めなかっただけのものは含めない）があれば、待たずにあと 1 回だけ読んで終える。操作は送った後なので、
+ * 読み直しのどの例外も投げずに unknown にする
+ */
+export async function readMergeResult(options: {
+  readonly view: () => PullRequestView;
+  readonly headCommit: string;
+  readonly baseBranch: string;
+  readonly pollMs: number;
+  readonly stop: () => string | null;
+  readonly clock: Clock;
+}): Promise<MergeResult> {
+  const { headCommit, baseBranch, clock } = options;
+  const read = (): MergeResult => {
+    let view: PullRequestView;
+    try {
+      view = options.view();
+    } catch (error) {
+      return { kind: "unknown", error: `PR を読めません: ${afterMergeProblem(error)}` };
+    }
+    if (view.state === "MERGED") {
+      if (view.headRefOid === headCommit && view.baseRefName === baseBranch) {
+        return { kind: "merged", mergeCommit: view.mergeCommit };
+      }
+      return {
+        kind: "elsewhere",
+        reason: `PR は、Okloom が判定したものと違う形でマージされていました（head：${view.headRefOid.slice(0, 7)}、ベース：${view.baseRefName}）`,
+      };
+    }
+    if (view.state !== "OPEN") return { kind: "closed", reason: "PR が閉じられていました" };
+    if (view.mergeStateStatus === MERGE_IN_PROGRESS) {
+      return { kind: "unknown", error: "置き場所がまだマージを処理しています" };
+    }
+    return { kind: "open", stopped: null };
+  };
+  let stopped: string | null = null;
+  for (let reads = 1; ; reads++) {
+    const result = read();
+    if (result.kind !== "open" && result.kind !== "unknown") return result;
+    if (stopped !== null || reads >= MERGE_RESULT_READS) {
+      return result.kind === "open" ? { kind: "open", stopped } : result;
+    }
+    stopped = options.stop();
+    if (stopped === null) await clock.sleep(options.pollMs);
+  }
 }
 
 // ---- 自動マージ ----
@@ -407,7 +485,11 @@ const NO_FORGE_CI: CiExpectation = {
  * 外部の CI の定義とコミットのメッセージは git で、そのコミットから読む。base は、取り込んだベースのコミット（PR で
  * なくなった CI の定義を見分ける）
  */
-function readCiExpectation(options: AutoMergeOptions, base: string, commit: string): CiExpectation {
+export function readCiExpectation(
+  options: Pick<AutoMergeOptions, "forge" | "worktree" | "baseBranch" | "branch">,
+  base: string,
+  commit: string,
+): CiExpectation {
   const ci = options.forge.ci;
   // CI を待つ材料を持たない置き場所（口の任意の機能。forge.ts）では、CI は来ないものとして待たない
   if (ci === undefined) return NO_FORGE_CI;
@@ -427,7 +509,8 @@ function readCiExpectation(options: AutoMergeOptions, base: string, commit: stri
   const files = filesAt(commit);
   const workflows = definitions.triggers(
     files,
-    (file) => git(["show", `${commit}:${file}`], options.worktree),
+    // git show はパスがファイルとしてもあるかを調べ、Windows の長い worktree のパスで失敗する
+    (file) => git(["cat-file", "blob", `${commit}:${file}`], options.worktree),
     options.baseBranch,
     options.branch,
   );
@@ -436,7 +519,7 @@ function readCiExpectation(options: AutoMergeOptions, base: string, commit: stri
     workflows,
     externalCi: definitions.externalCi(files),
     removed: definitions.definitionFiles(filesAt(base)).filter((file) => !files.includes(file)),
-    skipCi: definitions.skipCi(git(["log", "-1", "--format=%B", commit], options.worktree)),
+    skipCi: definitions.skipCi(git(["log", "-1", "--format=%B", commit, "--"], options.worktree)),
     definitions,
   });
 }
@@ -534,6 +617,20 @@ export type AutoMergeOptions = {
   readonly forge: Forge;
   readonly output: Output;
   readonly timing: MergeTiming;
+  /** 結末を実行記録に残す。マージの順番の印を放す前に呼ぶ（次の実行が進む前に事実を残す。decisions.md「#467」） */
+  readonly keep?: ((merge: MergeRecord) => void) | undefined;
+  /**
+   * 読めた緊急停止の合図だけの理由（置き場所の合図を読めなかっただけなら null）。マージの操作を送った後は止めるものが
+   * ないので、結果の読み直しを待つかどうかだけに使う（#467）
+   */
+  readonly confirmedStop?: (() => string | null) | undefined;
+  /**
+   * 緊急停止を理由に自動マージを止めると決めたときに呼ぶ。合図を見つけても、人が閉じた・別の形でマージしたなど、ほかの
+   * 理由で終わるときは呼ばない（#467）
+   */
+  readonly halted?: (() => void) | undefined;
+  /** マージの結果を読み直すときに待つ時計。省略時は本物 */
+  readonly clock?: Clock;
   /**
    * 検証ゲートの E2E の順番（gate.ts の E2eTurn。decisions.md「M5 #168」）。同じ okloom run の中で同時に動く
    * ほかの Issue の検証ゲートと E2E が重ならないようにする。省略時は順番を取らない
@@ -700,7 +797,9 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
     // 順番を取った時刻になり、先の実行の finishedAt（放す前に記録する）より前にならない
     const lockWaitMs = Date.now() - startedAt.getTime();
     try {
-      return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
+      const merge = await mergeRounds(options, rounds, lockWaitMs, done, handOff);
+      options.keep?.(merge);
+      return merge;
     } finally {
       try {
         await shared?.release();
@@ -715,6 +814,20 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
     lock.release();
   }
 }
+
+const rulesOf = (approval: ApprovalDecision): string =>
+  approval.hits.map((hit) => hit.rule).join("、");
+
+/** 当たった規則と根拠を、PR のコメントの箇条書きにする */
+const formatHits = (approval: ApprovalDecision): string =>
+  approval.hits
+    .flatMap((hit) => [
+      `- \`${hit.rule}\`：${hit.detail}`,
+      ...(hit.rule === "files_rewritten" || hit.rule === "issue_edited" ? hit.items : []).map(
+        (item) => `  - ${item}`,
+      ),
+    ])
+    .join("\n");
 
 type Done = (
   status: MergeStatus,
@@ -742,16 +855,15 @@ async function mergeRounds(
   };
   const fail = (outcome: MergeRoundOutcome, base: string, commit: string | null) =>
     record({ base, commit, gate: null, approval: null, outcome });
-  /** 緊急停止の合図があれば、マージせずに PR を人に回す。なければ null */
-  const stopIfSignaled = (
-    base: string,
-    commit: string | null,
-    gate: GateSummary | null,
-    approval: ApprovalDecision | null,
-  ): MergeRecord | null => {
-    const reason = options.stop?.() ?? null;
-    if (reason === null) return null;
-    record({ base, commit, gate, approval, outcome: "stopped" });
+  /** 緊急停止の合図があったので、マージせずに PR を人に回す */
+  const halt = (
+    reason: string,
+    round: Omit<MergeRoundRecord, "round" | "ci" | "error" | "outcome"> & {
+      readonly error?: string;
+    },
+  ): MergeRecord => {
+    options.halted?.();
+    record({ ...round, outcome: "stopped" });
     output.stdout(`緊急停止の合図があったので、自動マージを止めて PR を人に回します\n`);
     try {
       forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
@@ -766,6 +878,73 @@ async function mergeRounds(
     } catch (error) {
       output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
     }
+    return done("stopped", reason, { lockWaitMs });
+  };
+  /** 緊急停止の合図があれば halt する。なければ null */
+  const stopIfSignaled = (
+    base: string,
+    commit: string | null,
+    gate: GateSummary | null,
+    approval: ApprovalDecision | null,
+  ): MergeRecord | null => {
+    const reason = options.stop?.() ?? null;
+    return reason === null ? null : halt(reason, { base, commit, gate, approval });
+  };
+  /**
+   * マージの操作を送った後に、印とコメントを 1 つずつ書く。書けないものがあっても残りを書く。Issue だけが開いたまま
+   * 残ることがあるので、次の実行が取り込み直さないよう、Issue の印を最初に付ける
+   */
+  const notifyAfterMerge = (comment: string, markPullRequest: boolean): void => {
+    const { issueNumber } = options;
+    const writes: [string, () => void][] = [
+      [
+        `Issue #${issueNumber} に ${LABEL_NEEDS_HUMAN} を付けられませんでした。次の okloom run が取り込み直すことがあるので、PR の状態と中身を確かめ、片付いていれば Issue を閉じ、そうでなければこのラベルを付けてください`,
+        () => forge.editLabels(issueNumber, { add: [LABEL_NEEDS_HUMAN] }),
+      ],
+    ];
+    if (markPullRequest) {
+      writes.push([
+        `PR に ${LABEL_NEEDS_REVIEW} を付けられませんでした`,
+        () => forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]),
+      ]);
+    }
+    writes.push([
+      "PR にコメントを書けませんでした",
+      () => forge.commentPullRequest(pullRequest, comment),
+    ]);
+    for (const [problem, write] of writes) {
+      try {
+        write();
+      } catch (error) {
+        output.stderr(`okloom: ${problem}: ${unwrittenReason(error)}\n`);
+      }
+    }
+  };
+  /** マージされたかが分からないまま、人に回す */
+  const leaveUnknown = (reason: string, details: string): MergeRecord => {
+    output.stderr(`okloom: ${reason}: ${details}\n`);
+    notifyAfterMerge(
+      formatMergeUnknownComment({
+        runId: options.runId,
+        issueNumber: options.issueNumber,
+        reason,
+        details,
+      }),
+      true,
+    );
+    return done("unknown", reason, { lockWaitMs });
+  };
+  /** 判定と違う形でマージされていたので、マージ後の検証も Issue を閉じる処理もせずに、人に知らせる */
+  const leaveMergedElsewhere = (reason: string): MergeRecord => {
+    output.stderr(`okloom: ${reason}\n`);
+    notifyAfterMerge(
+      formatMergedElsewhereComment({
+        runId: options.runId,
+        issueNumber: options.issueNumber,
+        reason,
+      }),
+      false,
+    );
     return done("stopped", reason, { lockWaitMs });
   };
 
@@ -883,18 +1062,13 @@ async function mergeRounds(
       // 前の検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも確かめる（#438）
       verifyCommits(worktree, base, commit);
       const config = readConfigAtRef({ repoDir: checkedCwd(worktree), ref: base, projectDir });
-      const labels = forge.issueLabels(options.issueNumber);
-      approval = judgeApproval({
+      const readIssue = (): IssueNow =>
+        readIssueNow(forge, options.issueNumber, options.issueDigest, options.issueAnswers);
+      /** Issue のほかの、この巡では変わらない材料 */
+      const material = {
         rules: config.approval,
         projectDir,
         changes: parseNumstat(judgedNumstat(worktree, base, commit)),
-        issueLabels: labels,
-        issueEdit: readIssueEdit(
-          forge,
-          options.issueNumber,
-          options.issueDigest,
-          options.issueAnswers,
-        ),
         e2e,
         unverifiedPlatforms,
         // 回し直した ①② でサンドボックスの外で動かしたコマンドがあれば人に回す（#372）
@@ -907,8 +1081,6 @@ async function mergeRounds(
         ),
         modes: config.modes,
         profile: config.profile,
-        // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
-        ...incidentApprovalInput(labels, config.incident),
         // 依存の脆弱性の対応（#298）は、最新のベースとマージするコミットの lock ファイルで確かめ直す
         vulnerability:
           options.vulnerability === undefined || options.vulnerability === null
@@ -922,17 +1094,22 @@ async function mergeRounds(
                   headCommit: commit,
                 }),
               },
-      });
+      };
+      const judge = (issue: IssueNow): ApprovalDecision =>
+        judgeApproval({
+          ...material,
+          issueLabels: issue.labels,
+          issueEdit: issue.edit,
+          issueClosed: issue.closed,
+          // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
+          ...incidentApprovalInput(issue.labels, config.incident),
+        });
+      approval = judge(readIssue());
       if (!approval.autoMerge) {
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
         return handOff(
-          `マージの直前の承認判定で、人に回す規則に当たりました（${approval.hits.map((hit) => hit.rule).join("、")}）`,
-          approval.hits
-            .flatMap((hit) => [
-              `- \`${hit.rule}\`：${hit.detail}`,
-              ...(hit.rule === "files_rewritten" ? hit.items : []).map((item) => `  - ${item}`),
-            ])
-            .join("\n"),
+          `マージの直前の承認判定で、人に回す規則に当たりました（${rulesOf(approval)}）`,
+          formatHits(approval),
           lockWaitMs,
         );
       }
@@ -958,6 +1135,7 @@ async function mergeRounds(
             : forge.ci.workflowRuns(commit);
         const step = nextMergeStep(view, {
           headCommit: commit,
+          baseBranch: options.baseBranch,
           ci: ciProgress(expectation, view.checks, runs),
         });
         if (step.kind === "wait") {
@@ -995,38 +1173,84 @@ async function mergeRounds(
           return handOff(step.reason, "", lockWaitMs);
         }
         if (step.kind === "merge" && remoteHead(options.baseBranch, worktree) === base) {
-          // CI を待つ間に Issue が書き換えられていないか、マージの直前にもう一度確かめる（M2 #58）
-          const edit = readIssueEdit(
-            forge,
-            options.issueNumber,
-            options.issueDigest,
-            options.issueAnswers,
-          );
-          if (edit !== null) {
+          // CI を待つ間に人が Issue を変えていないか、読み直して承認判定をやり直す（M2 #58・#467）
+          approval = judge(readIssue());
+          if (!approval.autoMerge) {
             record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
             return handOff(
-              edit.answers === undefined
-                ? "マージの直前に読み直すと、取り込んだ後に Issue の題名か本文が変わっていました（issue_edited）"
-                : "マージの直前に読み直すと、取り込んだ後に Issue の題名か本文、または答えに使ったコメントが変わっていました（issue_edited）",
-              edit.untrusted.map((line) => `- ${line}`).join("\n"),
+              `CI を待った後に Issue を読み直すと、人に回す規則に当たりました（${rulesOf(approval)}）`,
+              formatHits(approval),
               lockWaitMs,
             );
           }
           const beforeMerge = stopIfSignaled(base, commit, gateSummary, approval);
           if (beforeMerge !== null) return beforeMerge;
           // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
-          forge.mergePullRequest(pullRequest, {
-            headCommit: commit,
-            body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\n${options.trailers}\n`,
-          });
-          record({ base, commit, gate: gateSummary, approval, outcome: "merged" });
+          let failure: string | null = null;
           try {
-            mergeCommit = forge.viewPullRequest(pullRequest).mergeCommit;
+            forge.mergePullRequest(pullRequest, {
+              headCommit: commit,
+              body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\n${options.trailers}\n`,
+            });
           } catch (error) {
+            if (!(error instanceof ForgeError)) throw error;
+            failure = clipError(error.message);
+          }
+          if (failure !== null) {
             output.stderr(
-              `okloom: マージでできたコミットを読めませんでした: ${afterMergeProblem(error)}\n`,
+              `okloom: マージの操作が失敗で返ったので、PR を読み直して確かめます: ${failure}\n`,
             );
           }
+          // 操作の返事ではなく、読み直した事実で決める（#467）。失敗で返ってもマージされていることがあり、成功で返っても
+          // マージキューに入っただけのことがある
+          const result = await readMergeResult({
+            view: () => forge.viewPullRequest(pullRequest),
+            headCommit: commit,
+            baseBranch: options.baseBranch,
+            pollMs: timing.pollMs,
+            stop: () => options.confirmedStop?.() ?? null,
+            clock: options.clock ?? systemClock,
+          });
+          const at = {
+            base,
+            commit,
+            gate: gateSummary,
+            approval,
+            ...(failure === null ? {} : { error: failure }),
+          };
+          if (result.kind === "closed") {
+            record({ ...at, outcome: "stopped" });
+            output.stdout(`自動マージをやめました: ${result.reason}\n`);
+            return done("stopped", result.reason, { lockWaitMs });
+          }
+          if (result.kind === "elsewhere") {
+            record({ ...at, outcome: "stopped" });
+            return leaveMergedElsewhere(result.reason);
+          }
+          if (result.kind === "open" && failure !== null) {
+            if (result.stopped !== null) return halt(result.stopped, at);
+            throw new MergeError(
+              `${failure}\n読み直した時点では、PR は開いたままで、マージされていませんでした`,
+            );
+          }
+          if (result.kind !== "merged") {
+            const reason =
+              failure !== null
+                ? "マージの操作が失敗で返り、読み直しても、PR がマージされたかを確かめられませんでした"
+                : result.kind === "open"
+                  ? "マージの操作は受け付けられましたが、PR はまだマージされていません"
+                  : "マージの操作は受け付けられましたが、PR がマージされたかを確かめられませんでした";
+            const last =
+              result.kind === "open"
+                ? "読み直した時点では、PR は開いたままでした（マージキューに入ったなど）"
+                : result.error;
+            const error = clipError([failure, last].filter((line) => line !== null).join("\n"));
+            record({ ...at, outcome: "error", error });
+            return leaveUnknown(reason, error);
+          }
+          record({ ...at, outcome: "merged" });
+          mergeCommit = result.mergeCommit;
+          if (failure !== null) output.stdout("読み直すと、判定したコミットでマージ済みでした\n");
           output.stdout(`PR をマージしました（${mergeCommit?.slice(0, 7) ?? "コミットは不明"}）\n`);
           return await checkAfterMerge(options, mergeCommit, lockWaitMs, done);
         }

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { judgeCiExpectation } from "./ci-expectation.ts";
+import { MERGE_IN_PROGRESS } from "./forge.ts";
 import {
   GITLAB_PIPELINE,
   GitLab,
@@ -128,6 +129,7 @@ test("書き手の権限は置き場所の名前の形で読み、読めた名�
     bodyEditors: [],
     titleEditors: [],
     complete: true,
+    labels: [],
   };
   assert.equal(judgeIssue(issue, permissions).accepted, true);
   // 権限を読んでいない（GitHub の形でもない）名前は受け付けない
@@ -266,7 +268,32 @@ test("GitLab CI の定義：読み取れない書き方でも「来ない」に�
   }
 });
 
-test("開いている MR のブランチ名は、このプロジェクトから出した MR のものだけ（#441）", () => {
+test("Issue の中身と一緒にいまのラベルを読み、1 回で読み切れない数なら null にする（#467）", () => {
+  const state = join(work, "labels-state.json");
+  const labels = (count: number) => Array.from({ length: count }, (_, i) => `l${i}`);
+  const issue = (iid: number, count: number) => ({
+    iid,
+    title: "t",
+    description: "b",
+    labels: labels(count),
+  });
+  writeFileSync(state, JSON.stringify({ issues: [issue(1, 100), issue(2, 101)] }));
+  const gitlab = new GitLab({
+    cwd: work,
+    host: "gitlab.example.test",
+    project: "group/app",
+    env: {
+      ...process.env,
+      OKLOOM_GLAB: join(import.meta.dirname, "testing", "fake-glab.ts"),
+      OKLOOM_FAKE_GLAB_STATE: state,
+    },
+  });
+  assert.deepEqual(gitlab.issueContent(1).labels, labels(100));
+  assert.equal(gitlab.issueContent(2).labels, null);
+  assert.equal(gitlab.issueLabels(2).length, 101);
+});
+
+test("開いている MR のブランチ名は、このプロジェクトから出した MR のものだけ（#441）。マージの処理の途中（locked）も含め、処理中と分かる形で返す（#467）", () => {
   const state = join(work, "heads-state.json");
   const mr = (iid: number, extra: Record<string, unknown> = {}) => ({
     iid,
@@ -282,10 +309,29 @@ test("開いている MR のブランチ名は、このプロジェクトから�
   });
   writeFileSync(
     state,
-    JSON.stringify({ issues: [], mergeRequests: [mr(1), mr(2, { source_project_id: 9 })] }),
+    JSON.stringify({
+      issues: [],
+      mergeRequests: [
+        mr(1),
+        mr(2, { source_project_id: 9 }),
+        mr(3, { state: "locked" }),
+        mr(4, { state: "merged" }),
+      ],
+    }),
   );
+  // MR の head は、偽の glab が origin のブランチから読む
+  const cwd = repo("heads", join(work, "heads", ".git"));
+  const identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+  for (const args of [
+    ["checkout", "--quiet", "-B", "main"],
+    [...identity, "commit", "--quiet", "--allow-empty", "-m", "x"],
+    ["branch", "okloom/issue-3-run"],
+  ]) {
+    const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+  }
   const gitlab = new GitLab({
-    cwd: work,
+    cwd,
     host: "gitlab.example.test",
     project: "group/app",
     env: {
@@ -294,5 +340,7 @@ test("開いている MR のブランチ名は、このプロジェクトから�
       OKLOOM_FAKE_GLAB_STATE: state,
     },
   });
-  assert.deepEqual(gitlab.listOpenPullRequestHeads(), ["okloom/issue-1-run"]);
+  assert.deepEqual(gitlab.listOpenPullRequestHeads(), ["okloom/issue-1-run", "okloom/issue-3-run"]);
+  const { state: shown, mergeStateStatus } = gitlab.viewPullRequest(mr(3).web_url);
+  assert.deepEqual([shown, mergeStateStatus], ["OPEN", MERGE_IN_PROGRESS]);
 });

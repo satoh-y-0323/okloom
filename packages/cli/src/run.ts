@@ -294,6 +294,7 @@ import {
 } from "./staging.ts";
 import {
   CHECKPOINT_LABELS,
+  confirmedStopOf,
   createStopGuard,
   formatStoppedIssueComment,
   formatStopReason,
@@ -341,7 +342,7 @@ import {
   issueWriters,
   judgeIssue,
   type Permission,
-  readIssueEdit,
+  readIssueNow,
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
@@ -443,7 +444,7 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
             1 = Issue を人に回した・戻した・隔離した、マージ後のベースブランチの検証で落ちた、
-                または失敗した。同時に進めたときは、1 件でも 1 なら 1
+                自動マージされたかを確かめられなかった、または失敗した。同時に進めたときは、1 件でも 1 なら 1
             3 = 緊急停止の合図があったので、取り込まなかったか途中で止めた（1 に当たるものがなければ）
 
 オプション:
@@ -1496,9 +1497,11 @@ export function formatIssueOutcome(
                 : "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
               : merge.status === "needs_review"
                 ? "PR を作り、自動マージせずに人に回しました"
-                : record.stop !== null
-                  ? "PR を作りました（緊急停止で自動マージを止めました）"
-                  : "PR を作りました（人が自動マージを止めました）";
+                : merge.status === "unknown"
+                  ? "PR を作りましたが、自動マージされたかを確かめられず、人に回しました"
+                  : record.stop !== null
+                    ? "PR を作りました（緊急停止で自動マージを止めました）"
+                    : `PR を作りました（自動マージをやめました${merge.reason === null ? "" : `：${merge.reason}`}）`;
       return `Issue #${number}: ${what}: ${record.pullRequest ?? ""}${where}${tail}`;
     }
     case "needs_human":
@@ -3963,6 +3966,8 @@ export function judgePassed(input: {
   readonly observed: readonly Observation[];
   readonly issueLabels: readonly string[];
   readonly issueEdit: { readonly untrusted: readonly string[] } | null;
+  /** 実行中に Issue が閉じられたか。省略時は閉じられていない */
+  readonly issueClosed?: boolean;
   /** テストの品質の硬いルールの結果（#347）。動かしていなければ null か省略 */
   readonly testQuality?: TestQualityResult | null;
 }): PassedJudgment {
@@ -3994,6 +3999,7 @@ export function judgePassed(input: {
     projectDir: input.projectDir,
     changes,
     issueLabels: input.issueLabels,
+    issueClosed: input.issueClosed ?? false,
     issueEdit: input.issueEdit,
     e2e,
     unverifiedPlatforms: gate.mobilePlatforms?.unverified ?? [],
@@ -4089,15 +4095,17 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const { forge, output, log, runDir, headCommit } = context;
   const summary = log.record;
   const { worktree, branch } = summary;
+  const issueNow = readIssueNow(
+    forge,
+    summary.issue.number,
+    context.issueDigest,
+    context.issueAnswers,
+  );
   const { approval, verification, changes, commits, e2e } = judgePassed({
     ...context,
-    // 取り込んだ後に Issue が書き換えられていれば人に回す（decisions.md M2 #58）
-    issueEdit: readIssueEdit(
-      forge,
-      summary.issue.number,
-      context.issueDigest,
-      context.issueAnswers,
-    ),
+    // 取り込んだ後に Issue が書き換えられたか、閉じられていれば人に回す（decisions.md「M2 #58」「#467」）
+    issueEdit: issueNow.edit,
+    issueClosed: issueNow.closed,
   });
   output.stdout(
     approval.autoMerge
@@ -4178,8 +4186,10 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
 
   // 自動マージ（decisions.md M2 #57）。PR が開いている間は Issue を取り込み直さないので、印は先に外してよい
   let exitCode = 0;
-  /** 自動マージの途中で見つけた緊急停止 */
+  /** 自動マージを止めた緊急停止 */
   const found: { stop: StopRecord | null } = { stop: null };
+  /** 最後に見つけた合図。止めた理由になったとき（halted）だけ found に移す */
+  let seen: StopRecord | null = null;
   /** 記録を書けないまま、無人でマージしない */
   const leaveToHuman = (problem: LogWriteError): void => {
     exitCode = 1;
@@ -4223,6 +4233,10 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         forge,
         output,
         timing: context.timing,
+        keep: (merge) => {
+          // 監査ログが途中で読んでも、止めた理由が欠けないようにする
+          log.keep(found.stop === null ? { merge } : { merge, stop: found.stop });
+        },
         e2eTurn: context.e2eTurn,
         locks: context.locks,
         by: context.by,
@@ -4232,8 +4246,15 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
           settings: context.config.sandbox,
         },
         stop: () => {
-          found.stop = context.stopGuard("merge");
-          return found.stop === null ? null : formatStopReason(found.stop);
+          seen = context.stopGuard("merge");
+          return seen === null ? null : formatStopReason(seen);
+        },
+        confirmedStop: () => {
+          seen = confirmedStopOf(context.stopGuard("merge"));
+          return seen === null ? null : formatStopReason(seen);
+        },
+        halted: () => {
+          found.stop = seen;
         },
       });
     } catch (error) {
@@ -4245,13 +4266,9 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     leaveToHuman(unwritable);
   } else if (merge !== null) {
     log.keep({ merge });
-    if (merge.status === "base_failed") exitCode = 1;
-    if (merge.status === "stopped" && found.stop !== null) {
-      // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
-      exitCode = STOP_EXIT_CODE;
-    } else {
-      found.stop = null;
-    }
+    if (merge.status === "base_failed" || merge.status === "unknown") exitCode = 1;
+    // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
+    if (found.stop !== null) exitCode = STOP_EXIT_CODE;
     if (merge.mergeCommit !== null) {
       await closeMergedIssue(
         forge,

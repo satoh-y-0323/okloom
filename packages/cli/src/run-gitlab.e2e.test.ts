@@ -407,16 +407,19 @@ test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格
 });
 
 // 上の試験の後に置く。待つ上限を過ぎても閉じられない場面は、偽の時計で run.test.ts が確かめる（#266）
-test("GitLab：既定のブランチ以外へのマージでは、待たずにこれまでどおりの理由で Okloom が閉じる", () => {
+test("GitLab：既定のブランチ以外へのマージでは、待たずにこれまでどおりの理由で Okloom が閉じる。マージの返事だけが失敗しても、MR を読み直して同じところまで進む（#467）", () => {
   git(["push", "--quiet", "origin", "main:trial"], user);
   const s = scenario(
     "close-non-default",
     [issueOf(7, "value を ok4 にする", "dev.user")],
     [worker("ok4", ["Issue #7"]), evaluator(true)],
+    { loseMergeReply: { status: 502, message: "502 Bad Gateway" } },
   );
   const result = s.run("--base", "trial");
   assert.equal(result.status, 0, result.detail);
   assert.equal(s.state().mergeRequests?.[0]?.target_branch, "trial", result.detail);
+  assert.match(result.stderr, /マージの操作が失敗で返ったので.*HTTP 502/, result.detail);
+  assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
   assert.doesNotMatch(result.stdout, /閉じられるのを待ちます/, result.detail);
   assert.match(
     result.stdout,
@@ -430,6 +433,38 @@ test("GitLab：既定のブランチ以外へのマージでは、待たずに�
     /`trial` はリポジトリの既定のブランチではないので/,
   );
   assert.equal(git(["show", "refs/heads/trial:app/src/value.txt"], remote), "ok4");
+});
+
+test("GitLab：パイプラインを待つ間に Issue に okloom:no-auto-merge が付いて閉じられたら、マージせずに人に回す（#467）", () => {
+  const s = scenario(
+    "closed-during-ci",
+    [issueOf(8, "value を ok8 にする", "dev.user")],
+    [worker("ok8", ["Issue #8"]), evaluator(true)],
+    {
+      pipeline: { status: "success", pendingViews: 1 },
+      issueEdits: [
+        {
+          on: "GET merge_requests/:n",
+          issue: 8,
+          addLabels: ["okloom:no-auto-merge"],
+          close: true,
+          editor: "dev.user",
+        },
+      ],
+    },
+  );
+  const before = remoteMain();
+  const result = s.run();
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /CI を待った後に Issue を読み直すと、人に回す規則に当たりました（no_auto_merge_label、issue_closed）/,
+    result.detail,
+  );
+  const [mr] = s.state().mergeRequests ?? [];
+  assert.equal(mr?.state, "opened");
+  assert.deepEqual(mr?.labels, ["okloom:needs-review"]);
+  assert.equal(remoteMain(), before);
 });
 
 test("GitLab：okloom security は GitHub のアドバイザリーが前提なので、何も読まずに理由を示して止まる", () => {

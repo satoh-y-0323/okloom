@@ -70,9 +70,9 @@
  *       ときだけ閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
- * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにもできる（緊急停止の試験）。
+ * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにも、close で閉じたことにもできる。
  * 状態の failOnce で、引数が決まった並びで始まる次の呼び出しを、決まったエラー出力と終了コードで 1 回だけ失敗させる
- * （自動マージの途中の失敗の試験）。
+ * （自動マージの途中の失敗の試験）。状態の loseMergeReply で、pr merge がマージした後に失敗で返る。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする（state-lock.ts）。
@@ -225,6 +225,8 @@ export type FakeGhIssueEdit = {
   readonly reply?: { readonly id: string; readonly body: string | null };
   /** Issue にラベルを付ける（付けた人は editor。ラベルは状態の labels になくても足す） */
   readonly addLabels?: readonly string[];
+  /** Issue を閉じる */
+  readonly close?: boolean;
   readonly editor: FakeGhActor;
 };
 
@@ -263,6 +265,14 @@ export type FakeGhState = {
    * 1 回だけ失敗させる（自動マージの途中の失敗の再現。M7 #286）。使ったら消す
    */
   failOnce?: Array<{ args: string[]; stderr: string; exitCode: number }>;
+  /**
+   * 次の pr merge が、マージした後に、このエラー出力と終了コード 1 で返る（マージの返事だけが届かない。#467）。
+   * 続く pr view も failNextViews 回だけ同じエラー出力で失敗する（既定 0）。使ったら消す
+   */
+  loseMergeReply?: {
+    stderr: string;
+    failNextViews?: number;
+  };
   /**
    * リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く。
    * `gh repo view --json defaultBranchRef` もこれを返す
@@ -571,6 +581,10 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
               body: issue.body,
               url: `https://github.com/example/repo/issues/${issue.number}`,
               state: issue.state ?? "OPEN",
+              labels: {
+                totalCount: issue.labels.length,
+                nodes: issue.labels.slice(0, 100).map((name) => ({ name })),
+              },
               author: actorJson(issue.author === undefined ? "maintainer" : issue.author),
               userContentEdits: { totalCount: edits.length, nodes: edits },
               timelineItems: { totalCount: renames.length, nodes: renames },
@@ -806,6 +820,7 @@ function handle(statePath: string): void {
       closedAt: pr.closedAt ?? null,
       isDraft: false,
       labels: (pr.labels ?? []).map((name) => ({ id: `L_${name}`, name })),
+      baseRefName: pr.base,
       headRefOid: prState === "OPEN" ? head : (pr.mergedHeadCommit ?? pr.headCommit),
       mergeStateStatus: mergeable ? "CLEAN" : "DIRTY",
       reviewDecision: "",
@@ -917,6 +932,21 @@ function handle(statePath: string): void {
         const issue = state.issues.find((i) => String(i.number) === match[1]);
         if (issue !== undefined) issue.state = "CLOSED";
       }
+    }
+    const lost = state.loseMergeReply;
+    if (lost !== undefined) {
+      delete state.loseMergeReply;
+      const { stderr, failNextViews = 0 } = lost;
+      state.failOnce = [
+        ...(state.failOnce ?? []),
+        ...Array.from({ length: failNextViews }, () => ({
+          args: ["pr", "view"],
+          stderr,
+          exitCode: 1,
+        })),
+      ];
+      process.stderr.write(`${stderr}\n`);
+      process.exitCode = 1;
     }
   } else if (group === "issue" && command === "close") {
     if (one("--reason") !== "completed")
@@ -1081,6 +1111,7 @@ function handle(statePath: string): void {
       issue.body = edit.body;
       issue.bodyEditors = [...(issue.bodyEditors ?? []), edit.editor];
     }
+    if (edit.close === true) issue.state = "CLOSED";
     for (const label of edit.addLabels ?? []) {
       if (!issue.labels.includes(label)) issue.labels.push(label);
       issue.labelEvents = [

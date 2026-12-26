@@ -800,14 +800,15 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       ["pr", "view", pr, "--json", PULL_REQUEST_VIEW_FIELDS.join(",")],
       "gh pr view",
     ) as Record<string, unknown>;
-    const { state, isDraft, headRefOid, mergeStateStatus, reviewDecision } = raw;
+    const { state, isDraft, headRefOid, baseRefName, mergeStateStatus, reviewDecision } = raw;
     if (
       typeof state !== "string" ||
       typeof headRefOid !== "string" ||
+      typeof baseRefName !== "string" ||
       typeof mergeStateStatus !== "string"
     ) {
       throw new GitHubError(
-        "gh pr view の出力に、state・headRefOid・mergeStateStatus の足りないものがあります",
+        "gh pr view の出力に、state・headRefOid・baseRefName・mergeStateStatus の足りないものがあります",
       );
     }
     const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
@@ -816,6 +817,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       isDraft: isDraft === true,
       labels: labelNames(raw.labels),
       headRefOid,
+      baseRefName,
       mergeStateStatus,
       reviewDecision: typeof reviewDecision === "string" ? reviewDecision : "",
       checks: Array.isArray(raw.statusCheckRollup) ? raw.statusCheckRollup.map(toCheck) : [],
@@ -1053,6 +1055,7 @@ const PULL_REQUEST_VIEW_FIELDS = [
   "isDraft",
   "labels",
   "headRefOid",
+  "baseRefName",
   "mergeStateStatus",
   "reviewDecision",
   "statusCheckRollup",
@@ -1111,10 +1114,14 @@ function toIssue(value: unknown): Issue {
 /** 書き換えの履歴を読む上限。超えたら読み切れないとして、Issue を受け付けない */
 const HISTORY_LIMIT = 100;
 
+/** Issue と一緒に読むラベルの上限（GitHub の Issue に付けられる数の上限） */
+const ISSUE_LABEL_LIMIT = 100;
+
 const ISSUE_CONTENT_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
       number title body url state
+      labels(first: ${ISSUE_LABEL_LIMIT}) { totalCount nodes { name } }
       author { __typename login }
       userContentEdits(first: ${HISTORY_LIMIT}) { totalCount nodes { editor { __typename login } } }
       timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: ${HISTORY_LIMIT}) {
@@ -1306,7 +1313,16 @@ function toIssueContent(raw: unknown, number: number): IssueContent {
     bodyEditors: edits.nodes.map((editor) => toWriter(editor, "editor")),
     titleEditors: renames.nodes.map((actor) => toWriter(actor, "editor")),
     complete: edits.complete && renames.complete,
+    labels: allLabelNames(v.labels),
   };
+}
+
+/** Issue の GraphQL のラベル。すべては読めていなければ null */
+function allLabelNames(value: unknown): string[] | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { totalCount, nodes } = value as Record<string, unknown>;
+  const names = labelNames(nodes);
+  return names.length === totalCount ? names : null;
 }
 
 function toIssueComments(raw: unknown, number: number): IssueComments {

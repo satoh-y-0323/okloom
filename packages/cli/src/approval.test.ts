@@ -290,6 +290,17 @@ test("取り込んだ後に Issue の題名か本文が変わっていたら、�
   assert.deepEqual(untrusted.hits[1]?.items, ["Issue の本文を書き換えた人 someone：権限なし"]);
 });
 
+test("実行中に Issue が閉じられたら、規則に関係なく人に回し、人がすることを示す（#467）", () => {
+  const closed = { ...clean, issueClosed: true };
+  assert.deepEqual(rulesOf(closed), ["issue_closed"]);
+  assert.deepEqual(rulesOf({ ...closed, rules: null }), ["issue_closed", "not_configured"]);
+  assert.match(
+    judgeApproval(closed).hits[0]?.detail ?? "",
+    /実行中に Issue が閉じられた.*PR を見てマージし、取りやめるなら PR を閉じて/,
+  );
+  assert.deepEqual(rulesOf({ ...clean, issueClosed: false }), []);
+});
+
 test("git diff --numstat -z の出力を読む（バイナリ・空白や日本語を含むパス）", () => {
   assert.deepEqual(parseNumstat("3\t1\tsrc/a.ts\0-\t-\timg/a b.png\0" + "0\t2\tdocs/日本語.md\0"), [
     { path: "src/a.ts", added: 3, deleted: 1 },

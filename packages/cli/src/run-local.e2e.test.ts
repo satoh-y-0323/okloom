@@ -343,7 +343,7 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
   assert.equal(unreadable.metrics.pullRequests.unreadable.length, 2, unreadable.run.detail);
   assert.match(
     unreadable.run.stderr,
-    /PR の経過を読めません（結末を「PR の経過を読めない」に数えます）: file:.+#pr-1: お試しモード: 手元の PR .+ がありません/,
+    /PR の経過を読めません（結末を「PR の経過か、マージした側が分からない」に数えます）: file:.+#pr-1: お試しモード: 手元の PR .+ がありません/,
     unreadable.run.detail,
   );
   assert.doesNotMatch(unreadable.run.stderr, /\n\s+at /, "スタックトレースを出さない");
