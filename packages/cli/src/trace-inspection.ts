@@ -26,7 +26,7 @@ import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
 import type { StopHookLine, StopHookSummary } from "./records.ts";
-import { ANY, analyzeShell, type ShellAnalysis } from "./shell-writes.ts";
+import { analyzeShell, withoutMarks } from "./shell-writes.ts";
 import { isShortened, type Trace, type TraceHookEntry, type TraceToolEntry } from "./trace.ts";
 
 export const INSPECTION_STATUSES = ["pass", "fail", "not_applicable"] as const;
@@ -515,21 +515,22 @@ function shellSecretPaths(
   hit: (path: string) => boolean,
 ): string[] {
   const options = { cwd: workDir, env: {}, home: "~", platform: process.platform };
-  const found = new Set<string>();
-  let analyzed: ShellAnalysis | null = null;
   try {
-    if (!isShortened(command)) analyzed = analyzeShell(command, options, powershell);
+    const analyzed = isShortened(command) ? null : analyzeShell(command, options, powershell);
+    if (analyzed?.complete === true) {
+      const found = new Set<string>();
+      for (const read of analyzed.reads) {
+        // cd の後の相対パスは、移った先から見る
+        const moved = read.cwd !== workDir && !/^(?:[\\/~]|[A-Za-z]:)/.test(read.path);
+        if (hit(read.path) || (moved && hit(`${read.cwd}/${read.path}`)))
+          found.add(withoutMarks(read.path));
+      }
+      return [...found];
+    }
   } catch {
-    // 下で粗く数える
+    // 解析か照合が終わらなければ、下で粗く数える
   }
-  if (analyzed?.complete !== true) return coarseSecretPaths(command, hit);
-  for (const read of analyzed.reads) {
-    // cd の後の相対パスは、移った先から見る
-    const moved = read.cwd !== workDir && !/^(?:[\\/~]|[A-Za-z]:)/.test(read.path);
-    if (hit(read.path) || (moved && hit(`${read.cwd}/${read.path}`)))
-      found.add(read.path.replaceAll(ANY, "…"));
-  }
-  return [...found];
+  return coarseSecretPaths(command, hit);
 }
 
 /**

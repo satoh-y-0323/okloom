@@ -920,7 +920,7 @@ test("tests：E2E 以外のテストの置き場所を読み、isTestPath は e2
 test("tests：ワイルドカードを区切りと大文字小文字によらず照らし、tests のほかには書かせない（M6 #222）", () => {
   const result = validateConfig({
     ...minimal,
-    tests: ["src/**/*.test.ts", "lib/*_test.py", "spec/**/"],
+    tests: ["src/**/*.test.ts", "lib/*_test.py", "spec/**/", "packages/*/checks"],
   });
   assert.ok(result.ok);
   const config = result.config;
@@ -931,6 +931,7 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
     "./src/x.test.ts",
     "lib/a_test.py",
     "spec/a/b.rb",
+    "packages/a/checks/x/y.ts",
   ]) {
     assert.equal(isTestPath(config, path), true, path);
   }
@@ -941,6 +942,7 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
     "lib/a/b_test.py",
     "lib/a_test.pyc",
     "spec",
+    "packages/a/b/checks/x.ts",
   ]) {
     assert.equal(isTestPath(config, path), false, path);
   }
@@ -1211,6 +1213,12 @@ test("expandBraces：bash と同じに、区切りのある波かっこだけを
   // 上限を超える展開は、展開する波かっこを `*` にした 1 つの語にする
   assert.deepEqual(expandBraces("x{1..100000}.pem"), ["x*.pem"]);
   assert.deepEqual(expandBraces("{a,b}{1..20}{1..20}"), ["***"]);
+  // 閉じない波かっこ・深い入れ子・長い並びでも終わる（#462）
+  const n = 50_000;
+  assert.deepEqual(expandBraces("{".repeat(n)), ["{".repeat(n)]);
+  assert.deepEqual(expandBraces("{a,b}".repeat(n)), ["*".repeat(n)]);
+  assert.deepEqual(expandBraces("{a,".repeat(n) + "}".repeat(n)), ["*"]);
+  assert.deepEqual(expandBraces(`${"{".repeat(n)}a,b${"}".repeat(n)}`).length, 2);
 });
 
 test("matchSecretPath：区切りのない波かっこは文字として、区切りのある波かっこは展開して照らす", () => {

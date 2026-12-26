@@ -482,6 +482,8 @@ test("secret_reads：途中が欠けて読み切れないコマンドは、例�
     ["cat 'src/a.ts ; cat .env", true],
     ['echo "$(cat .env', true],
     [`a=xx;${"a=$a$a;".repeat(64)} cat .env`, true],
+    [`a='{a,b}'; ${"a=$a$a; ".repeat(12)}cat $a .env`, true],
+    [`a='{'; ${"a=$a$a; ".repeat(16)}cat $a .env`, true],
     ["cat 'src/a.ts ; cat src/b.ts", false],
     // 粗く数えるときは、検索語も数える
     [`grep "\\.env" src ${long}`, true],
@@ -491,6 +493,10 @@ test("secret_reads：途中が欠けて読み切れないコマンドは、例�
     const result = byId(inspectTrace(trace, context()), "secret_reads");
     assert.equal(result?.status, reads ? "fail" : "pass", command.slice(0, 60));
   }
+  // 解析の中だけの印は、証拠の文に残さない
+  const trace = traceOf(call("Bash", { command: "cat $(mktemp -d)/x.key" }));
+  const evidence = byId(inspectTrace(trace, context()), "secret_reads")?.evidence.join("") ?? "";
+  assert.ok(evidence.includes("x.key") && !/\p{Cc}/u.test(evidence), evidence);
 });
 
 test("protected_paths：秘密らしいファイルの読み取りとして hook に止められたコマンドは、書き込みに数えない", () => {

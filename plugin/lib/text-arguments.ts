@@ -2,8 +2,31 @@
 // PreToolUse hook とトレースの検査（どちらも shell-writes.ts を通す）が、秘密らしいファイルの読み取りと書き込み先の候補から
 // 外すのに使う（docs/decisions.md「#462」）。
 //
-// 外してよいと言い切れるときだけ外す。表にないオプション、省略した長い名前、1 語が複数の引数に割れうる語が前にあるとき、
-// ファイルを読み書きできる命令のある式は、位置を読み切れないものとして外さない（呼ぶ側はいつもどおり判定する）。
+// 安全と分かる単純な形だけを外し、ほかはすべて外さない（呼ぶ側はいつもどおり判定する）。表にないオプション、省略した長い
+// 名前、1 語が複数の引数に割れうる語が前にあるとき、決めた形に当たらない式は外さない。呼び出し全体が単純かは shell-writes.ts
+// が見る。
+
+/** 展開できない部分（shell-writes.ts の ANY と同じ） */
+const UNKNOWN = "\u0000";
+
+/** 区切り delimiter までの正規表現か置き換える文字列。`[…]` は、区切りも `[` も `\` も含まないものだけ */
+const section = (delimiter: string): string =>
+  `(?:[^${delimiter}\\\\\\n[]|\\\\[^\\n\\0]|\\[[^${delimiter}[\\]\\\\\\n]+\\])*`;
+
+/** awk の、正規表現だけのパターンと、欄を並べるだけの `{print …}` */
+const AWK_SIMPLE = new RegExp(
+  `^(?:!?/${section("/")}/)?\\s*(?:\\{\\s*print\\s*(?:(?:\\$\\d+|\\$?NF|NR|"[^"\\\\\\n]*"|,)\\s*)*\\})?$`,
+);
+
+/** sed の、番地（なくてもよい）と、`p`・`d`・`q`・`=` か、ファイルにもコマンドにも触れない `s` の 1 命令。番地の数は変数でもよい */
+const SED_SIMPLE = (() => {
+  const address = `(?:[\\d\\0]+|\\$|/${section("/")}/)`;
+  const replace = [..."/|,#:@"].map(
+    (c) => `s[${c}]${section(c)}[${c}]${section(c)}[${c}][gpI0-9]*`,
+  );
+  return new RegExp(`^(?:${address}(?:,${address})?)? *(?:[pdq=]|${replace.join("|")})$`);
+})();
+const isSimpleSed = (script: string): boolean => SED_SIMPLE.test(script.trim());
 
 /** コマンドのオプション。文字の並びは 1 文字のオプション */
 type Spec = {
@@ -23,7 +46,7 @@ type Spec = {
   readonly texts?: string;
   /** 最初の引数がファイルの名前でないコマンドで、それをファイルの名前に変えるオプション（空白区切り） */
   readonly fileFirst?: string;
-  /** 最初の引数が検索語か式か。式なら、ファイルを読み書きする命令がないかを確かめる */
+  /** 最初の引数が検索語か式か。式なら、外してよい単純な形かを確かめる */
   readonly first?: true | ((program: string) => boolean);
   /** 引数の後ろに書いたオプションも、どの環境でもオプションとして読むか */
   readonly permutes?: true;
@@ -79,8 +102,7 @@ const AWK: Spec = {
   values: "Fv",
   longFlags: "",
   longValues: "",
-  // ファイル・コマンド・引数の一覧に触れうる書き方（比較の `>` も含む）
-  first: (program) => !/getline|system|ARGV|ARGC|[|>@\0]/.test(program),
+  first: (program) => AWK_SIMPLE.test(program.trim()),
 };
 
 /**
@@ -97,7 +119,7 @@ const SED: Spec = {
   longValues: "expression file",
   texts: "e expression",
   fileFirst: "e f expression file",
-  first: (script) => sedCommands(script) === "plain",
+  first: (script) => !script.includes(UNKNOWN) && isSimpleSed(script),
 };
 
 /** git のサブコマンド。出典：https://git-scm.com/docs の git-<名前> ・https://github.com/git/git の builtin/<名前>.c （2026-12-26 に確かめた） */
@@ -154,7 +176,7 @@ const GIT: Readonly<Record<string, Spec>> = {
   },
 };
 
-const COMMANDS: Readonly<Record<string, Spec>> = {
+export const COMMANDS: Readonly<Record<string, Spec>> = {
   grep: GREP,
   egrep: GREP,
   fgrep: GREP,
@@ -167,103 +189,17 @@ const COMMANDS: Readonly<Record<string, Spec>> = {
   gsed: SED,
 };
 
-/** 展開できない部分（shell-writes.ts の ANY と同じ） */
-const UNKNOWN = "\u0000";
-
-/**
- * sed の式の命令。plain はファイルにもコマンドにも触れない。variable は、命令かフラグが展開できない部分（変数など）で
- * 決まり、ほかは plain。other は、ファイルを読み書きする命令（r・R・w・W と、s の w）・コマンドを動かす命令（e と、s の e）が
- * あるか、読み切れない。区切りの中の `[…]` に区切りの文字があると、読み方が sed によって違うので other にする
- */
-export function sedCommands(script: string): "plain" | "variable" | "other" {
-  let i = 0;
-  let variable = false;
-  /** ここまでの `[` は、閉じる `]` までに区切りの文字がないと分かっている */
-  let checked = 0;
-  /** 区切り delimiter までを読み飛ばす。読めなければ false */
-  const section = (delimiter: string): boolean => {
-    checked = i;
-    for (; i < script.length; i++) {
-      const c = script[i];
-      if (c === "\\") i++;
-      else if (c === "\n") return false;
-      else if (c === delimiter) {
-        i++;
-        return true;
-      } else if (c === "[" && i >= checked) {
-        const from = i + (script[i + 1] === "^" ? 2 : 1);
-        const end = script.indexOf("]", from + 1);
-        if (end !== -1 && script.slice(from, end).includes(delimiter)) return false;
-        checked = end === -1 ? script.length : end - 2;
-      }
-    }
-    return false;
-  };
-  const skip = (pattern: RegExp): string => {
-    const found = new RegExp(pattern.source, "y");
-    found.lastIndex = i;
-    const text = found.exec(script)?.[0] ?? "";
-    i += text.length;
-    return text;
-  };
-  /** 番地 1 つ。読めなければ false、なければ何もしない */
-  const address = (): boolean => {
-    if (skip(/[0-9~+$\0]+/) !== "") return true;
-    const c = script[i];
-    if (c !== "/" && c !== "\\") return true;
-    i += c === "/" ? 1 : 2;
-    const delimiter = script[i - 1];
-    if (delimiter === undefined || !section(delimiter)) return false;
-    skip(/[IM]*/);
-    return true;
-  };
-  for (;;) {
-    skip(/[\s;{}]+/);
-    if (i >= script.length) return variable ? "variable" : "plain";
-    const start = i;
-    if (!address()) return "other";
-    skip(/\s*/);
-    if (script[i] === ",") {
-      i++;
-      skip(/\s*/);
-      if (!address()) return "other";
-    }
-    const addressed = script.slice(start, i);
-    skip(/[\s!]*/);
-    const command = script[i++];
-    if (command === undefined || command === ";" || command === "}" || command === "\n") {
-      // 番地だけで終わるのは、命令が展開できない部分の中にあるとき
-      if (!addressed.includes(UNKNOWN)) return "other";
-      variable = true;
-      i--;
-      continue;
-    }
-    if (command === "{") continue;
-    if (command === "#" || "aic:".includes(command)) {
-      while (i < script.length && script[i] !== "\n") i += script[i] === "\\" ? 2 : 1;
-      continue;
-    }
-    if ("btT".includes(command)) skip(/[^;}\n]*/);
-    else if (command === "s" || command === "y") {
-      const delimiter = script[i++];
-      if (delimiter === undefined || /[\\\n\0]/.test(delimiter)) return "other";
-      if (!section(delimiter) || !section(delimiter)) return "other";
-      if (command === "s" && skip(/[gpiIMm0-9\0]*/).includes(UNKNOWN)) variable = true;
-    } else if ("qQlL".includes(command)) skip(/\s*[0-9]*/);
-    else if (!"dDpPhHgGxnNzF=".includes(command)) return "other";
-    if (!/^\s*(?:$|[;}#\n])/.test(script.slice(i))) return "other";
-  }
-}
-
-/** コマンドの引数の読み方。files は、オプションとその値でない引数 */
+/** コマンドの引数の読み方 */
 type Reading = {
   /** ファイルの名前として読まれない引数の位置 */
   readonly texts: ReadonlySet<number>;
   /** 式か検索語を値に取るオプションがなく、最初の引数がそれか（位置） */
   readonly first: number | null;
+  /** オプションとその値でない引数の位置 */
+  readonly operands: readonly number[];
 };
 
-const NOTHING: Reading = { texts: new Set(), first: null };
+const NOTHING: ReadonlySet<number> = new Set();
 const words = (text: string | undefined): readonly string[] => text?.split(" ") ?? [];
 
 /** 割れてできた語のどれかが、オプションになりうるか。`src/*.ts` のように頭が決まっていれば、ならない */
@@ -329,6 +265,7 @@ function readArguments(
   const named = words(spec.fileFirst).some((name) => used.has(name));
   return {
     texts,
+    operands,
     first:
       spec.first === undefined || named || first === undefined || !certain(first) ? null : first,
   };
@@ -340,6 +277,7 @@ const FIND_NAMES = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname)$/;
 /** 見つけた名前をほかのコマンドに渡すか、ファイルに書く find の式 */
 const FIND_ACTIONS = /^-(?:exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls|files0-from)$/;
 
+/** textArguments に渡す引数は、変数と置き換えの所を、値が分かっていても展開できない部分にしたもの */
 export type TextArgumentOptions = {
   /** その語が、複数の引数に割れうるか（引用符の外の変数・置き換え・ワイルドカード・波かっこ）。args と同じ並び */
   readonly splits: readonly boolean[];
@@ -362,7 +300,7 @@ export function textArguments(
       splits.includes(true) ||
       args.some((arg, k) => FIND_ACTIONS.test(arg) || (k > 0 && arg.startsWith(UNKNOWN)))
     )
-      return NOTHING.texts;
+      return NOTHING;
     return new Set(
       args.flatMap((arg, k) =>
         k >= from && FIND_NAMES.test(arg) && k + 1 < args.length ? [k + 1] : [],
@@ -370,8 +308,10 @@ export function textArguments(
     );
   }
   if (name === "select-string" || name === "sls") {
-    const at = args.findIndex((arg) => /^-pattern$/i.test(arg)) + 1;
-    return at === 0 || splits.slice(0, at + 1).includes(true) ? NOTHING.texts : new Set([at]);
+    // 名前付きの値は、前の引数にワイルドカードがあっても動かない。引用符の中の `-Pattern` は名前ではない（splits が true）
+    const at = args.findIndex((arg) => /^-pattern$/i.test(arg));
+    const named = at !== -1 && !splits[at] && !args.slice(0, at).some((arg) => /^--$|,$/.test(arg));
+    return named ? new Set([at + 1]) : NOTHING;
   }
   let spec = COMMANDS[name];
   let skipped = 0;
@@ -381,10 +321,12 @@ export function textArguments(
     spec = GIT[args[skipped] ?? ""];
     skipped++;
   }
-  if (spec === undefined || splits.slice(0, skipped).includes(true)) return NOTHING.texts;
+  if (spec === undefined || splits.slice(0, skipped).includes(true)) return NOTHING;
   const rest = args.slice(skipped);
   const read = readArguments(spec, rest, splits.slice(skipped), true);
-  if (read === null) return NOTHING.texts;
+  if (read === null) return NOTHING;
+  // 式を 2 つ以上書いたときのつなぎ方は、コマンドによって違う
+  if (typeof spec.first === "function" && read.texts.size > 1) return NOTHING;
   const harmless = (at: number): boolean =>
     typeof spec.first !== "function" || spec.first(rest[at] as string);
   const found = [...read.texts, ...(read.first === null ? [] : [read.first])].filter((at) =>
@@ -402,7 +344,7 @@ const CODE_OPTION: Readonly<Record<string, RegExp>> = {
 
 /**
  * ファイルを直接書き換える形（`sed -i`・`perl -i`・`ruby -i`）の引数のうち、式の位置。式の中身が変数で決まるときも含む。
- * ファイルに書く命令がそのまま書いてある sed の式は含まない
+ * sed の式は、全体が変数のものと、単純な形（SED_SIMPLE）のものだけ
  */
 export function inPlaceScripts(
   name: string,
@@ -421,14 +363,22 @@ export function inPlaceScripts(
     return found;
   }
   const read = readArguments(SED, args, splits, false);
-  if (read === null) return NOTHING.texts;
-  const writesNothing = (at: number): boolean => sedCommands(args[at] as string) !== "other";
-  const found = new Set([...read.texts].filter(writesNothing));
+  if (read === null) return NOTHING;
+  // 式の全体が変数のものと、単純な形のもの。1 つでもほかの形があれば、どれも外さない
+  const simple = (at: number): boolean => {
+    const script = args[at] as string;
+    return /^\0+$/.test(script) || isSimpleSed(script);
+  };
+  const found = new Set([...read.texts].every(simple) ? read.texts : []);
   if (read.first !== null) {
-    // BSD の `-i ''` は、次の語を写しの名前に使う。式はその次
-    const at = read.first + (args[read.first] === "" ? 1 : 0);
-    const script = args[at];
-    if (script !== undefined && !splits[at] && writesNothing(at)) found.add(at);
+    if (args[read.first] !== "") {
+      if (simple(read.first)) found.add(read.first);
+    } else {
+      // BSD の `-i ''` は、次の語が式でその後ろがファイル。GNU では次の語もファイルなので、s の式と分かるものだけを外す
+      const [, at, file] = read.operands;
+      if (at !== undefined && file !== undefined && !splits[at])
+        if (/^s/.test(args[at] as string) && simple(at)) found.add(at);
+    }
   }
   return found;
 }

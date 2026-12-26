@@ -76,6 +76,7 @@ import {
   type ReadTarget,
   SHELLS,
   type WriteTarget,
+  withoutMarks,
   withoutOptions,
 } from "./shell-writes.ts";
 
@@ -740,7 +741,7 @@ function sameRepository(use: CommandUse, repoRoot: string, options: AnalyzeOptio
 
 function displayPath(absolute: string, projectRoot: string): string {
   const root = projectRoot.replaceAll("\\", "/").replace(/\/+$/, "");
-  const shown = absolute.replaceAll(ANY, "…");
+  const shown = withoutMarks(absolute);
   if (absolute.toLowerCase().startsWith(`${root.toLowerCase()}/`))
     return shown.slice(root.length + 1);
   return shown;
