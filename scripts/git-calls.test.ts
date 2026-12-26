@@ -47,6 +47,7 @@ const VARIABLE_PROGRAMS: Readonly<Record<string, string>> = {
     "テストの品質の道具",
   "sandbox.ts: command": "srt で包んだ確かめのコマンド",
   "unattended-git.ts: call.file": "git.ts の gitInvocation で決めた git",
+  "windows-powershell.ts: call.file": "Windows に入っている PowerShell",
 };
 
 /** 注釈を除いた中身 */

@@ -43,8 +43,11 @@ import {
   type Issue,
   type IssueFilter,
   LABEL_PREFIX,
+  type LabelChange,
   type LabelDefinition,
   type LabelEvent,
+  type LabelTarget,
+  labelFixCommand,
   labelsUnreadNotice,
   MERGE_IN_PROGRESS,
   type MergeRequest,
@@ -1079,6 +1082,26 @@ export class GitLab implements RawForge, ForgeCi {
       if (after === null) break;
     }
     return activities.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  }
+
+  labelFix(target: LabelTarget, change: LabelChange): string | null {
+    const ref = "issue" in target ? null : mergeRequestRefOf(target.pullRequest);
+    if (!("issue" in target) && ref === null) return null;
+    const { host } = this.#options;
+    const project = ref?.project ?? this.#options.project;
+    return labelFixCommand(
+      [
+        "glab",
+        ...("issue" in target
+          ? ["issue", "update", String(target.issue)]
+          : ["mr", "update", String(ref?.iid)]),
+        ...(project === undefined
+          ? []
+          : ["-R", host === undefined ? project : `https://${host}/${project}`]),
+      ],
+      change,
+      { add: "--label", remove: "--unlabel" },
+    );
   }
 
   addPullRequestLabels(pr: string, labels: readonly string[]): void {

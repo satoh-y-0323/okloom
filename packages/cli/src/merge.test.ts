@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { ciProgress, GITHUB_ACTIONS, judgeCiExpectation } from "./ci-expectation.ts";
 import { ForgeError, MERGE_IN_PROGRESS, type PullRequestView } from "./forge.ts";
+import { currentProcess } from "./liveness.ts";
 import {
   type AutoMergeOptions,
   acquireMergeLock,
@@ -18,6 +19,7 @@ import {
   nextMergeStep,
   readCiExpectation,
   readMergeResult,
+  TAKEOVER_SUFFIX,
 } from "./merge.ts";
 import {
   formatBaseFailedIssue,
@@ -670,6 +672,38 @@ test("マージの順番：止まった実行（もういないプロセス）�
   );
   assert.equal(clock.now(), 30);
   assert.ok(existsSync(lockPath));
+});
+
+test("マージの順番：PID が使い回されていても、開始の違う印は引き継ぐ。引き継ぐのは消す印を作れた 1 つだけ（#468）", async () => {
+  const lockPath = join(root, "reused.lock");
+  const own = currentProcess();
+  assert.ok(own.start !== null);
+  const reused = JSON.stringify({ ...own, start: own.start - 60_000, runId: "dead" });
+  writeFileSync(lockPath, reused);
+  const lock = await acquireMergeLock(lockPath, "alive", { pollMs: 5, timeoutMs: 0 });
+  assert.ok(lock);
+  assert.equal(existsSync(`${lockPath}${TAKEOVER_SUFFIX}`), false);
+  lock.release();
+
+  // 消す途中で止まった実行の印が残っていれば、引き継がない
+  writeFileSync(lockPath, reused);
+  writeFileSync(`${lockPath}${TAKEOVER_SUFFIX}`, "");
+  const wait = () =>
+    acquireMergeLock(lockPath, "x", { pollMs: 5, timeoutMs: 10 }, () => {}, fakeClock());
+  assert.equal(await wait(), null);
+  assert.equal(readFileSync(lockPath, "utf8"), reused);
+  rmSync(`${lockPath}${TAKEOVER_SUFFIX}`);
+
+  // 確かめられない印（書きかけ・動いている自分のもの・別の OS で作ったもの）は消さない
+  for (const held of [
+    "",
+    JSON.stringify({ ...own, runId: "self" }),
+    JSON.stringify({ ...own, platform: "other", start: 0, runId: "other-os" }),
+  ]) {
+    writeFileSync(lockPath, held);
+    assert.equal(await wait(), null, held);
+    assert.equal(readFileSync(lockPath, "utf8"), held);
+  }
 });
 
 test("マージの順番：同時に取りに行く複数のプロセスは、放してすぐ終わる持ち主がいても、重ならずに 1 つずつ進む", async () => {

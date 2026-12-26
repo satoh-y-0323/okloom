@@ -36,6 +36,7 @@ import {
   stopJob,
   summarizeCommand,
   sweepLeftoverProcesses,
+  tieCommands,
   waitForExit,
 } from "./leftover-processes.ts";
 import { createOutputRedactor } from "./redact.ts";
@@ -974,4 +975,23 @@ test("readJobList は、ジョブの PID と一覧が 1 つだけで配列でな
   assert.match(String(readJobList("error QueryInformationJobObject 5", 1)), /ジョブを読めません/);
   assert.match(String(readJobList("list {", 1)), /ジョブの答えを読めません/);
   assert.match(String(readJobList("list null", 1)), /ジョブの答えを読めません/);
+});
+
+test("段のコマンドの組：見張りに入れられなかったコマンドが一度でもあれば、その段の間は残っていないと言わない（#468）", async () => {
+  const run = async (tied: readonly boolean[], empty = true): Promise<string[]> => {
+    const states: string[] = [];
+    const tie = tieCommands((mark) => void states.push(mark.state));
+    for (const [index, ok] of tied.entries()) {
+      tie.starting();
+      if (ok) tie.tied(1000 + index);
+      tie.hold({ empty: async () => empty, release: () => {} } as unknown as JobKeeper);
+    }
+    await tie.end();
+    return states;
+  };
+  const no = "unconfirmed";
+  assert.deepEqual(await run([true, true]), [no, "tied", no, "tied", "ended"]);
+  assert.deepEqual(await run([true], false), [no, "tied", no]);
+  assert.deepEqual(await run([false, true]), [no, no, no]);
+  assert.deepEqual(await run([true, false]), [no, "tied", no, no]);
 });

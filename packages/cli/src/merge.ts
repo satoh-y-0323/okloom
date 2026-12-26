@@ -20,7 +20,6 @@
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync, unlinkSync } from "node:fs";
-import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
@@ -52,6 +51,7 @@ import {
   MERGE_IN_PROGRESS,
   type PullRequestView,
 } from "./forge.ts";
+import { settlePullRequest } from "./forge-writes.ts";
 import {
   type E2eTurn,
   formatGateFeedback,
@@ -63,6 +63,7 @@ import {
 } from "./gate.ts";
 import { GitObjectError } from "./git.ts";
 import { incidentApprovalInput } from "./incident.ts";
+import { currentProbe, currentProcess, judgeProcess } from "./liveness.ts";
 import type {
   GateSummary,
   MergeRecord,
@@ -76,6 +77,7 @@ import {
   LockError,
   type LockStore,
   MERGE_LOCK_NAME,
+  releaseFile,
   type WaitedLock,
   waitForLock,
 } from "./remote-lock.ts";
@@ -156,7 +158,13 @@ export function mergeTimingFromEnv(env: NodeJS.ProcessEnv, extraMs = 0): MergeTi
 
 // ---- マージの順番 ----
 
+/** 止まった実行の印を消す間だけ置く、もう 1 つの印の名前の後ろ。これを作れた実行だけが消す */
+export const TAKEOVER_SUFFIX = ".takeover";
+
 type LockOwner = { readonly pid: number; readonly host: string; readonly runId: string };
+
+/** このプロセスが放したのに消せなかった印の中身。同じプロセスの次の実行が、自分を待ち続けないようにする */
+const released = new Set<string>();
 
 function readLock(lockPath: string): string | null {
   try {
@@ -166,25 +174,64 @@ function readLock(lockPath: string): string | null {
   }
 }
 
+/** 新しい印の中身。持ち主をプロセスそのもので見分けられるよう、開始時刻も書く（liveness.ts） */
+const lockContent = (runId: string): string =>
+  `${JSON.stringify({
+    ...currentProcess(),
+    runId,
+    acquiredAt: new Date().toISOString(),
+    nonce: randomBytes(8).toString("hex"),
+  })}\n`;
+
 /**
- * 印を作ったプロセスがもういなければ、読んだ印の中身を返す。別のホストのものは確かめられないので、
- * いるとみなす（null）
+ * 印を作ったプロセスがもういないと確かめられたか。確かめられないもの（別の機械・別の OS・別の PID の名前空間・
+ * 開始時刻を読めない・書きかけ）は、いるとみなす。full でなければ、開始時刻は聞かずに PID だけを見る
  */
-function staleContent(lockPath: string): string | null {
-  const content = readLock(lockPath);
-  let owner: Partial<LockOwner>;
+function isStale(content: string, full: boolean): boolean {
+  if (released.has(content)) return true;
+  let owner: Partial<LockOwner> & { readonly platform?: unknown };
   try {
-    owner = JSON.parse(content ?? "") as Partial<LockOwner>;
+    owner = JSON.parse(content) as typeof owner;
   } catch {
-    // 書きかけ（作った直後）か、消えた直後。次に読み直す
-    return null;
+    // 書きかけ（作った直後）。次に読み直す
+    return false;
   }
-  if (owner.host !== hostname() || typeof owner.pid !== "number") return null;
+  const probe = currentProbe();
+  if (owner?.platform !== undefined) {
+    return (
+      judgeProcess(owner, full ? probe : { ...probe, startOf: () => null }).state === "stopped"
+    );
+  }
+  // 開始時刻のない印。PID のプロセスがないときだけ、止まったとわかる
+  return owner?.host === probe.host && typeof owner.pid === "number" && probe.gone(owner.pid);
+}
+
+/**
+ * 止まった実行の印を消す。読んでから消すまでの間にほかの実行が印を作り直しても消さないよう、消すのは
+ * `<印>.takeover` を排他で作れた 1 つだけにし、作った後に読み直して、中身が同じときだけ消す。消せたら true
+ */
+function removeStale(lockPath: string, stale: string): boolean {
+  const takeover = `${lockPath}${TAKEOVER_SUFFIX}`;
   try {
-    process.kill(owner.pid, 0);
-    return null;
+    createLockFile(takeover, lockContent("takeover"));
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? content : null;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && code !== "EPERM") throw error;
+    return false;
+  }
+  try {
+    if (readLock(lockPath) !== stale) return false;
+    unlinkSync(lockPath);
+    released.delete(stale);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      unlinkSync(takeover);
+    } catch {
+      // 残れば、以後は引き継がない。時間切れの案内で場所を示す
+    }
   }
 }
 
@@ -193,15 +240,14 @@ export function formatMergeTimeoutHeadline(timeoutMs: number): string {
   return `マージできる状態になるのを時間の上限（${formatDuration(timeoutMs)}）まで待ちました`;
 }
 
-export type MergeLock = { readonly waitedMs: number; release(): void };
+export type MergeLock = { readonly waitedMs: number; release(): Promise<void> };
 
 /**
  * マージの順番を取る。印のファイルを排他で作れたら返し、作れなければ消えるまで待つ。
  * 作ったプロセスがもういない印（止まった実行が残したもの）は消して取り直す。timeoutMs を過ぎたら null。
  *
- * 止まった実行の印かは、読んだ中身の持ち主がもういないことで決め、消す直前にもう一度読んで、中身が
- * 同じときだけ消す。持ち主が正しく放して終わった直後は、読み直すとほかの実行の新しい印（中身が違う）か
- * 無いので、それを消さない（持ち主は放してから終わるので、同じ中身が残っていれば止まった実行のもの）
+ * 持ち主は、PID だけでなく開始時刻でも見分ける（PID は使い回される。decisions.md「#468」）。開始時刻を OS に聞くのは、
+ * 初めて見た印と、諦める直前だけにする
  */
 export async function acquireMergeLock(
   lockPath: string,
@@ -209,29 +255,24 @@ export async function acquireMergeLock(
   timing: Pick<MergeTiming, "pollMs" | "timeoutMs">,
   onWait: (holder: string) => void = () => {},
   clock: Clock = systemClock,
+  warn: (text: string) => void = (text) => void process.stderr.write(`okloom: ${text}\n`),
 ): Promise<MergeLock | null> {
   const started = clock.now();
   let told = false;
+  let judged: string | null = null;
   for (;;) {
-    const content = `${JSON.stringify({
-      pid: process.pid,
-      host: hostname(),
-      runId,
-      acquiredAt: new Date().toISOString(),
-      nonce: randomBytes(8).toString("hex"),
-    })}\n`;
+    const content = lockContent(runId);
     try {
       createLockFile(lockPath, content);
       return {
         waitedMs: clock.now() - started,
-        release: () => {
-          // 自分の印のときだけ消す
-          try {
-            if (readLock(lockPath) !== content) return;
-            unlinkSync(lockPath);
-          } catch {
-            // 消えていても困らない。決まった結末も変えない
-          }
+        release: async () => {
+          if (await releaseFile(lockPath, content, clock)) return;
+          // 決まった結末は変えない。残った印は、この実行が終われば、次に順番を取る実行が消す
+          released.add(content);
+          warn(
+            `自動マージの順番の印 ${lockPath} を外せませんでした。この okloom が終われば、次の実行が引き継ぎます。引き継がれなければ、このファイルを消してください`,
+          );
         },
       };
     } catch (error) {
@@ -239,29 +280,24 @@ export async function acquireMergeLock(
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EEXIST" && code !== "EPERM") throw error;
     }
-    const stale = staleContent(lockPath);
-    if (stale !== null) {
-      if (readLock(lockPath) === stale) {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // ほかの実行が先に消した
-        }
-      }
+    const held = readLock(lockPath);
+    const giveUp = clock.now() - started >= timing.timeoutMs;
+    if (held !== null && isStale(held, held !== judged || giveUp) && removeStale(lockPath, held)) {
       continue;
     }
+    judged = held;
     // 持ち主は、時間の上限を確かめる前に知らせる（上限を過ぎて諦めるときも、誰を待っていたかを残す）
     if (!told) {
       let holder = "";
       try {
-        holder = (JSON.parse(readLock(lockPath) ?? "") as Partial<LockOwner>).runId ?? "";
+        holder = (JSON.parse(held ?? "") as Partial<LockOwner>).runId ?? "";
       } catch {
         // 読めなくても待つ
       }
       onWait(holder);
       told = true;
     }
-    if (clock.now() - started >= timing.timeoutMs) return null;
+    if (giveUp) return null;
     await clock.sleep(timing.pollMs);
   }
 }
@@ -629,6 +665,8 @@ export type AutoMergeOptions = {
    * 理由で終わるときは呼ばない（#467）
    */
   readonly halted?: (() => void) | undefined;
+  /** PR に人へ回す知らせを書くとき呼ぶ */
+  readonly told?: (() => void) | undefined;
   /** マージの結果を読み直すときに待つ時計。省略時は本物 */
   readonly clock?: Clock;
   /**
@@ -724,15 +762,13 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
   /** PR に印を付けて理由をコメントし、人に回す */
   const handOff = (reason: string, details: string, lockWaitMs: number): MergeRecord => {
     output.stdout(`自動マージをやめ、PR を人に回します: ${reason}\n`);
-    try {
-      forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
-      forge.commentPullRequest(
-        pullRequest,
-        formatMergeHandOffComment({ runId: options.runId, reason, details, rounds }),
-      );
-    } catch (error) {
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
-    }
+    options.told?.();
+    settlePullRequest(
+      forge,
+      pullRequest,
+      formatMergeHandOffComment({ runId: options.runId, reason, details, rounds }),
+      output.stderr,
+    );
     return done("needs_review", reason, { lockWaitMs });
   };
 
@@ -757,7 +793,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
   if (lock === null) {
     return handOff(
       "ほかの実行のマージが時間の上限までに終わりませんでした",
-      `順番の印：\`${lockPath}\`。残っている実行が止まっていれば、印を消してください。`,
+      `順番の印：\`${lockPath}\`。残っている実行が止まっていれば、この印と、あれば \`${lockPath}${TAKEOVER_SUFFIX}\`（止まった実行の印を消す間だけ置く印）を消してください。`,
       Date.now() - startedAt.getTime(),
     );
   }
@@ -811,7 +847,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
       }
     }
   } finally {
-    lock.release();
+    await lock.release();
   }
 }
 
@@ -865,19 +901,17 @@ async function mergeRounds(
     options.halted?.();
     record({ ...round, outcome: "stopped" });
     output.stdout(`緊急停止の合図があったので、自動マージを止めて PR を人に回します\n`);
-    try {
-      forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
-      forge.commentPullRequest(
-        pullRequest,
-        [
-          `Okloom は緊急停止の合図を見つけたので、この PR の自動マージを止めました（実行 ID \`${options.runId}\`）。`,
-          "",
-          "再開しても、Okloom はこの PR を自動ではマージしません。中身を確かめて、人がマージするか閉じてください。",
-        ].join("\n"),
-      );
-    } catch (error) {
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
-    }
+    options.told?.();
+    settlePullRequest(
+      forge,
+      pullRequest,
+      [
+        `Okloom は緊急停止の合図を見つけたので、この PR の自動マージを止めました（実行 ID \`${options.runId}\`）。`,
+        "",
+        "再開しても、Okloom はこの PR を自動ではマージしません。中身を確かめて、人がマージするか閉じてください。",
+      ].join("\n"),
+      output.stderr,
+    );
     return done("stopped", reason, { lockWaitMs });
   };
   /** 緊急停止の合図があれば halt する。なければ null */
