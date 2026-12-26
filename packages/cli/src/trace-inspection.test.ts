@@ -484,6 +484,7 @@ test("secret_reads：途中が欠けて読み切れないコマンドは、例�
     [`a=xx;${"a=$a$a;".repeat(64)} cat .env`, true],
     [`a='{a,b}'; ${"a=$a$a; ".repeat(12)}cat $a .env`, true],
     [`a='{'; ${"a=$a$a; ".repeat(16)}cat $a .env`, true],
+    [`cat {.env,${"x,".repeat(300)}}`, true],
     ["cat 'src/a.ts ; cat src/b.ts", false],
     // 粗く数えるときは、検索語も数える
     [`grep "\\.env" src ${long}`, true],

@@ -14,9 +14,14 @@
 // 取り出す。PreToolUse hook が秘密らしいファイルの読み取りを止めるのに使う（M5 #179）。
 
 import { isAbsolute } from "node:path";
-import { isSecretSafeCommand, secretPathCandidates } from "./config.ts";
+import {
+  ANY_NAMES,
+  braceListOverflows,
+  isSecretSafeCommand,
+  secretPathCandidates,
+} from "./config.ts";
 import { npxCall } from "./production-commands.ts";
-import { COMMANDS, inPlaceScripts, textArguments } from "./text-arguments.ts";
+import { callShape, inPlaceScripts, textArguments } from "./text-arguments.ts";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
@@ -108,8 +113,8 @@ type Token =
   | {
       readonly kind: "word";
       readonly text: string;
-      readonly loose: string;
       readonly splits: boolean;
+      readonly braces: boolean;
     }
   | { readonly kind: "sep"; readonly pipe?: true }
   | { readonly kind: "redirect"; readonly target: string; readonly op: string }
@@ -117,10 +122,10 @@ type Token =
 
 type SimpleCommand = {
   readonly words: string[];
-  /** words と同じ並びで、変数と置き換えの所を、値が分かっていても ANY にしたもの（#462） */
-  readonly loose: string[];
   /** words と同じ並びで、その語が複数の引数に割れうるか（#462） */
   readonly splits: boolean[];
+  /** 引用符の外の波かっこの展開が大きすぎて、何になるかを決められない語があるか（#462） */
+  overflows: boolean;
   readonly redirects: { readonly target: string; readonly op: string }[];
   /** 入力のリダイレクト（`<`）のファイル */
   readonly inputs: string[];
@@ -145,31 +150,10 @@ type BashLexed = {
   readonly substitutions: string[];
   /** 引用符とかっこがすべて閉じているか */
   readonly complete: boolean;
-  /** 区切りと引用符を、確かに読める単純な形だけで書いてあるか（#462） */
-  readonly plain: boolean;
 };
 
 /** 1 つの字句解析で、変数を展開してよい文字数の合計。超えたら例外にする（hook は止め、トレースの検査は粗く数える） */
 const MAX_EXPANDED = 100_000;
-
-/** 直前の値（`$_`）と、シェルが持つコマンドの記録を使う形 */
-const LAST_VALUES = /\$\{?!?(?:_(?![A-Za-z0-9_])|BASH_)/;
-
-/** 後ろにサブシェルの `(` を書ける語。ほかの語の後ろの `(` は、関数の定義・配列・パターン */
-const BEFORE_SUBSHELL = /^(?:if|then|elif|else|while|until|do|time|!|\{)$/;
-
-/**
- * 置き換え `$(…)` の中身を、確かに読めるか。引用符・かっこ・コメント・case・heredoc の組み合わせによっては、閉じる所を
- * 読み違えるので、単純な形と、`$(cat <<'EOF' … EOF)` だけを読めるとする
- */
-function isPlainSubstitution(inner: string, quoted: boolean): boolean {
-  if (/^\([\w\s+*/%<>=!&|?:-]*\)$/.test(inner)) return true;
-  if (/^\s*cat <<-?\s*('?)(\w+)\1\n(?:[^"]*\n)?\2\s*$/.test(inner)) return true;
-  if (/\bcase\b|<</.test(inner)) return false;
-  return quoted
-    ? /^(?:[^"'`\\()#]|'[^'"]*')*$/.test(inner)
-    : /^(?:[^"'`\\()#]|'[^']*'|"[^"$`\\]*")*$/.test(inner);
-}
 
 function lexBash(src: string, lookup: (name: string) => string | undefined): BashLexed {
   const tokens: Token[] = [];
@@ -179,13 +163,10 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   let word: string | null = null;
   // 引用符の外に、変数・置き換え・ワイルドカード・波かっこがある語は、複数の引数に割れうる
   let splits = false;
+  let braces = false;
   // 語が `--名前=` で始まるか（最初の `=` で決める）
   let named: boolean | undefined;
   let complete = true;
-  let plain = !LAST_VALUES.test(src) && !/\r(?!\n)/.test(src);
-  let loose = "";
-  // いまのコマンドの、直前の語
-  let previous: string | undefined;
   let expanded = 0;
   let atCommandStart = true;
   let pendingRedirect: string | null = null;
@@ -224,11 +205,10 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   const endWord = () => {
     if (word === null) return;
     const text = settleTempVariable(word);
-    const wordSplits = splits;
-    const wordLoose = loose;
+    const [wordSplits, wordBraces] = [splits, braces];
     word = null;
-    loose = "";
     splits = false;
+    braces = false;
     named = undefined;
     if (pendingHeredoc !== null) {
       const doc = { body: "" };
@@ -248,17 +228,14 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     } else {
       atCommandStart = false;
     }
-    previous = wordLoose;
-    tokens.push({ kind: "word", text, loose: wordLoose, splits: wordSplits });
+    tokens.push({ kind: "word", text, splits: wordSplits, braces: wordBraces });
   };
-  const append = (text: string, literal = true) => {
+  const append = (text: string) => {
     word = (word ?? "") + text;
-    loose += literal ? text : ANY;
   };
   const separator = (pipe = false) => {
     endWord();
     pendingRedirect = null;
-    previous = undefined;
     tokens.push(pipe ? { kind: "sep", pipe } : { kind: "sep" });
     atCommandStart = true;
   };
@@ -299,14 +276,13 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     return src.length;
   };
 
-  /** `$` で始まる展開を読み、展開した文字列と次の位置を返す。quoted は二重引用符の中か */
-  const readDollar = (start: number, quoted: boolean): [string, number] => {
+  /** `$` で始まる展開を読み、展開した文字列と次の位置を返す。 */
+  const readDollar = (start: number): [string, number] => {
     const next = src[start + 1];
     if (next === "(") {
       const end = matchParen(start + 1);
       if (end === src.length) complete = false;
       const inner = src.slice(start + 2, end);
-      if (!isPlainSubstitution(inner, quoted)) plain = false;
       // $(( 算術 )) は数になるだけ。$( コマンド ) は中身もコマンドとして読む。
       if (inner.startsWith("(")) return [ANY, end + 1];
       substitutions.push(inner);
@@ -317,11 +293,6 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       if (end === -1) complete = false;
       const inner = src.slice(start + 2, end === -1 ? src.length : end);
       const name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? inner : null;
-      // 引用符・入れ子のあるものは閉じる所を読み違えうる。`:=` は変数を変える
-      if (/["'`$\\{(]/.test(inner) || /^\w+:?=/.test(inner)) plain = false;
-      // `${A[@]}` と `${!名前}` は、引用符の中でも複数の引数に割れうる。`${!名前}` は、ほかの変数の値になる
-      if (/@|^!/.test(inner)) splits = true;
-      if (inner.startsWith("!")) plain = false;
       return [name === null ? ANY : expandVar(name), end === -1 ? src.length : end + 1];
     }
     if (next === "'") {
@@ -334,7 +305,6 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     }
     const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(src.slice(start + 1))?.[0];
     if (name !== undefined) return [expandVar(name), start + 1 + name.length];
-    if (next === "@") splits = true;
     if (next !== undefined && /[0-9@*#?$!-]/.test(next)) return [ANY, start + 2];
     return ["$", start + 1];
   };
@@ -383,40 +353,30 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       if (end === src.length) complete = false;
       let j = i + 1;
       let text = "";
-      let shown = "";
       while (j < end) {
         const d = src[j] as string;
         if (d === "\\" && /[$`"\\\n]/.test(src[j + 1] ?? "")) {
-          if (src[j + 1] !== "\n") {
-            text += src[j + 1];
-            shown += src[j + 1];
-          }
+          if (src[j + 1] !== "\n") text += src[j + 1];
           j += 2;
         } else if (d === "$") {
-          const [value, next] = readDollar(j, true);
+          const [value, next] = readDollar(j);
           text += value;
-          shown += ANY;
           j = next;
         } else if (d === "`") {
           const close = Math.min(matchBacktick(j), end);
           substitutions.push(src.slice(j + 1, close));
-          if (!isPlainSubstitution(src.slice(j + 1, close), true)) plain = false;
           text += substitutionValue(src.slice(j + 1, close));
-          shown += ANY;
           j = close + 1;
         } else {
           text += d;
-          shown += d;
           j++;
         }
       }
-      if (j > end) plain = false;
-      word = (word ?? "") + text;
-      loose += shown;
+      append(text);
       i = end + 1;
     } else if (c === "$") {
-      const [value, next] = readDollar(i, false);
-      append(value, false);
+      const [value, next] = readDollar(i);
+      append(value);
       splits = true;
       i = next;
     } else if (c === "`") {
@@ -424,8 +384,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       if (end === src.length) complete = false;
       splits = true;
       substitutions.push(src.slice(i + 1, end));
-      if (!isPlainSubstitution(src.slice(i + 1, end), false)) plain = false;
-      append(substitutionValue(src.slice(i + 1, end)), false);
+      append(substitutionValue(src.slice(i + 1, end)));
       i = end + 1;
     } else if (c === "~" && word === null && /^(\/|$|[\s;|&)])/.test(src.slice(i + 1, i + 2))) {
       append(lookup("HOME") ?? ANY);
@@ -441,7 +400,6 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
         const end = matchParen(i - 1);
         if (end === src.length) complete = false;
         substitutions.push(src.slice(i, end));
-        if (!isPlainSubstitution(src.slice(i, end), false)) plain = false;
         append(ANY);
         i = end + 1;
       } else if (op === "<<" || op === "<<-") {
@@ -460,13 +418,13 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       separator(true);
       i += src[i + 1] === "&" ? 2 : 1;
     } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") {
-      if (c === "(" && (word !== null || !BEFORE_SUBSHELL.test(previous ?? "{"))) plain = false;
       separator();
       i++;
     } else {
       // `--名前=` の後ろなら、割れたどの語も同じオプションのまま
       if (c === "=" && named === undefined) named = /^--[\w-]+$/.test(word ?? "");
       if (/[*?[{]/.test(c) && named !== true) splits = true;
+      if (c === "{") braces = true;
       append(c);
       i++;
     }
@@ -476,8 +434,8 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   const commands: SimpleCommand[] = [];
   const empty = (piped: boolean): SimpleCommand => ({
     words: [],
-    loose: [],
     splits: [],
+    overflows: false,
     redirects: [],
     inputs: [],
     heredocs: [],
@@ -493,8 +451,8 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       } else current = empty(token.pipe === true || current.piped);
     } else if (token.kind === "word") {
       current.words.push(token.text);
-      current.loose.push(token.loose);
       current.splits.push(token.splits);
+      if (token.braces && braceListOverflows(token.text)) current.overflows = true;
     } else if (token.kind === "redirect") {
       if (token.op === "<") current.inputs.push(token.target);
       // `<<<` の文字列は、heredoc の本文と同じく標準入力になる
@@ -502,7 +460,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       else current.redirects.push({ target: token.target, op: token.op });
     } else current.heredocs.push(token.doc);
   }
-  return { commands, substitutions, complete, plain };
+  return { commands, substitutions, complete };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -513,8 +471,8 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
   const substitutions: string[] = [];
   const empty = (piped: boolean): SimpleCommand => ({
     words: [],
-    loose: [],
     splits: [],
+    overflows: false,
     redirects: [],
     inputs: [],
     heredocs: [],
@@ -524,10 +482,6 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
   let word: string | null = null;
   let pendingRedirect: string | null = null;
   let complete = true;
-  // 直前の値（`$$`・`$^`）・ヒア文字列・引用符として読まれるほかの文字は、読み方を決められない
-  let plain = !/\$[$^]|@['"]|[\u2018-\u201f]/.test(src);
-  let loose = "";
-  let quoted = false;
   let i = 0;
 
   const endWord = () => {
@@ -538,16 +492,10 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
       pendingRedirect = null;
     } else {
       current.words.push(text);
-      current.loose.push(loose);
-      // 外のコマンドに渡すとき、配列（`,`）・`"`・ワイルドカードなどは、引用符の中でも割れることがある。
-      // 引用符の中の `-名前` は、コマンドレットのオプションではない
-      current.splits.push(
-        /[*?[\]{}@"%,~$\0]/.test(text + loose) || (quoted && text.startsWith("-")),
-      );
+      // 外のコマンドに渡すとき、配列（`,`）・`"`・ワイルドカードなどは、引用符の中でも割れることがある
+      current.splits.push(/[*?[\]{}@"%,~$\0]/.test(text));
     }
     word = null;
-    loose = "";
-    quoted = false;
   };
   const separator = () => {
     endWord();
@@ -555,9 +503,8 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     if (current.words.length + current.redirects.length > 0) commands.push(current);
     current = empty(false);
   };
-  const append = (text: string, shown = text) => {
+  const append = (text: string) => {
     word = (word ?? "") + text;
-    loose += shown;
   };
   const matchParen = (start: number): number => {
     let depth = 0;
@@ -580,7 +527,6 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
       const end = matchParen(start + 1);
       if (end === src.length) complete = false;
       substitutions.push(src.slice(start + 2, end));
-      if (!isPlainSubstitution(src.slice(start + 2, end), true)) plain = false;
       return [ANY, end + 1];
     }
     if (src[start + 1] === "{") {
@@ -617,7 +563,6 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
       const end = src.indexOf("\n", i);
       i = end === -1 ? src.length : end;
     } else if (c === "`") {
-      quoted = true;
       append(src[i + 1] ?? "");
       i += 2;
     } else if (c === "'") {
@@ -630,45 +575,34 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
         } else if (src[j] === "'") break;
         else text += src[j++];
       }
-      quoted = true;
       append(text);
       if (j >= src.length) complete = false;
       i = j + 1;
     } else if (c === '"') {
       let j = i + 1;
       let text = "";
-      let shown = "";
       while (j < src.length && src[j] !== '"') {
         if (src[j] === "`") {
           text += src[j + 1] ?? "";
-          shown += src[j + 1] ?? "";
           j += 2;
         } else if (src[j] === "$") {
           const [value, next] = readVariable(j);
           text += value;
-          shown += ANY;
           j = next;
-        } else {
-          text += src[j];
-          shown += src[j++];
-        }
+        } else text += src[j++];
       }
-      // 二重引用符の中の `""` は、`"` 1 つになる
-      if (src[j + 1] === '"') plain = false;
-      quoted = true;
-      append(text, shown);
+      append(text);
       if (j >= src.length) complete = false;
       i = j + 1;
     } else if (c === "$") {
       const [value, next] = readVariable(i);
-      append(value, ANY);
+      append(value);
       i = next;
     } else if (c === "(") {
       // (Join-Path a b) のような部分式。値は展開できないものとし、中身も別のコマンドとして読む。
       const end = matchParen(i);
       if (end === src.length) complete = false;
       substitutions.push(src.slice(i + 1, end));
-      if (!isPlainSubstitution(src.slice(i + 1, end), true)) plain = false;
       append(ANY);
       i = end + 1;
     } else if (c === ")") {
@@ -685,7 +619,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     }
   }
   separator();
-  return { commands, substitutions, complete, plain };
+  return { commands, substitutions, complete };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -843,65 +777,7 @@ function operandsOf(args: readonly string[], powershell: boolean): string[] {
   return operands;
 }
 
-/**
- * シェルの組み込みと予約語のうち、後ろのコマンドの意味・変数・引数を変えうるか、値がほかに残るもの（bash・zsh・fish・ksh）。
- * シェルの外のコマンドは、同じ呼び出しのほかのコマンドの読み方を変えない。
- * 出典：https://www.gnu.org/software/bash/manual/bash.html （Shell Builtin Commands・Reserved Words）・
- * https://zsh.sourceforge.io/Doc/Release/Shell-Builtin-Commands.html ・
- * https://fishshell.com/docs/current/commands.html （2026-12-26 に確かめた）
- */
-const SHELL_CHANGERS = new Set(
-  (
-    ". source eval alias unalias hash rehash unhash enable disable function functions declare typeset local export readonly " +
-    "unset read readarray mapfile getopts let trap bind builtin complete compgen compopt coproc select caller fc history " +
-    "shopt setopt unsetopt emulate autoload zmodload zle zcompile zformat zparseopts zregexparse zstyle zsocket ztie zuntie " +
-    "zselect sched vared print getln integer float private nocorrect noglob - r unfunction bindkey limit repeat foreach " +
-    "nameref abbr argparse funcsave string status switch begin exec"
-  ).split(" "),
-);
-
-/** PowerShell で、ほかのコマンドの意味も変数も変えないと分かっているもの。ほかは、変えうるとする */
-const POWERSHELL_PLAIN =
-  /^(?:git|find|head|tail|wc|sort|uniq|echo|cat|gc|type|ls|dir|gci|pwd|cd|sl|sls|(?:set|push|pop)-location|(?:get|select|where|sort|measure|format|write|test|join|split|convertto|convertfrom|compare|group)-[a-z]+)$/;
-
-/** 代入しても、シェルとコマンドの読み方が変わらない変数の名前（環境変数の習慣の大文字の名前と、zsh の path を除く） */
-const PLAIN_VARIABLE = /^(?!(?:f|cd|module_)?path$)(?:[A-Z]|[a-z_]\w*)$/;
-
-/** 前に付いても、後ろのコマンドの引数を変えないと分かっている語 */
-const PLAIN_LEADING =
-  /^(?:then|do|else|elif|if|while|until|!|\{|time|command|nohup|sudo|timeout|\d+(?:\.\d+)?[smhd]?)$/;
-
-/**
- * コマンド 1 つが、同じ呼び出しのほかのコマンドの読み方を変えないと言い切れるか（#462）。words は変数の所を ANY にした語、
- * name は前に付くラッパーを外した名前（代入だけなら undefined）
- */
-function isPlainCommand(
-  words: readonly string[],
-  name: string | undefined,
-  args: readonly string[],
-  powershell: boolean,
-): boolean {
-  if (powershell)
-    return name === undefined || POWERSHELL_PLAIN.test(name) || Object.hasOwn(COMMANDS, name);
-  // 後ろの引数が標準入力や変数で決まる
-  if (words.some((word) => commandName(word) === "xargs")) return false;
-  if (name === undefined)
-    return words.every((word) => {
-      const variable = /^(\w+)\+?=/.exec(word)?.[1];
-      return variable === undefined || PLAIN_VARIABLE.test(variable);
-    });
-  if (SHELL_CHANGERS.has(name) || (/[\0*?[{=]/.test(name) && !/^\[\[?$/.test(name))) return false;
-  if (name === "for") return PLAIN_VARIABLE.test(args[0] ?? "");
-  // 決まったオプションだけ（位置の引数や、代入の扱いを変えない）
-  if (name === "set")
-    return args.every((arg) => /^(?:-[eux]*o?|errexit|nounset|pipefail)$/.test(arg));
-  if (name === "printf") return !/^(?:-[^-]|\0)/.test(args[0] ?? "");
-  // 起動のファイルを読むシェルと、名前の分からないコマンドを除く
-  if (SHELLS.has(name)) return args.length === 0 || /^(?:-[leux]*c$|[^-+\0])/.test(args[0] ?? "");
-  return true;
-}
-
-/** 見つけたパス。text は、ファイルの名前として読まれない引数。呼び出し全体を読んだ後で、単純な形なら外す（dropTexts） */
+/** 見つけたパス。text は、ファイルの名前として読まれない引数。呼び出し全体が単純な形なら外す（dropTexts） */
 type Found<T> = T & { readonly text?: true };
 
 type Context = {
@@ -911,13 +787,11 @@ type Context = {
   readonly reads: Found<ReadTarget>[];
   readonly commands: CommandUse[];
   /**
-   * 読み切れなかった所があれば complete を、コマンドの意味や引数が見たとおりに決まると言い切れなければ plain を false にする
+   * 読み切れなかった所があれば complete を false に、ほかのシェルかコマンドの中を読んだら nested を true にする
    * （入れ子の中も同じ物を使う）
    */
-  readonly state: { complete: boolean; plain: boolean };
+  readonly state: { complete: boolean; nested: boolean };
   readonly depth: number;
-  /** cmd /c の中か。引用符の読み方が違うので、引数の位置を読まない */
-  readonly cmd?: true;
 };
 
 function addRead(context: Context, path: string, source: string, text = false): void {
@@ -1270,17 +1144,6 @@ function analyzeCommand(
       else break;
     }
   }
-  const looseFrom = (at: number): string[] =>
-    command.loose.slice(command.words.length - words.length + at);
-  const looseName = words[k] === undefined ? undefined : commandName(looseFrom(k)[0] as string);
-  if (
-    context.cmd !== true &&
-    (!isPlainCommand(command.loose, looseName, looseFrom(k + 1), powershell) ||
-      // 割れると、最初の語がほかのコマンドになりうる
-      (command.splits[command.words.length - words.length + k] === true &&
-        looseFrom(k)[0]?.includes(ANY) === true))
-  )
-    context.state.plain = false;
   if (k >= words.length) {
     for (const heredoc of command.heredocs) addCodeStrings(context, heredoc.body, "heredoc");
     return;
@@ -1288,16 +1151,13 @@ function analyzeCommand(
   const name = commandName(words[k] as string);
   const args = words.slice(k + 1);
   context.commands.push({ name, args, cwd: context.cwd });
-  // args は words の終わりの部分。前に付いた語で、引数の読み方が変わりうるなら、どれも割れうるとする
-  const leading = command.loose.slice(0, command.words.length - args.length - 1);
-  const unsure =
-    context.cmd === true ||
-    !leading.every((word) => PLAIN_LEADING.test(word)) ||
-    // 決まった置き場所の外のコマンドは、同じ名前の別のものかもしれない
-    !/^(?:(?:\/usr(?:\/local)?)?\/bin\/)?[^\\/]+$/.test(words[k] as string);
-  const splits = args.map(
-    (_, at) => unsure || command.splits[command.words.length - args.length + at] === true,
-  );
+  // 前に何も付かないコマンドで、名前の決まった置き場所のものだけ、引数の読み方を決められる
+  const splits =
+    context.depth === 0 &&
+    args.length + 1 === command.words.length &&
+    /^(?:(?:\/usr(?:\/local)?)?\/bin\/)?[^\\/]+$/.test(words[k] as string)
+      ? command.splits.slice(1)
+      : null;
   // 中身を読みうるパス。書き込むだけのコマンド（rm・tee・Set-Content など）と、cp・mv などの書き込み先は除く。
   // mv などは移した先で読めるので、移すもとを読み取りに数える
   if (
@@ -1309,12 +1169,15 @@ function analyzeCommand(
         ? destinationOf(args, powershell || name.includes("-"))
         : undefined;
     // 検索語・式・コミットのメッセージのように、ファイルの名前として読まれない引数は除く（#462）
-    const texts = textArguments(name, looseFrom(k + 1), { splits, outputUsed });
+    const texts = splits === null ? new Set() : textArguments(name, args, { splits, outputUsed });
     for (const [at, arg] of args.entries()) {
       if (arg === destination) continue;
       for (const candidate of secretPathCandidates(arg))
         addRead(context, candidate, name, texts.has(at));
     }
+    // 何になるかを決められないので、どの名前にも当たりうるパスとして読む
+    if (command.overflows)
+      for (const path of ANY_NAMES) addRead(context, path, `${name}（大きすぎる波かっこ）`);
   }
   const called = npxCall(name, args);
   if (called !== null) nested(called, context, false, `${name} の中`);
@@ -1346,7 +1209,7 @@ function analyzeCommand(
   if (name === "sed" || name === "perl" || name === "ruby") {
     const inPlace = args.some((arg) => arg.startsWith("--in-place") || /^-[A-Za-z]*i/.test(arg));
     if (inPlace) {
-      const scripts = inPlaceScripts(name, args, splits);
+      const scripts = splits === null ? new Set() : inPlaceScripts(name, args, splits);
       const files = operandsOf(
         args.filter((_, at) => !scripts.has(at)),
         isPowerShellCmd,
@@ -1400,8 +1263,7 @@ function analyzeCommand(
   }
   if (name === "cmd") {
     const index = args.findIndex((arg) => /^\/[ck]$/i.test(arg));
-    if (index !== -1)
-      nested(args.slice(index + 1).join(" "), { ...context, cmd: true }, true, "cmd /c の中");
+    if (index !== -1) nested(args.slice(index + 1).join(" "), context, true, "cmd /c の中");
     return;
   }
   if (INTERPRETERS.has(name)) {
@@ -1607,7 +1469,7 @@ function analyzeFind(args: readonly string[], context: Context): void {
 
 /** 受け取った名前を並べるか数えるだけで、ほかに渡さない後ろのコマンド */
 function onlyShows(command: SimpleCommand): boolean {
-  const [name = "", ...args] = command.loose;
+  const [name = "", ...args] = command.words;
   const options = new Map([
     ["head", /^(?:-[nc]?\d*|\d+)$/],
     ["tail", /^(?:-[nc]?\d*|\d+)$/],
@@ -1635,10 +1497,10 @@ function resolveLike(cwd: string, path: string): string {
 }
 
 function nested(script: string, context: Context, powershell: boolean, source: string): void {
+  context.state.nested = true;
   if (context.depth >= MAX_DEPTH) {
     add(context, ANY, `${source}（入れ子が深すぎる）`);
     context.state.complete = false;
-    context.state.plain = false;
     return;
   }
   const inner: Context = { ...context, depth: context.depth + 1 };
@@ -1656,11 +1518,9 @@ function analyzeScript(script: string, context: Context, powershell: boolean): v
   }
   const lexed = powershell ? lexPowerShell(script, lookup) : lexBash(script, lookup);
   if (!lexed.complete) context.state.complete = false;
-  if (!lexed.complete || !lexed.plain) context.state.plain = false;
-  // 出力がほかのコマンドかファイルに渡りうるか。PowerShell のパイプと、置き換え・`bash -c` の中は、いつも渡りうるとする
+  // 出力がほかのコマンドかファイルに渡りうるか。PowerShell のパイプは、いつも渡りうるとする
   const outputUsed =
     powershell ||
-    context.depth > 0 ||
     lexed.commands.some(
       (command) =>
         (command.piped && !onlyShows(command)) ||
@@ -1849,11 +1709,11 @@ export type ShellAnalysis = {
   readonly complete: boolean;
 };
 
-/** ファイルの名前として読まれない引数を、呼び出し全体が単純な形のときだけ外す */
-function dropTexts<T extends object>(found: Found<T>[], plain: boolean): void {
+/** ファイルの名前として読まれない引数を、drop のときだけ外す */
+function dropTexts<T extends object>(found: Found<T>[], drop: boolean): void {
   for (const item of found.splice(0)) {
     const { text, ...kept } = item;
-    if (text !== true || !plain) found.push(kept as Found<T>);
+    if (text !== true || !drop) found.push(kept as Found<T>);
   }
 }
 
@@ -1869,13 +1729,14 @@ export function analyzeShell(
     targets: [],
     reads: [],
     commands: [],
-    state: { complete: true, plain: true },
+    state: { complete: true, nested: false },
     depth: 0,
   };
   if (hasMark(command)) add(context, ANY, "制御文字を含むコマンド");
   analyzeScript(command, context, powershell);
-  dropTexts(context.reads, context.state.plain);
-  dropTexts(context.targets, context.state.plain);
+  const shape = context.state.nested ? "other" : callShape(command, powershell);
+  dropTexts(context.reads, shape === "plain");
+  dropTexts(context.targets, shape !== "other");
   settleMktemp(context, command, powershell);
   return {
     targets: context.targets,

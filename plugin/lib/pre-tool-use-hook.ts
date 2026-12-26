@@ -31,6 +31,8 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import {
   ALWAYS_PROTECTED_PATHS,
+  ANY_NAMES,
+  braceListOverflows,
   CONFIG_FILE,
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
@@ -435,7 +437,8 @@ function targetsOf(
     if (path !== undefined) reads.push({ path, cwd, source: "Grep", scope: "tree" });
     if (glob !== undefined) {
       const base = (path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "");
-      reads.push({ path: `${base}/${glob}`, cwd, source: "Grep の glob", scope: "file" });
+      for (const name of braceListOverflows(glob) ? ANY_NAMES : [glob])
+        reads.push({ path: `${base}/${name}`, cwd, source: "Grep の glob", scope: "file" });
     }
     return { ...none, reads };
   }

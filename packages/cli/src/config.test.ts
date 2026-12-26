@@ -943,6 +943,7 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
     "lib/a_test.pyc",
     "spec",
     "packages/a/b/checks/x.ts",
+    "lib/a_test.py/x.py",
   ]) {
     assert.equal(isTestPath(config, path), false, path);
   }

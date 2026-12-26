@@ -1210,6 +1210,9 @@ test("秘密らしいファイルを Read・Grep で読もうとしたら止め�
     ["Read", { file_path: join(p, "config", "app.secret") }],
     ["Grep", { pattern: "TOKEN", path: ".env" }],
     ["Grep", { pattern: "TOKEN", path: p, glob: ".env*" }],
+    // 数が多すぎて展開しない波かっこは、何にでもなりうるとする（#462）
+    ["Grep", { pattern: "TOKEN", path: p, glob: `{.env,${"x,".repeat(300)}}` }],
+    ["Bash", { command: `cat {.env,${"x,".repeat(300)}}` }],
     ["Grep", { pattern: "key", path: join(secrets.home, ".aws") }],
     ["Grep", { pattern: "key", path: join(secrets.home, ".ssh") }],
   ];

@@ -3195,8 +3195,8 @@ export function isTestPath(config: OkloomConfig, path: string): boolean {
 
 /**
  * 設定の tests のパターン 1 つに、正規化した相対パスが当たるか。`*` を含まなければ保護されたパスと同じ照合。
- * `*` は区切り（`/`）をまたがない 0 文字以上、区切りまるごとの `**` は 0 個以上の区切り。当たったものそのものと、当たった
- * ディレクトリの中のすべてに当たる（終わりの `/` はあってもなくても同じ）。区切り（`\\`）と大文字小文字の違いは、パスも
+ * `*` は区切り（`/`）をまたがない 0 文字以上、区切りまるごとの `**` は 0 個以上の区切り。当たったものそのものと、
+ * `/` か名前だけの区切りで終わるパターンなら、当たったディレクトリの中のすべて。区切り（`\\`）と大文字小文字の違いは、パスも
  * パターンも正規化して問わない（decisions.md「M6 #222」「#462」）
  */
 export function matchesTestPattern(pattern: string, normalizedPath: string): boolean {
@@ -3212,7 +3212,9 @@ export function matchesTestPattern(pattern: string, normalizedPath: string): boo
   const names = normalizedPath.split("/");
   // 終わりの `**` は、その前に当たったディレクトリの中のもの（1 つ以上の区切り）
   if (parts.at(-1) === "*") parts.push(() => true);
-  return matchesSequence(parts, names) || matchesSequence([...parts, "*"], names);
+  // 最後の区切りにワイルドカードがあれば、ファイルの名前として照らす
+  const mayBeDir = !/\*[^/\\]*$/.test(pattern);
+  return matchesSequence(parts, names) || (mayBeDir && matchesSequence([...parts, "*"], names));
 }
 
 /** E2E のテストの変更を評価役が判定するか。評価役が enforce で、e2e.tests があるとき（decisions.md「M4 #88」） */
@@ -3499,6 +3501,18 @@ function braceGroups(word: string): { readonly groups: BraceGroup[]; readonly co
   return { groups: groups.sort((a, b) => a.open - b.open), count };
 }
 
+const tooManyBraces = (word: string, count: number): boolean =>
+  count > BRACE_EXPANSION_LIMIT || count * word.length > BRACE_EXPANSION_LENGTH;
+
+/** どの名前にも当たりうるパス（`.` で始まるものと、始まらないもの）。何になるかを決められない語の代わりに照らす（#462） */
+export const ANY_NAMES: readonly string[] = [".*", "[x]*"];
+
+/** 選択肢を並べた波かっこ（`{a,b}`）の展開が上限を超えて、何になるかを決められないか（#462） */
+export function braceListOverflows(word: string): boolean {
+  const { groups, count } = braceGroups(word);
+  return tooManyBraces(word, count) && groups.some((group) => group.commas.length > 0);
+}
+
 /**
  * 語の波かっこを bash と同じに展開する（`a.{pem,txt}` → `a.pem`・`a.txt`、`id_rsa{,.pub}` → `id_rsa`・`id_rsa.pub`）。
  * 区切りのない波かっこ（`{title}`）は展開せず文字のまま残す。結果が上限（BRACE_EXPANSION_LIMIT・
@@ -3508,7 +3522,7 @@ function braceGroups(word: string): { readonly groups: BraceGroup[]; readonly co
 export function expandBraces(word: string): string[] {
   if (!word.includes("{")) return [word];
   const { groups, count } = braceGroups(word);
-  if (count > BRACE_EXPANSION_LIMIT || count * word.length > BRACE_EXPANSION_LENGTH) {
+  if (tooManyBraces(word, count)) {
     let wild = "";
     let at = 0;
     for (const { open, close } of groups) {

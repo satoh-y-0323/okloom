@@ -2,9 +2,9 @@
 // PreToolUse hook とトレースの検査（どちらも shell-writes.ts を通す）が、秘密らしいファイルの読み取りと書き込み先の候補から
 // 外すのに使う（docs/decisions.md「#462」）。
 //
-// 安全と分かる単純な形だけを外し、ほかはすべて外さない（呼ぶ側はいつもどおり判定する）。表にないオプション、省略した長い
-// 名前、1 語が複数の引数に割れうる語が前にあるとき、決めた形に当たらない式は外さない。呼び出し全体が単純かは shell-writes.ts
-// が見る。
+// 安全と分かる単純な形だけを外し、ほかはすべて外さない（呼ぶ側はいつもどおり判定する）。まず呼び出し全体の文字列が単純な文の
+// 並びかを確かめ（callShape）、次に、コマンドごとのオプションの表で引数の位置を決める。表にないオプション、省略した長い名前、
+// 1 語が複数の引数に割れうる語が前にあるとき、決めた形に当たらない式は外さない。
 
 /** 展開できない部分（shell-writes.ts の ANY と同じ） */
 const UNKNOWN = "\u0000";
@@ -27,6 +27,133 @@ const SED_SIMPLE = (() => {
   return new RegExp(`^(?:${address}(?:,${address})?)? *(?:[pdq=]|${replace.join("|")})$`);
 })();
 const isSimpleSed = (script: string): boolean => SED_SIMPLE.test(script.trim());
+
+/**
+ * 名前で始まる文があれば、呼び出しの中の何も外さないもの。ほかのコマンドを引数か標準入力に取るもの（シェルを含む）、
+ * 制御構文、変数・コマンドの意味・引数を変えうるシェルの組み込み（bash・zsh・fish・ksh）。シェルの外のコマンドは、
+ * 同じ呼び出しのほかのコマンドの読み方を変えない。
+ * 出典：https://www.gnu.org/software/bash/manual/bash.html （Shell Builtin Commands・Reserved Words）・
+ * https://zsh.sourceforge.io/Doc/Release/Shell-Builtin-Commands.html ・
+ * https://fishshell.com/docs/current/commands.html （2026-12-26 に確かめた）
+ */
+const NOT_PLAIN = new Set(
+  (
+    "bash sh zsh dash ash ksh fish busybox pwsh powershell cmd eval source . exec command builtin env sudo doas xargs " +
+    "parallel nohup nice ionice time timeout stdbuf xvfb-run setsid unbuffer flock script watch npx " +
+    "if then elif else fi for while until do done case esac in select function coproc repeat foreach end switch begin " +
+    "alias unalias hash rehash unhash enable disable functions declare typeset local export readonly unset read readarray " +
+    "mapfile getopts let set shift printf wait trap bind bindkey complete compgen compopt caller fc r history shopt setopt " +
+    "jobs unsetopt emulate autoload unfunction zmodload zle zcompile zformat zparseopts zregexparse zstyle zsocket ztie zuntie " +
+    "zselect sched vared print getln integer float private nocorrect noglob - nameref abbr argparse funcsave string status"
+  ).split(" "),
+);
+
+/** PowerShell の文の頭に書いてよいコマンド（COMMANDS のほか）。どれも、ほかのコマンドの意味も変数も変えない */
+const POWERSHELL_PLAIN =
+  /^(?:git|echo|cat|gc|type|ls|dir|gci|pwd|cd|sl|sls|(?:set|push|pop)-location|(?:get|select|sort|measure|format|write|test|join|split|convertto|convertfrom|compare|group)-[a-z]+)$/;
+
+/** 代入しても、シェルとコマンドの読み方が変わらない変数の名前（環境変数の習慣の大文字の名前と、zsh の path を除く） */
+const PLAIN_VARIABLE = /^(?!(?:f|cd|module_)?path$|_$)(?:[A-Z]|[a-z_]\w*)$/;
+
+/**
+ * 呼び出し全体の文字列の形。plain は、単純な文を `;`・改行・`&&`・`||`・`|` でつないだだけで、展開（変数・置き換え・波かっこ）も
+ * 代入もないもの。scripts は、そのうち二重引用符の中の `$名前`・`${名前}` と、代入だけの文もあるもの。ほかは other。
+ * 見るのは書いてある字だけで、読めない字が 1 つでもあれば other にする
+ */
+export function callShape(source: string, powershell: boolean): "plain" | "scripts" | "other" {
+  // 制御文字と、PowerShell が引用符・`-` として読むほかの文字
+  if (/[^\P{Cc}\t\n]/u.test(source) || (powershell && /[\u2010-\u201f]|--%/.test(source)))
+    return "other";
+  let shape: "plain" | "scripts" = "plain";
+  // いまの語（引用符も含む、書いてあるまま）と、いまの文の語の数
+  let word = "";
+  let count = 0;
+  let assigns = false;
+  const endWord = (): boolean => {
+    if (word === "") return true;
+    const variable = powershell ? undefined : /^(\w+)=/.exec(word)?.[1];
+    if (count === 0) assigns = variable !== undefined;
+    if (assigns) {
+      if (variable === undefined || !PLAIN_VARIABLE.test(variable)) return false;
+      shape = "scripts";
+    } else if (count === 0) {
+      const name =
+        word
+          .split("/")
+          .at(-1)
+          ?.toLowerCase()
+          .replace(/\.(?:exe|cmd|bat)$/, "") ?? "";
+      if (!/^[\w./-]+$/.test(word) || NOT_PLAIN.has(name)) return false;
+      if (
+        powershell &&
+        !POWERSHELL_PLAIN.test(name) &&
+        !Object.hasOwn(COMMANDS, name) &&
+        name !== "find"
+      )
+        return false;
+    }
+    count++;
+    word = "";
+    return true;
+  };
+  for (let i = 0; i < source.length; ) {
+    const rest = source.slice(i, i + 4);
+    const c = source[i] as string;
+    if (c === "'" || c === '"') {
+      let end = i + 1;
+      while (end < source.length && source[end] !== c) {
+        if (c === '"' && (source[end] === "$" || source[end] === "`")) {
+          // 後ろの `[` は、zsh では添え字になる
+          const variable = /^\$(?:[A-Za-z_]\w*(?![\w[])|\{[A-Za-z_]\w*\})/.exec(
+            source.slice(end, end + 200),
+          );
+          if (powershell || variable === null || /^\$\{?_\}?$/.test(variable[0])) return "other";
+          shape = "scripts";
+          end += variable[0].length;
+        } else end += c === '"' && source[end] === "\\" && !powershell ? 2 : 1;
+      }
+      if (end >= source.length) return "other";
+      // PowerShell は、引用符の付いた `-名前`・つなげた引用符・終わりの `\` の読み方が、渡す先で変わる
+      const glued = word !== "" || /[^\s;|]/.test(source[end + 1] ?? " ");
+      if (powershell && (glued || source[i + 1] === "-" || source[end - 1] === "\\"))
+        return "other";
+      word += source.slice(i, end + 1);
+      i = end + 1;
+    } else if (/\s/.test(c) || c === ";" || c === "|" || rest.startsWith("&&")) {
+      if (!endWord()) return "other";
+      const ends = !/[ \t]/.test(c);
+      const used = rest.startsWith("&&") || rest.startsWith("||") ? 2 : 1;
+      // 空の文（`;;`・`|&` など）は、別の意味になる
+      if (ends && c !== "\n" && (count === 0 || /[&|;]/.test(source[i + used] ?? "")))
+        return "other";
+      if (ends) count = 0;
+      i += used;
+    } else if (
+      !powershell &&
+      count > 0 &&
+      /^(?:>|\d>|&>)/.test(rest) &&
+      (c === ">" || word === "")
+    ) {
+      const op = /^(?:\d?>(?:&\d|>)?|&>>?)(?![>&|(])/.exec(rest)?.[0];
+      if (op === undefined || !endWord()) return "other";
+      i += op.length;
+    } else if (c === "\\" && !powershell && i + 1 < source.length) {
+      word += source.slice(i, i + 2);
+      i += 2;
+    } else if (
+      /[$`{}()<>&]/.test(c) ||
+      (c === "\\" && !powershell) ||
+      (powershell && c === ",") ||
+      (word === "" && (c === "#" || (powershell && c === "@")))
+    ) {
+      return "other";
+    } else {
+      word += c;
+      i++;
+    }
+  }
+  return endWord() ? shape : "other";
+}
 
 /** コマンドのオプション。文字の並びは 1 文字のオプション */
 type Spec = {
@@ -119,7 +246,7 @@ const SED: Spec = {
   longValues: "expression file",
   texts: "e expression",
   fileFirst: "e f expression file",
-  first: (script) => !script.includes(UNKNOWN) && isSimpleSed(script),
+  first: (script) => isSimpleSed(script),
 };
 
 /** git のサブコマンド。出典：https://git-scm.com/docs の git-<名前> ・https://github.com/git/git の builtin/<名前>.c （2026-12-26 に確かめた） */
@@ -176,7 +303,7 @@ const GIT: Readonly<Record<string, Spec>> = {
   },
 };
 
-export const COMMANDS: Readonly<Record<string, Spec>> = {
+const COMMANDS: Readonly<Record<string, Spec>> = {
   grep: GREP,
   egrep: GREP,
   fgrep: GREP,
@@ -203,13 +330,11 @@ const NOTHING: ReadonlySet<number> = new Set();
 const words = (text: string | undefined): readonly string[] => text?.split(" ") ?? [];
 
 /** 割れてできた語のどれかが、オプションになりうるか。`src/*.ts` のように頭が決まっていれば、ならない */
-function mayAddOption(arg: string): boolean {
-  return arg.includes(UNKNOWN) || /^[*?[{]|\s/.test(arg);
-}
+const mayAddOption = (arg: string): boolean => /^[*?[]/.test(arg);
 
 /**
  * 表のとおりに引数を読む。読み切れなければ null。
- * 変数などがオプションに展開されると、最初の引数はファイルに変わる（`grep x -e .` の x）。strict なら、
+ * ワイルドカードがオプションに展開されると、最初の引数はファイルに変わる（`grep x -e .` の x）。strict なら、
  * その形も読み切れないとする
  */
 function readArguments(
@@ -234,7 +359,6 @@ function readArguments(
   };
   for (let k = 0; k < args.length; k++) {
     const arg = args[k] as string;
-    if (strict && arg.startsWith(UNKNOWN)) return null;
     if (arg === "--") {
       for (let j = k + 1; j < args.length; j++) operands.push(j);
       break;
@@ -277,9 +401,8 @@ const FIND_NAMES = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname)$/;
 /** 見つけた名前をほかのコマンドに渡すか、ファイルに書く find の式 */
 const FIND_ACTIONS = /^-(?:exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls|files0-from)$/;
 
-/** textArguments に渡す引数は、変数と置き換えの所を、値が分かっていても展開できない部分にしたもの */
 export type TextArgumentOptions = {
-  /** その語が、複数の引数に割れうるか（引用符の外の変数・置き換え・ワイルドカード・波かっこ）。args と同じ並び */
+  /** その語が、複数の引数に割れうるか。args と同じ並び */
   readonly splits: readonly boolean[];
   /** 出力（名前の一覧）を、ほかのコマンドかファイルに渡しうるか */
   readonly outputUsed: boolean;
@@ -298,7 +421,7 @@ export function textArguments(
       options.outputUsed ||
       from === -1 ||
       splits.includes(true) ||
-      args.some((arg, k) => FIND_ACTIONS.test(arg) || (k > 0 && arg.startsWith(UNKNOWN)))
+      args.some((arg) => FIND_ACTIONS.test(arg))
     )
       return NOTHING;
     return new Set(
@@ -308,17 +431,18 @@ export function textArguments(
     );
   }
   if (name === "select-string" || name === "sls") {
-    // 名前付きの値は、前の引数にワイルドカードがあっても動かない。引用符の中の `-Pattern` は名前ではない（splits が true）
+    // 名前付きの値は、前の引数にワイルドカードがあっても動かない
     const at = args.findIndex((arg) => /^-pattern$/i.test(arg));
-    const named = at !== -1 && !splits[at] && !args.slice(0, at).some((arg) => /^--$|,$/.test(arg));
+    const named = at !== -1 && !args.slice(0, at).some((arg) => /^--$|,$/.test(arg));
     return named ? new Set([at + 1]) : NOTHING;
   }
-  let spec = COMMANDS[name];
+  let spec = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
   let skipped = 0;
   if (name === "git") {
     while (/^-[cC]$/.test(args[skipped] ?? "")) skipped += 2;
     while (args[skipped] === "--no-pager") skipped++;
-    spec = GIT[args[skipped] ?? ""];
+    const sub = args[skipped] ?? "";
+    spec = Object.hasOwn(GIT, sub) ? GIT[sub] : undefined;
     skipped++;
   }
   if (spec === undefined || splits.slice(0, skipped).includes(true)) return NOTHING;

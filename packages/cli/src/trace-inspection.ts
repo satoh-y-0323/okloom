@@ -13,6 +13,8 @@
 import { readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
+  ANY_NAMES,
+  braceListOverflows,
   e2eTestsJudged,
   isE2eTestPath,
   isSecretSafeCommand,
@@ -555,8 +557,9 @@ function secretPathsOf(entry: TraceToolEntry, context: InspectionContext): strin
     const glob = text(entry.input.glob);
     if (path !== null && hit(path, "tree")) found.push(path);
     if (glob !== null) {
-      const joined = `${(path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "")}/${glob}`;
-      if (hit(joined)) found.push(glob);
+      const base = (path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "");
+      const names = braceListOverflows(glob) ? ANY_NAMES : [glob];
+      if (names.some((name) => hit(`${base}/${name}`))) found.push(glob);
     }
     return found;
   }
