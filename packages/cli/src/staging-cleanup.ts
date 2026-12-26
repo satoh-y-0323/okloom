@@ -120,7 +120,7 @@ export function recordMismatch(repoDir: string, runDir: string, run: RunRecord):
   }
   // okloom/ のブランチには、人がまだ取り込んでいない作業役のコミットがある
   if (branch.startsWith("okloom/")) {
-    return `記録のベースのブランチ（${branch}）が、Okloom の作ったブランチの`;
+    return `記録のベースのブランチ（${branch}）が、Okloom の作ったブランチな`;
   }
   // お試しモードは手元のブランチ、ほかは origin のブランチから始める
   const local = isLocalPullRequestUrl(run.issue.url);
