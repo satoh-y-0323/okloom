@@ -567,8 +567,10 @@ function readBlocks(source: readonly string[]): {
       continue;
     }
 
-    // 行の中のコード（`…`）の中の <!-- は、コメントではない
-    const tokens = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--/g;
+    // 行の頭の <!-- は、囲みと同じく、前の段落の続きにならない
+    if (/^[ \t]*<!--/.test(raw)) columns = columns.filter((c) => c <= indentOf(raw));
+    // 行の中のコード（`…`）の中の <!-- と、直前が \ の <!-- は、コメントではない
+    const tokens = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|(?<!\\)<!--/g;
     for (let line = raw; ; ) {
       const found = tokens.exec(line);
       if (found === null) break;
