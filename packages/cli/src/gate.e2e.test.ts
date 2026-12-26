@@ -22,8 +22,7 @@ import type * as Gate from "./gate.ts";
 import type * as OutputEncoding from "./output-encoding.ts";
 import type * as Sandbox from "./sandbox.ts";
 import { makeOutside } from "./testing/outside-link.ts";
-import { killForTest, processLog } from "./testing/process-log.ts";
-import { pidAlive, waitUntil } from "./testing/wait.ts";
+import { killForTest, processLog, waitStopped } from "./testing/process-log.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const built = join(packageDir, "dist", "gate.js");
@@ -824,22 +823,21 @@ async function assertGrandchildrenStopped(repo: string): Promise<void> {
     .filter(Boolean)
     .map((line) => {
       const [kind, pid] = line.split(" ");
-      return { kind, pid: Number(pid) };
+      return { kind: String(kind), pid: Number(pid) };
     });
   grandchildPids.push(...grandchildren.map((g) => g.pid));
   assert.deepEqual(
     grandchildren.map((g) => g.kind),
     ["same", "detached", "same", "detached"],
   );
-  await waitUntil(
-    "孫プロセスが止まるの",
-    () => grandchildren.every((g) => !pidAlive(g.pid)),
+  await waitStopped(
+    "孫プロセス",
+    grandchildren.map(({ kind, pid }) => ({
+      pid,
+      label: kind,
+      expected: { marker: GRANDCHILD_MARKER },
+    })),
     30_000,
-    () =>
-      `動いている孫: ${grandchildren
-        .filter((g) => pidAlive(g.pid))
-        .map((g) => `${g.kind}（PID ${g.pid}）`)
-        .join(", ")}`,
   );
 }
 

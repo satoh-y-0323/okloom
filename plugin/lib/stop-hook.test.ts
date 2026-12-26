@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { readPidFile, waitStopped } from "../../packages/cli/src/testing/process-log.ts";
 import { WORKER_DEADLINE_ENV } from "./config.ts";
 import {
   DEADLINE_MARGIN_MS,
@@ -564,20 +565,11 @@ setInterval(() => { if (!existsSync(dir)) process.exit(); }, 500);
   return { repo, base, pidFile };
 }
 
-/** 孫のプロセスが終わるのを待つ。上限は、止まったときに抜け出すためだけのもの */
+/** 孫のプロセスが止まるのを待つ。孫は、リポジトリごとに違うディレクトリの名前をコマンドラインに持つ */
 async function assertStopped(pidFile: string): Promise<void> {
-  const pid = Number(readFileSync(pidFile, "utf8"));
-  assert.ok(Number.isInteger(pid) && pid > 0);
-  const giveUpAt = Date.now() + 60_000;
-  for (;;) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return;
-    }
-    assert.ok(Date.now() < giveUpAt, `孫のプロセス ${pid} が残っている`);
-    await new Promise((wait) => setTimeout(wait, 50));
-  }
+  const pid = readPidFile(pidFile);
+  assert.ok(pid !== null, "孫の PID がありません");
+  await waitStopped("孫のプロセス", [{ pid, expected: { marker: basename(dirname(pidFile)) } }]);
 }
 
 test("check が上限（commandTimeoutSeconds）を超えたら、子孫ごと止めて、上限の値と変え方を示して止める。上限は作業役の書き換えた設定ではなく、ベースのコミットの値を使う（#410）", async () => {

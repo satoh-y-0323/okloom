@@ -34,8 +34,8 @@ import { decodeEvalRows, type EvalRow, encodeEvalRows } from "./eval-rows.ts";
 import { type RunRecord, writeRunRecord } from "./records.ts";
 import { decodeRows } from "./run-rows.ts";
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
-import { leftMarker, leftProcessCode, processInfo } from "./testing/left-process.ts";
-import { readPidFile } from "./testing/process-log.ts";
+import { leftMarker, leftProcessCode } from "./testing/left-process.ts";
+import { readPidFile, remaining } from "./testing/process-log.ts";
 import { batchSshCommand, withoutUserinfo } from "./unattended-git.ts";
 
 const work = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-send-")));
@@ -465,11 +465,7 @@ test("終わらない資格情報の補助は、上限で子孫ごと止める",
   }
   const pid = readPidFile(pidFile);
   assert.ok(pid !== null, "資格情報の補助が動いていない");
-  const left = processInfo(pid);
-  assert.ok(
-    left === null || !left.command.includes(leftMarker(pidFile)),
-    `補助が残っている: ${left?.command}`,
-  );
+  assert.equal(remaining({ pid, expected: { marker: leftMarker(pidFile) } }), null);
 });
 
 test("資格情報を求められても、入力を待たずに失敗する", async () => {
