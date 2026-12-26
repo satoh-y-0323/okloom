@@ -226,6 +226,9 @@ test("waitStopped：PID が別のプロセスに使われていれば通り、�
   } finally {
     child.kill("SIGKILL");
   }
-  // 確かめられない PID を「止まった」にしない
+  // 確かめられない PID を「止まった」にしない。2 件目でも、上限を過ぎていても同じ
+  const gone = { pid: Number(child.pid), expected: { marker: "okloom-stop-test" } };
+  const broken = { pid: Number.NaN, label: "次の孫", expected: { marker: "x" } };
+  await assert.rejects(waitStopped("孫", [gone, broken], 0), /次の孫 .*NaN は正の整数/);
   await assert.rejects(waitStopped("孫", [{ pid: 0, expected: { marker: "x" } }]), /正の整数/);
 });

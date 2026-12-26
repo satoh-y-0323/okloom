@@ -127,27 +127,42 @@ export type LeftState = {
   /** ファイルがないか読めなければ null */
   readonly pid: number | null;
   /** PID が生きていて、コマンドラインに印がある */
+  readonly own: boolean;
+  /** 残っている。本人か確かめられないもの（コマンドラインを取れない）も、止まったとはせずに数える */
   readonly alive: boolean;
   /** 失敗の文に載せる説明 */
   readonly detail: string;
 };
 
-export function leftProcessState(pidFile: string): LeftState {
+export function leftProcessState(
+  pidFile: string,
+  read: (pid: number) => ProcessInfo | null = processInfo,
+): LeftState {
   const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : Number.NaN;
   if (!Number.isInteger(pid) || pid <= 0) {
-    return { pidFile, pid: null, alive: false, detail: `${pidFile}: PID を読めない` };
+    return { pidFile, pid: null, own: false, alive: false, detail: `${pidFile}: PID を読めない` };
   }
-  const info = processInfo(pid);
-  const alive = isLeftProcess(info, leftMarker(pidFile));
-  const identity =
-    info === null || alive ? "" : `（印 ${leftMarker(pidFile)} がないので別のプロセス）`;
-  return { pidFile, pid, alive, detail: `${describeProcess(pid, info)}${identity}` };
+  const info = read(pid);
+  const own = isLeftProcess(info, leftMarker(pidFile));
+  const unknown = info?.command === "";
+  const identity = unknown
+    ? "（本人か確かめられない）"
+    : info === null || own
+      ? ""
+      : `（印 ${leftMarker(pidFile)} がないので別のプロセス）`;
+  return {
+    pidFile,
+    pid,
+    own,
+    alive: own || unknown,
+    detail: `${describeProcess(pid, info)}${identity}`,
+  };
 }
 
-/** 印の付いた残したプロセスがまだ動いていれば止める。使い回された別のプロセスは止めない */
+/** 印の付いた残したプロセスがまだ動いていれば止める。使い回された別のプロセスと、本人か確かめられないものは止めない */
 export function stopLeftProcess(pidFile: string): void {
   const state = leftProcessState(pidFile);
-  if (!state.alive || state.pid === null) return;
+  if (!state.own || state.pid === null) return;
   try {
     process.kill(state.pid, "SIGKILL");
   } catch {

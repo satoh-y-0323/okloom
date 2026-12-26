@@ -170,6 +170,15 @@ export type StopTarget = {
   readonly label?: string;
 };
 
+const nameOf = (target: StopTarget): string =>
+  target.label === undefined ? "" : `${target.label} `;
+
+/** 確かめられない PID（0・NaN・自分など）を「止まった」にしない */
+function assertCheckable(target: StopTarget): void {
+  const reason = unsafePidReason(target.pid);
+  if (reason !== null) throw new Error(`${nameOf(target)}止まったかを確かめられません。${reason}`);
+}
+
 /**
  * まだ残っていれば、失敗の文に載せる説明（コマンドライン・親・開始時刻）。止まっていれば null。PID がなければ OS の
  * 一覧を読まない。別のプロセスが PID を使っていれば止まったと数え、本人か確かめられなければ残っていると数える
@@ -179,9 +188,8 @@ export function remaining(
   read: (pid: number) => ProcessInfo | null = processInfo,
 ): string | null {
   const { pid, expected } = target;
-  const name = target.label === undefined ? "" : `${target.label} `;
-  const reason = unsafePidReason(pid);
-  if (reason !== null) throw new Error(`${name}止まったかを確かめられません。${reason}`);
+  const name = nameOf(target);
+  assertCheckable(target);
   if (!pidAlive(pid)) return null;
   let info: ProcessInfo | null;
   try {
@@ -198,9 +206,8 @@ export function remaining(
 /** 上限を過ぎたので一覧を読まないものの説明。PID がなければ null。last は前に読んだときの説明 */
 function unread(target: StopTarget, last: string | null): string | null {
   if (!pidAlive(target.pid)) return null;
-  const name = target.label === undefined ? "" : `${target.label} `;
   const before = last === null ? "" : `。前に読んだとき: ${last}`;
-  return `${name}PID ${target.pid}: PID が残っている（上限を過ぎたので読んでいない）${before}`;
+  return `${nameOf(target)}PID ${target.pid}: PID が残っている（上限を過ぎたので読んでいない）${before}`;
 }
 
 const POLL_MS = 20;
@@ -218,6 +225,8 @@ export async function waitStopped(
   limitMs = 60_000,
   read?: (pid: number) => ProcessInfo | null,
 ): Promise<void> {
+  // 上限を過ぎると読まずに決めるものがあるので、始めに全件を見る
+  for (const target of targets) assertCheckable(target);
   const deadline = Date.now() + limitMs;
   let left: readonly { readonly target: StopTarget; readonly detail: string | null }[] =
     targets.map((target) => ({ target, detail: null }));

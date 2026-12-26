@@ -67,6 +67,10 @@ test("印の付いた残したプロセスは「残っている」とみなし�
   const state = leftProcessState(pidFile);
   assert.equal(state.alive, true, state.detail);
   assert.ok(state.detail.includes(leftMarker(pidFile)), state.detail);
+  // コマンドラインを取れなければ、残っていると数えるが、本人とはしない（止めない。Issue #459）
+  const unknown = leftProcessState(pidFile, (pid) => ({ pid, ppid: 1, started: "x", command: "" }));
+  assert.deepEqual([unknown.alive, unknown.own], [true, false]);
+  assert.match(unknown.detail, /本人か確かめられない/);
   const exited = new Promise((resolveExit) => left.on("exit", resolveExit));
   stopLeftProcess(pidFile);
   await exited;
