@@ -21,6 +21,8 @@
     "packages/cli/src/gate.samples.e2e.test.ts",
     "packages/cli/src/output-encoding.ts",
     "packages/cli/src/output-encoding.test.ts",
+    "packages/cli/src/shell-writes.ts",
+    "packages/cli/src/text-arguments.ts",
     "packages/cli/src/evaluator.ts",
     "packages/cli/src/evaluator.test.ts",
     "packages/cli/src/evaluator.e2e.test.ts",

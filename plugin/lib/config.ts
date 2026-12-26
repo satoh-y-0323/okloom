@@ -2676,6 +2676,32 @@ export function validatePack(value: unknown, expectedName?: string): PackValidat
   return { ok: true, pack: { name: name as string, release, layer, description, settings } };
 }
 
+/**
+ * プロジェクトの設定だけを、パックを使わないときと同じ規則で確かめる（docs/decisions.md「#462」）。重ねた後では、節ごと
+ * 使われない知らない項目や、パックの値に隠れた形の違いが見えないため。プロジェクトが書いていない項目だけを、重ねた値で
+ * 埋める。一覧はプロジェクトの項目を先に置き、誤りの番号を書いたとおりにする
+ */
+function projectOwnSettings(
+  project: Readonly<Record<string, unknown>>,
+  merged: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const value = structuredClone(project) as Record<string, unknown>;
+  for (const key of Object.keys(PACK_MERGE_RULES)) {
+    const path = key.split(".");
+    const section = value[path[0] as string];
+    if (path.length > 1 && section !== undefined && !isRecord(section)) continue;
+    const own = valueAt(value, path);
+    const all = valueAt(merged, path);
+    if (own === undefined) {
+      if (all !== undefined) setAt(value, path, all);
+    } else if (Array.isArray(own) && Array.isArray(all) && PACK_MERGE_RULES[key] === "union") {
+      const seen = new Set(own.map((item) => JSON.stringify(item)));
+      setAt(value, path, [...own, ...all.filter((item) => !seen.has(JSON.stringify(item)))]);
+    }
+  }
+  return value;
+}
+
 /** パックの settings を設定と同じ規則で確かめる。プロジェクトが書く必須の項目は仮の値で埋めて確かめる */
 function packSettingsProblems(settings: Record<string, unknown>): string[] {
   const problems = PACK_FORBIDDEN_SETTINGS.filter((key) => key in settings).map(
@@ -2933,7 +2959,11 @@ export function resolveConfigText(
     packs.map((pack) => ({ name: pack.name, settings: pack.settings })),
     raw,
   );
-  const result = validateConfig(allowMissingE2e ? withMissingE2e(merged.value) : merged.value);
+  const validate = (value: Record<string, unknown>): ValidationResult =>
+    validateConfig(allowMissingE2e ? withMissingE2e(value) : value);
+  const own = validate(projectOwnSettings(raw, merged.value));
+  if (!own.ok) throw new ConfigError(source, own.problems);
+  const result = validate(merged.value);
   if (!result.ok) throw new ConfigError(source, result.problems);
   problems.push(...packE2eTestProblems(result.config, packs));
   if (problems.length > 0) throw new ConfigError(source, problems);
@@ -3124,15 +3154,10 @@ export function normalizeRelativePath(path: string): string | null {
   return segments.join("/");
 }
 
-/** 正規化した相対パスが、保護されたパスのパターン 1 つに当たるか。`/` で終わるパターンは、そのディレクトリ自身と中のすべて。 */
+/** 正規化した相対パスが、保護されたパスのパターン 1 つに当たるか。そのパス自身と、ディレクトリなら中のすべて（終わりの `/` はあってもなくても同じ。#462） */
 export function matchesProtectedPattern(pattern: string, normalizedPath: string): boolean {
   const normalizedPattern = normalizeRelativePath(pattern) ?? "";
-  if (pattern.endsWith("/")) {
-    return (
-      normalizedPath === normalizedPattern || normalizedPath.startsWith(`${normalizedPattern}/`)
-    );
-  }
-  return normalizedPath === normalizedPattern;
+  return normalizedPath === normalizedPattern || normalizedPath.startsWith(`${normalizedPattern}/`);
 }
 
 /** パスのパターンの一覧のどれかに当たるか。パスはパターンと同じディレクトリから見たもの（`\\` 区切り・`..`・大文字小文字の違いは問わない）。 */
@@ -3177,21 +3202,20 @@ export function isTestPath(config: OkloomConfig, path: string): boolean {
 export function matchesTestPattern(pattern: string, normalizedPath: string): boolean {
   if (!pattern.includes("*")) return matchesProtectedPattern(pattern, normalizedPath);
   const segments = (normalizeRelativePath(pattern) ?? "").split("/");
-  let source = "";
-  segments.forEach((segment, index) => {
-    const last = index === segments.length - 1;
-    if (segment === "**") {
-      source += last ? ".*" : "(?:[^/]+/)*";
-      return;
-    }
-    source += segment
-      .split("*")
-      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-      .join("[^/]*");
-    if (!last) source += "/";
+  const parts = segments.map((glob): "*" | ((name: string) => boolean) => {
+    if (glob === "**") return "*";
+    const chars = glob
+      .split("")
+      .map((c): "*" | ((other: string) => boolean) => (c === "*" ? c : (other) => other === c));
+    return (name) => matchesSequence(chars, name);
   });
-  const directory = pattern.endsWith("/") ? "(?:/.*)?" : "";
-  return new RegExp(`^${source}${directory}$`).test(normalizedPath);
+  const names = normalizedPath.split("/");
+  // 終わりの `**` は、その前に当たったディレクトリの中のもの（1 つ以上の区切り）
+  if (parts.at(-1) === "*") parts.push(() => true);
+  return (
+    matchesSequence(parts, names) ||
+    (pattern.endsWith("/") && matchesSequence([...parts, "*"], names))
+  );
 }
 
 /** E2E のテストの変更を評価役が判定するか。評価役が enforce で、e2e.tests があるとき（decisions.md「M4 #88」） */
@@ -3496,23 +3520,50 @@ export function expandBraces(word: string): string[] {
 /** 区切りがグロブか。波かっこは展開（expandBraces）した後に照らすので、残った波かっこは文字として扱う */
 const hasGlob = (segment: string): boolean => /[*?[]/.test(segment);
 
-/** グロブの区切り 1 つを正規表現にする */
-function segmentRegExp(glob: string): RegExp {
-  let source = "";
+/**
+ * 並び items が、型 pattern に始めから終わりまで当たるか。`"*"` は 0 個以上、ほかは 1 個に当たる。後戻りするのは最後に見た
+ * `"*"` までなので、手順は多くても 2 つの長さの積で、`"*"` の数や並び方では増えない（docs/decisions.md「#462」）
+ */
+function matchesSequence<T>(
+  pattern: readonly ("*" | ((item: T) => boolean))[],
+  items: ArrayLike<T>,
+): boolean {
+  let p = 0;
+  let star = -1;
+  let resumeAt = 0;
+  for (let i = 0; i < items.length; ) {
+    const part = pattern[p];
+    if (part === "*") {
+      star = p++;
+      resumeAt = i;
+    } else if (part?.(items[i] as T) === true) {
+      p++;
+      i++;
+    } else if (star !== -1) {
+      p = star + 1;
+      i = ++resumeAt;
+    } else return false;
+  }
+  while (pattern[p] === "*") p++;
+  return p === pattern.length;
+}
+
+/** グロブの区切り 1 つに、名前が当たるか。`*` は 0 文字以上、`?` と `[…]` は何かの 1 文字（閉じない `[` は文字のまま） */
+export function matchesGlobSegment(glob: string, name: string): boolean {
+  const parts: ("*" | ((c: string) => boolean))[] = [];
+  const any = () => true;
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i] as string;
-    if (c === "*") source += ".*";
-    else if (c === "?") source += ".";
-    else if (c === "[") {
-      const end = glob.indexOf("]", i + 1);
-      if (end === -1) source += "\\[";
-      else {
-        source += ".";
-        i = end;
-      }
-    } else source += c.replace(/[.+^$()|{}\\\]]/g, "\\$&");
+    const end = c === "[" ? glob.indexOf("]", i + 1) : -1;
+    if (c === "*") {
+      if (parts.at(-1) !== "*") parts.push(c);
+    } else if (c === "?") parts.push(any);
+    else if (end !== -1) {
+      parts.push(any);
+      i = end;
+    } else parts.push((other) => other === c);
   }
-  return new RegExp(`^${source}$`, "s");
+  return matchesSequence(parts, name);
 }
 
 /** パターンの区切りの、当たる名前の例（`*`・`?` を `x` にしたもの） */
@@ -3527,16 +3578,16 @@ function secretSegmentMatches(target: string, pattern: string): boolean {
   // `*` だけの区切りは名指ししていないので、ディレクトリ全体の読み取りと同じく当てない（`cat src/*` など）
   if (target.includes(UNKNOWN_PART) || /^[*?]+$/.test(target)) return false;
   if (!hasGlob(target))
-    return hasGlob(pattern) ? segmentRegExp(pattern).test(target) : target === pattern;
+    return hasGlob(pattern) ? matchesGlobSegment(pattern, target) : target === pattern;
   if (!hasGlob(pattern)) {
     if (pattern.startsWith(".") && !target.startsWith(".")) return false;
-    return segmentRegExp(target).test(pattern);
+    return matchesGlobSegment(target, pattern);
   }
   // どちらもグロブ：片方の例（グロブの部分を埋めたもの）がもう片方に当たれば、当たりうるとする
   const patternExample = exampleOf(pattern);
   const targetExample = target.replace(/\[[^\]]*\]|[*?]/g, "");
   if (patternExample.startsWith(".") && !target.startsWith(".")) return false;
-  return segmentRegExp(target).test(patternExample) || segmentRegExp(pattern).test(targetExample);
+  return matchesGlobSegment(target, patternExample) || matchesGlobSegment(pattern, targetExample);
 }
 
 /**

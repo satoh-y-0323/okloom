@@ -426,6 +426,8 @@ test("secret_reads：秘密らしいファイルを読もうとした呼び出�
     call("Bash", { command: "sed -i 's/{count}/n/' src/a.ts && git commit -m 'add {count}'" }),
     call("Bash", { command: "sed -i 's/{sum,count,mean,max}/x/' src/stats.py" }),
     call("Grep", { pattern: "x", path: "src", glob: "*.{ts,tsx}" }),
+    // hook と同じに、検索語とコミットのメッセージは数えない（#462）
+    call("Bash", { command: 'grep -rn "process\\.env" src && git commit -m "Fix event.key"' }),
   );
   const result = byId(inspectTrace(trace, context()), "secret_reads");
   assert.equal(result?.status, "fail");

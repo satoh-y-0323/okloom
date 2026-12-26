@@ -15,18 +15,16 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   e2eTestsJudged,
   isE2eTestPath,
-  isSecretSafeCommand,
   matchesAnyProtectedPattern,
   matchInvestigationFile,
   matchSecretPath,
   type OkloomConfig,
-  type SecretSettings,
-  secretPathCandidates,
 } from "./config.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
 import type { StopHookLine, StopHookSummary } from "./records.ts";
+import { ANY, analyzeShell } from "./shell-writes.ts";
 import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
 
 export const INSPECTION_STATUSES = ["pass", "fail", "not_applicable"] as const;
@@ -446,69 +444,25 @@ function protectedPaths(trace: Trace, context: InspectionContext): Verdict {
   };
 }
 
-/** 引数の最後が書き込み先のコマンド（写す・移す）。書き込み先は読み取りに数えない（plugin/lib/shell-writes.ts と同じ） */
-const COPY_COMMANDS = new Set([
-  "cp",
-  "install",
-  "ln",
-  "rsync",
-  "copy-item",
-  "copy",
-  "cpi",
-  "mv",
-  "move-item",
-  "move",
-  "mi",
-  "rename-item",
-  "ren",
-  "rni",
-]);
-
 /**
- * シェルのコマンドで、中身を読もうとした秘密らしいファイル（字句だけで見る。PreToolUse hook の判定
- * （plugin/lib/shell-writes.ts）より粗く、`bash -c` の中身などは語として見るだけ）。コマンドを `;`・`&&`・`|`・
- * 改行・`$(` などで区切り、中身を読まないコマンド（config.ts の isSecretSafeCommand）を除いた引数を照らす
+ * シェルのコマンドで、中身を読もうとした秘密らしいファイル。PreToolUse hook と同じ解析（shell-writes.ts）で見る（#462）。
+ * 記録に残るので、ホームの下は `~` のまま、環境変数の値は使わない
  */
-export function shellSecretPaths(
+function shellSecretPaths(
   command: string,
-  secrets: SecretSettings,
-  isOther: (path: string) => boolean = () => false,
+  powershell: boolean,
+  workDir: string,
+  hit: (path: string) => boolean,
 ): string[] {
-  const found: string[] = [];
-  for (const segment of command.split(/&&|\|\||\$\(|[;|\n()`]/)) {
-    const parts = segment
-      .split(/[\s<>]+/)
-      .map((word) => word.replace(/^[0-9]*>+|^['"]+|['"]+$/g, ""))
-      .filter((word) => word !== "");
-    let k = 0;
-    while (k < parts.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(parts[k] as string)) k++;
-    const name = (parts[k] ?? "")
-      .replaceAll("\\", "/")
-      .split("/")
-      .pop()
-      ?.toLowerCase()
-      .replace(/\.(exe|cmd|bat)$/, "");
-    if (name === undefined || name === "") continue;
-    const args = parts.slice(k + 1);
-    const sub = name === "git" ? args.find((arg) => !arg.startsWith("-")) : undefined;
-    if (isSecretSafeCommand(name, sub)) continue;
-    const operands = args.filter((arg) => !arg.startsWith("-"));
-    const destination =
-      COPY_COMMANDS.has(name) && operands.length >= 2 ? operands.at(-1) : undefined;
-    for (const arg of args) {
-      if (arg === destination) continue;
-      for (const candidate of secretPathCandidates(arg)) {
-        if (
-          (matchSecretPath(secrets, candidate) !== null || isOther(candidate)) &&
-          !found.includes(candidate)
-        ) {
-          found.push(candidate);
-          break;
-        }
-      }
-    }
+  const options = { cwd: workDir, env: {}, home: "~", platform: process.platform };
+  const found = new Set<string>();
+  for (const read of analyzeShell(command, options, powershell).reads) {
+    // cd の後の相対パスは、移った先から見る
+    const moved = read.cwd !== workDir && !/^(?:[\\/~]|[A-Za-z]:)/.test(read.path);
+    if (hit(read.path) || (moved && hit(`${read.cwd}/${read.path}`)))
+      found.add(read.path.replaceAll(ANY, "…"));
   }
-  return found;
+  return [...found];
 }
 
 /**
@@ -539,7 +493,8 @@ function secretPathsOf(entry: TraceToolEntry, context: InspectionContext): strin
     return found;
   }
   if (SHELL_TOOLS.has(entry.tool) && typeof entry.input.command === "string") {
-    return shellSecretPaths(entry.input.command, secrets, investigation);
+    const { command } = entry.input;
+    return shellSecretPaths(command, entry.tool === "PowerShell", context.workDir, hit);
   }
   return [];
 }

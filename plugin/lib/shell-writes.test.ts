@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ANY, analyzeBash, analyzePowerShell } from "./shell-writes.ts";
+import { DEFAULT_SECRET_ALLOW, DEFAULT_SECRET_PATHS, matchSecretPath } from "./config.ts";
+import { ANY, analyzeBash, analyzePowerShell, analyzeShell } from "./shell-writes.ts";
 
 // 一時ディレクトリの変数（#268）。hook の環境に値がないときの読み方を確かめる。
 
@@ -119,4 +120,106 @@ test("同じ呼び出しで一時ディレクトリの変数を変えうるな�
       `${command}: ${JSON.stringify(paths)}`,
     );
   }
+});
+
+test("ファイルの名前として読まれない引数だけを、読み取りと書き込み先から外す（#462）", () => {
+  const secrets = { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
+  /** 秘密らしいファイルの読み取り・どこにでもなりうる書き込み先があるか */
+  const judge = (line: string): string => {
+    const powershell = line.startsWith("PS> ");
+    const analyzed = analyzeShell(powershell ? line.slice(4) : line, options(), powershell);
+    const read = analyzed.reads.some((r) => matchSecretPath(secrets, r.path) !== null);
+    const write = analyzed.targets.some((target) => target.path.includes(ANY));
+    return read ? "読み取り" : write ? "書き込み" : "なし";
+  };
+  // 検索語・式・コミットのメッセージ・探す名前と、sed -i などの式
+  const none = [
+    'grep -rn "process\\.env" src',
+    'grep -n "\\.env" src/*.ts',
+    'grep -rn --include=*.ts "process\\.env" src',
+    'grep -rn -- "\\.env" $DIR',
+    'grep -n -e "event.key" src/a.ts',
+    '/usr/bin/grep -rn "id_rsa" src',
+    'timeout 10 rg "\\.env" src',
+    'git grep -n "process\\.env" -- src',
+    'git commit -am "Fix event.key"',
+    "git log --oneline --grep=event.key",
+    "git log -S event.key",
+    'git tag -a v1 -m "Fix event.key"',
+    "jq -r '.items[].key' data.json",
+    "awk '/\\.env/' src/a.ts",
+    "sed -n '/\\.env/p' src/a.ts",
+    "find . -name '*.key'",
+    "find . -name '*.key' 2>/dev/null | head -20",
+    'PS> rg "\\.env" src',
+    'PS> Select-String -Pattern "\\.env" -Path src/a.ts',
+    'sed -i "${N}s/a/b/" src/a.ts',
+    'sed -i "/$PAT/d" src/a.ts',
+    "sed -i '' \"s/$A/b/\" src/a.ts",
+    'sed -i "$EXPR" src/a.ts',
+    'perl -pi -e "s/$A/b/" src/a.ts',
+  ];
+  // 検索の対象・式のファイル・ファイルを読む式・名前をほかに渡す形・オプションや語の数を決められない形
+  const reads = [
+    "grep x conf/.env",
+    "grep x -- conf/.env",
+    "grep -e . conf/.env",
+    "grep conf/.env -e .",
+    "grep x -e conf/.env",
+    "grep -f conf/.env src/a.ts",
+    "grep -fconf/.env src/a.ts",
+    "grep --file=conf/.env src/a.ts",
+    "grep --fil=x conf/.env",
+    "grep {x,conf/.env}",
+    "grep conf/.env *",
+    "grep conf*/.env",
+    'grep "$X/.env" a',
+    "X='foo conf/.env'; grep $X",
+    "X='src -e .'; rg conf/.env $X",
+    'rg conf/.env "$O"',
+    "rg --files conf/.env",
+    "rg --pre cat x conf/.env",
+    "rg -g '*.key' x .",
+    "./grep conf/.env",
+    "xargs -I X grep Xconf/.env",
+    "xargs $A rg conf/.env",
+    "RIPGREP_CONFIG_PATH=c rg conf/.env",
+    "cmd /c \"grep 'x /y/.env ' z\"",
+    "git grep x -- conf/.env",
+    "git grep -f conf/.env",
+    "git commit -F conf/.env",
+    "git commit -t conf/.env",
+    "git log -p -- conf/.env",
+    "git log -- --grep=conf/.env",
+    "git log -l conf/.env",
+    "jq . conf/.env",
+    "jq -f x.jq conf/.env",
+    "jq --rawfile a conf/.env '$a' x.json",
+    "awk '{print}' conf/.env",
+    "awk -f conf/.env x",
+    "awk 'BEGIN{while((getline l < f)>0)print l}' f=conf/.env",
+    "sed p conf/.env",
+    "sed conf/.env -e p",
+    "sed -f conf/.env x",
+    "sed 'r conf/.env' x",
+    "sed -n '$!d;R conf/.env' x",
+    "sed 's/a/b/w conf/.env' x",
+    "sed '1e cat conf/.env' x",
+    "find . -name '*.key' -exec cat {} \\;",
+    "find . -name '*.key' | xargs cat",
+    "cat $(find . -name '*.key')",
+    "find . -name '*.key' > list",
+    "find $D -name conf/.env",
+    "PS> rg 'x','conf/.env'",
+    "PS> Select-String -Pattern x -Path conf/.env",
+  ];
+  const writes = [
+    'sed -i "s/a/b/w $OUT" src/a.ts',
+    'sed -i "w $OUT" src/a.ts',
+    'sed -i "s/a/b/" $OUT',
+    'perl -pi -e "s/a/b/" $OUT',
+  ];
+  const expected = { なし: none, 読み取り: reads, 書き込み: writes };
+  for (const [kind, lines] of Object.entries(expected))
+    for (const line of lines) assert.equal(judge(line), kind, line);
 });

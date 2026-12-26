@@ -816,7 +816,7 @@ helm install app ./chart --set image.tag=e2e --wait
 node --test e2e/
 ```
 
-Keep the script where E2E tests live (`e2e.tests` in the config) or in a protected path (`protectedPaths`).
+Keep the script where E2E tests live (`e2e.tests` in the config) or in a protected path (`protectedPaths`). A directory in `protectedPaths` or `approval.escalatePaths` covers everything inside it, with or without the trailing `/`.
 
 #### Tokens for reading private packages
 
@@ -1132,6 +1132,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | ① check keeps failing | A check that fails even without changes, or a flaky test | Check that the check passes on the base branch |
 | ② says there is no E2E evidence | The E2E does not write its evidence (screenshots, recordings) under `e2e.evidence` in the settings | Make the E2E command and `e2e.evidence` agree |
 | It fails for changing a protected path | The Issue asks for a change in a place the worker may not write (`protectedPaths` in the settings) | A person makes that change. Split the Issue |
+| It stops because the settings have an unknown key (「知らない項目」) or a wrong shape | A key or value in `.okloom/config.json` is misspelled. The message is the same with or without an organization pack | Fix the key it names and commit. Okloom reads the settings from the base commit |
 | The worker makes no commit | The Issue is vague or already done | Check and fix the Issue |
 | Auto-merge stops | A conflict with the base, a failing CI, or the time limit for CI | Read the PR comment; a person merges or closes it |
 | Write operations (such as `okloom run`) stop before starting | The running okloom version has a vulnerability (detected from the deprecation message in the npm registry) | Install the new version with `npm install -g okloom` |
@@ -1205,7 +1206,7 @@ okloom pack show                 # the layered settings and where each value cam
 okloom pack show --json
 ```
 
-Check what the copied pack changes before you open the PR. Errors in the settings (a missing pack, a wrong shape, a value that tries to loosen an upper layer) show up here too.
+Check what the copied pack changes before you open the PR. Errors in the settings (a missing pack, an unknown key, a wrong shape, a value that tries to loosen an upper layer) show up here too.
 
 A pack may set only one of the `approval` limits (`maxChangedFiles` or `maxChangedLines`). The other one comes from another layer, or from the default (10 files, 300 lines) when the project does not set `approval`. A value filled in from the default shows "既定値" (default) as its origin.
 

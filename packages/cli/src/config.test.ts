@@ -22,6 +22,7 @@ import {
   isProtectedPath,
   isSecretSafeCommand,
   isTestPath,
+  matchesGlobSegment,
   matchInvestigationFile,
   matchSecretPath,
   matchSecurityRecords,
@@ -655,14 +656,20 @@ test("isEvidencePath はリポジトリのルートからのパスが、プロ�
   assert.equal(isEvidencePath(config, ".", "E2E-Results/junit.xml"), false);
 });
 
-test("isProtectedPath は / で終わるものをディレクトリ、ほかを 1 つのファイルとして扱う", () => {
-  const result = validateConfig({ ...minimal, protectedPaths: ["e2e/", "package.json"] });
+test("isProtectedPath はそのファイルと、ディレクトリの中のすべてに当たる。終わりの / はなくてもよい（#462）", () => {
+  const result = validateConfig({
+    ...minimal,
+    protectedPaths: ["e2e/", "contracts", "package.json"],
+  });
   assert.ok(result.ok);
   const { config } = result;
   assert.equal(isProtectedPath(config, ".okloom/config.json"), true);
   assert.equal(isProtectedPath(config, "e2e/tasks.spec.ts"), true);
   assert.equal(isProtectedPath(config, "e2e\\tasks.spec.ts"), true);
   assert.equal(isProtectedPath(config, "./package.json"), true);
+  assert.equal(isProtectedPath(config, "contracts/v1/api.yaml"), true);
+  assert.equal(isProtectedPath(config, "contracts"), true);
+  assert.equal(isProtectedPath(config, "contracts-old/api.yaml"), false);
   assert.equal(isProtectedPath(config, "src/package.json"), false);
   assert.equal(isProtectedPath(config, "e2e-old/x.ts"), false);
   assert.equal(isProtectedPath(config, "src/app.ts"), false);
@@ -943,6 +950,12 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
   assert.equal(isTestPath(dotted.config, "a+b/c.(x).ts"), true);
   assert.equal(isTestPath(dotted.config, "aab/c.(x).ts"), false);
 
+  // `*` と `**` がいくつ並んでも終わる（#462）
+  const many = validateConfig({ ...minimal, tests: [`${"**/*a*a*a/".repeat(30)}x.ts`] });
+  assert.ok(many.ok);
+  assert.equal(isTestPath(many.config, `${"aaaa/".repeat(60)}y.ts`), false);
+  assert.equal(isTestPath(many.config, `${"aaaa/".repeat(60)}x.ts`), true);
+
   const problems = problemsOf({
     ...minimal,
     tests: ["src/a**/x.ts"],
@@ -1157,6 +1170,22 @@ test("matchSecretPath：tree（ディレクトリとその下を読む）は、�
   // 1 つの区切りのファイル名のパターンは、名指ししたときだけ
   assert.equal(matchSecretPath(defaultSecrets, "/home/u/proj", "tree"), null);
   assert.equal(matchSecretPath(defaultSecrets, ".", "tree"), null);
+});
+
+test("matchesGlobSegment：`*` が多くても終わり、記号は文字のまま照らす（#462）", () => {
+  const cases: [string, string, boolean][] = [
+    ["*", "", true],
+    ["a*c", "abbc", true],
+    ["a*c", "abcd", false],
+    ["?.ts", "a.ts", true],
+    ["[ab].ts", "b.ts", true],
+    ["a+(b)", "a+(b)", true],
+    ["*a".repeat(500), "a".repeat(500), true],
+    [`${"*a".repeat(500)}b`, "a".repeat(1000), false],
+    [`${"*".repeat(2000)}.pem`, `${"x".repeat(1000)}.key`, false],
+  ];
+  for (const [glob, name, expected] of cases)
+    assert.equal(matchesGlobSegment(glob, name), expected, `${glob.slice(0, 20)} ${name}`);
 });
 
 test("expandBraces：bash と同じに、区切りのある波かっこだけを展開する", () => {

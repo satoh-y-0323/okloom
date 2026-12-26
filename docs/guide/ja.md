@@ -816,7 +816,7 @@ helm install app ./chart --set image.tag=e2e --wait
 node --test e2e/
 ```
 
-スクリプトは E2E のテストの置き場所（設定の `e2e.tests`）か保護されたパス（`protectedPaths`）に置きます。
+スクリプトは E2E のテストの置き場所（設定の `e2e.tests`）か保護されたパス（`protectedPaths`）に置きます。`protectedPaths` や `approval.escalatePaths` にディレクトリを書くと、終わりの `/` があってもなくても、中のすべてに当たります。
 
 #### 非公開のパッケージを読むトークン
 
@@ -1132,6 +1132,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | ① の check で落ち続ける | 手元の変更が無くても落ちる check、不安定なテスト | ベースのブランチで check が通るかを確かめる |
 | ② で「E2E の証拠がない」 | E2E が証拠（スクリーンショット・記録）を設定の `e2e.evidence` の場所に書いていない | E2E のコマンドと `e2e.evidence` の場所をそろえる |
 | 保護されたパスを変えて落ちる | Issue が、作業役に書かせない場所（設定の `protectedPaths`）の変更を求めている | その変更は人がする。Issue を分ける |
+| 設定に「知らない項目」や形の誤りがあると出て止まる | `.okloom/config.json` の項目の名前か値の書き間違い。組織パックを使っていても、同じ文で止まる | 出た項目を直してコミットする。Okloom はベースのコミットの設定を読む |
 | 作業役がコミットを作らない | Issue があいまい、もう満たされている | Issue を確かめて直す |
 | 自動マージで止まる | ベースと衝突、CI が落ちた、CI を待つ時間の上限 | PR のコメントを読み、人がマージするか閉じる |
 | 書き換える操作（`okloom run` など）が始まらずに止まる | 動いている okloom の版に脆弱性がある（npm のレジストリの deprecate の文で見分ける） | `npm install -g okloom` で新しい版を入れる |
@@ -1205,7 +1206,7 @@ okloom pack show                 # 重ねた設定と、値ごとの出どころ
 okloom pack show --json
 ```
 
-PR を作る前に、写したパックで何が変わるかを確かめます。設定の誤り（パックがない・形が違う・緩めようとした値）もここで出ます。
+PR を作る前に、写したパックで何が変わるかを確かめます。設定の誤り（パックがない・知らない項目・形が違う・緩めようとした値）もここで出ます。
 
 パックは `approval` の上限（`maxChangedFiles`・`maxChangedLines`）を片方だけ書けます。もう片方はほかの層の値になり、プロジェクトが `approval` を書いていなければ既定値（ファイル 10・行 300）になります。既定値で補った値は、出どころが「既定値」と出ます。
 

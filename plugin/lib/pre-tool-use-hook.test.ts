@@ -1641,3 +1641,27 @@ test("人が決めたコマンドのある .okloom/stack.json は、プロジェ
     {},
   );
 });
+
+test("コードの中の `*` だけの文字列は書き込みに数えず、場所や名前を示すものは止める（#462）", () => {
+  const cases: [string, boolean, string?][] = [
+    ["python -c \"print('*' * 40)\"", false],
+    ["node -e \"console.log('a*b'.split('*'), '**', './*')\"", false],
+    ["python - <<'EOF'\nprint('*')\nEOF", false],
+    ["node -e \"fs.rmSync('e2e/*')\"", true],
+    ["node -e \"fs.rmSync('*/a.spec.ts')\"", true],
+    ["node -e \"fs.rmSync('*.json')\"", true],
+    ["node -e \"fs.rmSync('*')\"", true, "e2e"],
+    ["rm -rf *", true],
+  ];
+  for (const [command, stops, dir] of cases) {
+    const cwd = join(fixture.project, dir ?? "");
+    const reason = denied(decide(fixture, "Bash", { command }, { cwd }));
+    assert.equal(reason !== undefined, stops, `${command} ${reason}`);
+  }
+});
+
+test("長いワイルドカードの並びでも判定が終わる（#462）", () => {
+  const command = `rm ${"*a".repeat(500)}b ${"*".repeat(2000)}.ts`;
+  assert.deepEqual(decide(fixture, "Bash", { command }), {});
+  assert.ok(denied(decide(fixture, "Bash", { command: `rm ${"*".repeat(2000)}2e` })));
+});

@@ -37,6 +37,7 @@ import {
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
   type Mode,
+  matchesGlobSegment,
   matchInvestigationFile,
   matchSecretPath,
   matchSecurityRecords,
@@ -213,31 +214,13 @@ function segmentsOf(path: string): string[] {
   return result;
 }
 
-function globRegExp(segment: string): RegExp {
-  let source = "";
-  for (let i = 0; i < segment.length; i++) {
-    const c = segment[i] as string;
-    if (c === "*") source += ".*";
-    else if (c === "?") source += ".";
-    else if (c === "[") {
-      const end = segment.indexOf("]", i + 1);
-      if (end === -1) source += "\\[";
-      else {
-        source += ".";
-        i = end;
-      }
-    } else source += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
-  }
-  return new RegExp(`^${source}$`, "s");
-}
-
 function segmentMatches(a: string, b: string): boolean {
   if (a === b) return true;
   const aWild = hasWildcard(a);
   const bWild = hasWildcard(b);
   if (aWild && bWild) return true;
-  if (aWild) return globRegExp(a).test(b);
-  if (bWild) return globRegExp(b).test(a);
+  if (aWild) return matchesGlobSegment(a, b);
+  if (bWild) return matchesGlobSegment(b, a);
   return false;
 }
 
@@ -763,6 +746,17 @@ function displayPath(absolute: string, projectRoot: string): string {
   return shown;
 }
 
+/**
+ * コードの中の `*`・`?` だけの文字列（`print('*')`・`split('*')` など）か。名前を何も示していないので、
+ * `*` の所は守る場所に当てない（#462）
+ */
+function namesNothing(target: WriteTarget): boolean {
+  return (
+    target.candidate === true &&
+    target.path.split(/[\\/]/).every((part) => /^(?:\.|[*?]*)$/.test(part))
+  );
+}
+
 function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHit[] {
   const hits: PreToolUseHit[] = [];
   for (const target of targets) {
@@ -771,7 +765,9 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
     let hit: Area | undefined;
     let unexpandable = false;
     for (const form of forms) {
-      const segments = segmentsOf(form);
+      const all = segmentsOf(form);
+      const wild = namesNothing(target) ? all.findIndex((s) => /^[*?]+$/.test(s)) : -1;
+      const segments = wild === -1 ? all : all.slice(0, wild);
       // 書き込み先かわからない候補は、守る場所の中を指すときだけ当たりにする
       const judged = inJudgedArea(segments, places.judgedAreas);
       const counted = (area: Area): boolean => !(judged && area.configured === true);
