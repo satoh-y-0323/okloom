@@ -20,7 +20,6 @@
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync, unlinkSync } from "node:fs";
-import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
@@ -78,6 +77,7 @@ import {
   LockError,
   type LockStore,
   MERGE_LOCK_NAME,
+  releaseFile,
   type WaitedLock,
   waitForLock,
 } from "./remote-lock.ts";
@@ -177,9 +177,6 @@ function readLock(lockPath: string): string | null {
 /** 新しい印の中身。持ち主をプロセスそのもので見分けられるよう、開始時刻も書く（liveness.ts） */
 const lockContent = (runId: string): string =>
   `${JSON.stringify({
-    pid: process.pid,
-    host: hostname(),
-    platform: process.platform,
     ...currentProcess(),
     runId,
     acquiredAt: new Date().toISOString(),
@@ -243,7 +240,7 @@ export function formatMergeTimeoutHeadline(timeoutMs: number): string {
   return `マージできる状態になるのを時間の上限（${formatDuration(timeoutMs)}）まで待ちました`;
 }
 
-export type MergeLock = { readonly waitedMs: number; release(): void };
+export type MergeLock = { readonly waitedMs: number; release(): Promise<void> };
 
 /**
  * マージの順番を取る。印のファイルを排他で作れたら返し、作れなければ消えるまで待つ。
@@ -258,6 +255,7 @@ export async function acquireMergeLock(
   timing: Pick<MergeTiming, "pollMs" | "timeoutMs">,
   onWait: (holder: string) => void = () => {},
   clock: Clock = systemClock,
+  warn: (text: string) => void = (text) => void process.stderr.write(`okloom: ${text}\n`),
 ): Promise<MergeLock | null> {
   const started = clock.now();
   let told = false;
@@ -268,15 +266,13 @@ export async function acquireMergeLock(
       createLockFile(lockPath, content);
       return {
         waitedMs: clock.now() - started,
-        release: () => {
-          // 自分の印のときだけ消す
-          try {
-            if (readLock(lockPath) !== content) return;
-            unlinkSync(lockPath);
-          } catch {
-            // 決まった結末は変えない。残った印は、次に順番を取る実行が消す
-            released.add(content);
-          }
+        release: async () => {
+          if (await releaseFile(lockPath, content, clock)) return;
+          // 決まった結末は変えない。残った印は、この実行が終われば、次に順番を取る実行が消す
+          released.add(content);
+          warn(
+            `自動マージの順番の印 ${lockPath} を外せませんでした。この okloom が終われば、次の実行が引き継ぎます。引き継がれなければ、このファイルを消してください`,
+          );
         },
       };
     } catch (error) {
@@ -669,6 +665,8 @@ export type AutoMergeOptions = {
    * 理由で終わるときは呼ばない（#467）
    */
   readonly halted?: (() => void) | undefined;
+  /** PR に人へ回す知らせを書くとき呼ぶ */
+  readonly told?: (() => void) | undefined;
   /** マージの結果を読み直すときに待つ時計。省略時は本物 */
   readonly clock?: Clock;
   /**
@@ -764,6 +762,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
   /** PR に印を付けて理由をコメントし、人に回す */
   const handOff = (reason: string, details: string, lockWaitMs: number): MergeRecord => {
     output.stdout(`自動マージをやめ、PR を人に回します: ${reason}\n`);
+    options.told?.();
     settlePullRequest(
       forge,
       pullRequest,
@@ -848,7 +847,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
       }
     }
   } finally {
-    lock.release();
+    await lock.release();
   }
 }
 
@@ -902,6 +901,7 @@ async function mergeRounds(
     options.halted?.();
     record({ ...round, outcome: "stopped" });
     output.stdout(`緊急停止の合図があったので、自動マージを止めて PR を人に回します\n`);
+    options.told?.();
     settlePullRequest(
       forge,
       pullRequest,

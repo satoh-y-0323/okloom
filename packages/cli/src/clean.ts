@@ -93,8 +93,8 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 
 チームで使う印（origin の参照 refs/okloom/。docs/decisions.md「#334」）は、止まった実行が残したときだけ人が
 消す。--merge-lock は自動マージの順番の印を、--claim <番号> はその Issue の取り込みの印を、持ち主を表示して
-から消す（git の共通ディレクトリの下に、お試しモードの印があれば、それも消す）。どちらかを付けたときは、印だけを
-消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
+から消す。お試しモードの Issue は origin の Issue と番号が重なるので、その印は --claim <番号> --local で消す。
+どちらかを付けたときは、印だけを消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
 するので、持ち主の実行が止まっていることを確かめてから使う。
 
 --worktree で消すのは、このリポジトリに登録された worktree のうち、Okloom が作ったもの（Okloom のホームの
@@ -115,6 +115,7 @@ worktree も消さない。実行記録が実行中（running）か読めない�
   --merge-lock 止まった実行が残した、自動マージの順番の印（origin の refs/okloom/merge-lock）を消す
   --claim <番号>
                止まった実行が残した、Issue の取り込みの印（origin の refs/okloom/claims/issue-<番号>）を消す
+  --local      --claim と一緒に使い、origin ではなくお試しモードの Issue の印を消す
   --dry-run    消さずに、消すものを表示する
   -h, --help   この説明を表示する
 `;
@@ -331,6 +332,7 @@ export function cleanCommand(
     staging?: boolean;
     "merge-lock"?: boolean;
     claim?: string[];
+    local?: boolean;
     worktree?: string;
     help?: boolean;
   };
@@ -344,6 +346,7 @@ export function cleanCommand(
         staging: { type: "boolean" },
         "merge-lock": { type: "boolean" },
         claim: { type: "string", multiple: true },
+        local: { type: "boolean" },
         worktree: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
@@ -369,9 +372,17 @@ export function cleanCommand(
     );
     return 1;
   }
+  if (values.local === true && values.claim === undefined) {
+    output.stderr("okloom clean: --local は --claim と一緒に使ってください\n");
+    return 1;
+  }
   if (values["merge-lock"] === true || values.claim !== undefined) {
     return cleanLocks(
-      { mergeLock: values["merge-lock"] === true, claims: values.claim ?? [] },
+      {
+        mergeLock: values["merge-lock"] === true,
+        claims: values.claim ?? [],
+        local: values.local === true,
+      },
       values["dry-run"] === true,
       output,
       cwd,
@@ -400,7 +411,12 @@ export function cleanCommand(
 
 /** チームで使う印を消す（decisions.md「#334」）。持ち主を表示してから消す */
 function cleanLocks(
-  target: { readonly mergeLock: boolean; readonly claims: readonly string[] },
+  target: {
+    readonly mergeLock: boolean;
+    readonly claims: readonly string[];
+    /** 取り込みの印を、お試しモードの手元のものにする */
+    readonly local: boolean;
+  },
   dryRun: boolean,
   output: Output,
   cwd: string,
@@ -420,11 +436,19 @@ function cleanLocks(
   try {
     const top = git(["rev-parse", "--show-toplevel"], cwd);
     if (!top.ok) throw new LockError(top.out);
-    // 手元の印（お試しモード）は、origin を後から足した clone にも残りうるので、どちらも見る
     const hasOrigin = git(["remote", "get-url", "origin"], top.out).ok;
-    const stores = [...(hasOrigin ? [originLocks(top.out)] : []), localLocks(top.out)];
+    if (numbers.length > 0 && !target.local && !hasOrigin) {
+      throw new LockError(
+        "origin がないので、取り込みの印を消せません。お試しモードの印なら、--claim に --local を付けてください",
+      );
+    }
+    const origin = hasOrigin ? [originLocks(top.out)] : [];
+    const local = [localLocks(top.out)];
     let failed = false;
     for (const name of names) {
+      // 順番の印は 1 つのものなので、手元に残ったものも見る。取り込みの印は、お試しモードと origin で同じ番号が別の Issue を指す
+      const stores =
+        name === MERGE_LOCK_NAME ? [...origin, ...local] : target.local ? local : origin;
       for (const locks of stores) {
         const where = locks.where(name);
         try {
@@ -440,7 +464,9 @@ function cleanLocks(
           output.stdout(
             locks.remove(name, owner)
               ? `印を消しました: ${where}（${formatOwner(owner)}）\n`
-              : `印はもうないか、別の実行のものに変わっていたので、消していません: ${where}\n`,
+              : locks.holder(name) === undefined
+                ? `印はもうありませんでした: ${where}\n`
+                : `印は別の実行のものに変わっていたので、消していません: ${where}\n`,
           );
         } catch (error) {
           if (!(error instanceof LockError)) throw error;

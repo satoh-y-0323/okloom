@@ -569,7 +569,7 @@ The `okloom:in-progress` label is still added for people to see. In trial mode t
 
 If the repository's permissions or rulesets refuse to create `refs/okloom/`, Okloom stops with the reason. Allow pushes with write access to create refs under `refs/okloom/`.
 
-If one Issue cannot be picked up (for example, the connection failed), Okloom puts that Issue's labels and marker back and moves on to the other Issues. The exit code is then 1. If it ends without being able to fix a label or a marker, it prints what is left and the command that fixes it, so run that command as shown.
+If one Issue cannot be picked up (for example, the connection failed), Okloom puts that Issue's labels and marker back and moves on to the other Issues. The exit code is then 1. The one exception is when the repository permissions or a ruleset refuse to create the marker: the other Issues would fail the same way, so Okloom does not pick up the rest and prints the reason. If it ends without being able to fix a label or a marker, it prints what is left and how to fix it (usually a command), so follow what it shows.
 
 Okloom cannot tell whether a run on another machine is still alive, so it never removes a stopped run's marker by itself. Check the holder in the waiting message or the `okloom clean` output, and remove the marker once that run has stopped (4.3, 4.4).
 
@@ -915,9 +915,10 @@ okloom clean --worktree <path>  # clean up one worktree that was kept
 okloom clean --staging       # retry the cleanup of staging environments
 okloom clean --merge-lock    # remove the auto-merge order marker a stopped run left behind
 okloom clean --claim 12      # remove the pick-up marker of Issue #12 a stopped run left behind
+okloom clean --claim 12 --local  # remove the pick-up marker of trial-mode Issue 12
 ```
 
-`--merge-lock` and `--claim` show the holder of the marker (3.9) before removing it, and do not clean up worktrees. Removing the marker of a run that is still alive can make merges overlap or pick up an Issue twice, so check that the holder has stopped first. With `--dry-run` they only show the marker that would be removed. The auto-merge order within one clone (`okloom/merge.lock`) is taken over by the next run automatically once Okloom can confirm that its holder has stopped. If it cannot confirm that, it shows where the file is when the wait limit is reached.
+`--merge-lock` and `--claim` show the holder of the marker (3.9) before removing it, and do not clean up worktrees. Removing the marker of a run that is still alive can make merges overlap or pick up an Issue twice, so check that the holder has stopped first. Trial-mode Issues share numbers with GitHub or GitLab Issues, so their markers are removed only with `--local`. With `--dry-run` they only show the marker that would be removed. The auto-merge order within one clone (`okloom/merge.lock`) is taken over by the next run automatically once Okloom can confirm that its holder has stopped. If it cannot confirm that, it shows where the file is when the wait limit is reached.
 
 Processes left running inside a worktree are stopped when it is cleaned up. Processes in a worktree that is kept are not stopped. Run the command from a directory outside the worktree you are cleaning up.
 

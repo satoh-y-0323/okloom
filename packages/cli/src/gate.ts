@@ -90,7 +90,7 @@ import {
   type HttpSummary,
   summarizeHar,
 } from "./http-evidence.ts";
-import { guardCommand, spawnShell } from "./leftover-processes.ts";
+import { type CommandTie, guardCommand, spawnShell } from "./leftover-processes.ts";
 import {
   allPlatformCommands,
   PLATFORM_LABELS,
@@ -695,6 +695,8 @@ export type ExecuteOptions = {
    * ログを書けなくなっても、コマンドを止めずに最後まで動かす。途中で止めると外に資源が残るもの（ステージングの片付け）だけ
    */
   readonly logOptional?: true;
+  /** Windows で、Okloom が落ちたらコマンドも一緒に終わらせる（ステージングの段。leftover-processes.ts の tieCommands） */
+  readonly tie?: CommandTie | undefined;
   /** 上限の値の差し替え（テスト用。bounded-child.ts） */
   readonly limits?: Pick<Bounds, "maxOutputBytes" | "drainMs" | "graceMs" | "confirmEnd">;
 };
@@ -763,7 +765,7 @@ async function spawnCommand(
   const redact = options.redact ?? createOutputRedactor(env, sealed);
   const optional = options.logOptional === true;
   const log = optional ? tryOpenLog(logPath) : openLog(logPath);
-  const guard = options.onSpawn === undefined ? await guardCommand(cwd) : null;
+  const guard = options.onSpawn === undefined ? await guardCommand(cwd, options.tie) : null;
   let output = "";
   const append = (text: string): void => {
     if (text === "") return;

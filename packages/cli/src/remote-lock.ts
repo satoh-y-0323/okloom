@@ -60,6 +60,14 @@ export class LockError extends Error {
   }
 }
 
+/** origin が印の参照の作成を断った。ほかの Issue の印でも同じになる */
+export class LockRefusedError extends LockError {
+  constructor(message: string) {
+    super(message);
+    this.name = "LockRefusedError";
+  }
+}
+
 export type TakeResult =
   | { readonly kind: "taken"; release(): Promise<void> }
   /** ほかの実行が持っている。持ち主を読めなければ null */
@@ -74,8 +82,9 @@ export type LockStore = {
   /** いまの印の持ち主。印がなければ undefined、持ち主を読めなければ null */
   holder(name: string): LockOwner | null | undefined;
   /**
-   * 印を持ち主にかかわらず消す（人が止まった実行の印を片付ける）。消したら true。shown（人に示した持ち主）を渡すと、
-   * 持ち主がそれと違っていれば（示した後に別の実行が取った）消さずに false を返す
+   * 印を持ち主にかかわらず消す（人が止まった実行の印を片付ける）。消したら true、もうないか、ほかの実行の印に変わって
+   * いれば false。shown（人に示した持ち主）を渡すと、持ち主がそれと違うものを、ほかの実行の印とみなす。消せなければ
+   * LockError
    */
   remove(name: string, shown?: LockOwner | null): boolean;
 };
@@ -89,9 +98,10 @@ const toStderr: Warn = (message) => {
 export const RELEASE_TRIES = 3;
 export const RELEASE_RETRY_MS = 1_000;
 
-/** 残った印を人が外すコマンド */
-export function cleanLockCommand(name: string): string {
-  return `okloom clean ${name === MERGE_LOCK_NAME ? "--merge-lock" : `--claim ${name.split("-").at(-1)}`}`;
+/** 残った印を人が外すコマンド。お試しモードの Issue は origin の Issue と番号が重なるので、--local で分ける */
+export function cleanLockCommand(name: string, kind: LockStore["kind"]): string {
+  if (name === MERGE_LOCK_NAME) return "okloom clean --merge-lock";
+  return `okloom clean --claim ${name.split("-").at(-1)}${kind === "local" ? " --local" : ""}`;
 }
 
 const sameOwner = (a: LockOwner | null | undefined, b: LockOwner | null): boolean =>
@@ -239,12 +249,12 @@ export function originLocks(
             if (connection !== null && (await pushWithConnection(connection, target, env, commit)))
               return;
             warn(
-              `${REMOTE} の ${ref} の印を外せませんでした。git の設定を確かめてから、${cleanLockCommand(name)} で外してください`,
+              `${REMOTE} の ${ref} の印を外せませんでした。git の設定を確かめてから、${cleanLockCommand(name, "origin")} で外してください`,
             );
             return;
           }
           warn(
-            `${REMOTE} の ${ref} の印を外せませんでした。origin につながることを確かめてから、${cleanLockCommand(name)} で外してください`,
+            `${REMOTE} の ${ref} の印を外せませんでした。origin につながることを確かめてから、${cleanLockCommand(name, "origin")} で外してください`,
           );
         },
       };
@@ -262,7 +272,7 @@ export function originLocks(
           // 取れたかを確かめられないので、取れていないことにする。作れていたら残るので、消してみる
           if (!dropOwn(name, commit)) {
             warn(
-              `${REMOTE} に ${ref} の印が残ったかを確かめられませんでした。origin につながることを確かめてから、残っていれば ${cleanLockCommand(name)} で外してください`,
+              `${REMOTE} に ${ref} の印が残ったかを確かめられませんでした。origin につながることを確かめてから、残っていれば ${cleanLockCommand(name, "origin")} で外してください`,
             );
           }
           throw error;
@@ -272,7 +282,7 @@ export function originLocks(
         if (oid !== null) return { kind: "held", owner: ownerOf(name, oid) };
         refused = pushed.error;
       }
-      throw new LockError(
+      throw new LockRefusedError(
         `${REMOTE} に ${ref} を作れませんでした（チームで使う印。リポジトリの権限かルールセットが参照の作成を断っていないかを確かめてください）: ${refused}`,
       );
     },
@@ -280,8 +290,13 @@ export function originLocks(
       const oid = remoteOid(name);
       if (oid === null) return false;
       if (shown !== undefined && !sameOwner(ownerOf(name, oid), shown)) return false;
-      if (dropOwn(name, oid)) return true;
-      throw new LockError(`${REMOTE} の ${refOf(name)} を消せませんでした`);
+      const ref = refOf(name);
+      const pushed = push([`--force-with-lease=${ref}:${oid}`, REMOTE, `:${ref}`]);
+      if (pushed.ok) return true;
+      // 返事だけが失われて消えていることも、その間にほかの実行が取り直していることもある
+      const now = remoteOid(name);
+      if (now !== oid) return now === null;
+      throw new LockError(`${REMOTE} の ${ref} を消せませんでした: ${pushed.error}`);
     },
   };
 }
@@ -330,15 +345,10 @@ export function localLocks(
       return {
         kind: "taken",
         release: async () => {
-          // 印を読めないときも、消してみる
-          for (let attempt = 1; ; attempt++) {
-            const held = read(name);
-            if (held !== null && held !== content) return;
-            if (unlinked(path)) return;
-            if (attempt === RELEASE_TRIES) break;
-            await clock.sleep(RELEASE_RETRY_MS);
-          }
-          warn(`${path} の印を外せませんでした。${cleanLockCommand(name)} で外してください`);
+          if (await releaseFile(path, content, clock)) return;
+          warn(
+            `${path} の印を外せませんでした。${cleanLockCommand(name, "local")} で外してください`,
+          );
         },
       };
     },
@@ -359,6 +369,22 @@ function unlinked(path: string): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/**
+ * 自分が作った印のファイルを外す。中身が自分のもの（content）と確かめたときだけ消し、読めないか消せなければ、間を空けて
+ * 合計 3 回まで試す。もうないか、ほかの実行の印に変わっていれば、外れている。外せなければ false
+ */
+export async function releaseFile(path: string, content: string, clock: Clock): Promise<boolean> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      if (readFileSync(path, "utf8") !== content || unlinked(path)) return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    }
+    if (attempt === RELEASE_TRIES) return false;
+    await clock.sleep(RELEASE_RETRY_MS);
   }
 }
 

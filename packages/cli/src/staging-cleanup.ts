@@ -13,14 +13,14 @@
  */
 
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Output } from "./cli.ts";
 import { withheldTokensNote } from "./cloud-env.ts";
 import { type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { executeCommand } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { findProcessesIn } from "./leftover-processes.ts";
-import { type Liveness, processStateOf } from "./liveness.ts";
+import { type Liveness, leftCommandsOf, processStateOf } from "./liveness.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { parseRunRecord, RUN_RECORD_FILE, type RunRecord } from "./records.ts";
@@ -29,6 +29,7 @@ import {
   retryStagingCleanup,
   type StagingCleanupRetry,
   stagingCredentials,
+  stagingName,
   withoutStagingAliases,
 } from "./staging.ts";
 import {
@@ -60,7 +61,13 @@ export function leftStagingOf(
   look: {
     readonly process: (runDir: string) => Liveness;
     readonly inWorktree: (dir: string) => ReturnType<typeof findProcessesIn>;
-  } = { process: processStateOf, inWorktree: findProcessesIn },
+    /** 段のコマンドが残っていないと言えなければ理由。Windows だけで見る（ほかは作業ディレクトリで見つかる） */
+    readonly commands: (runDir: string) => string | null;
+  } = {
+    process: processStateOf,
+    inWorktree: findProcessesIn,
+    commands: process.platform === "win32" ? leftCommandsOf : () => null,
+  },
 ): LeftStaging {
   const status = run.staging?.cleanup.status;
   if (status !== "failed" && status !== "pending") return { kind: "none" };
@@ -76,7 +83,8 @@ export function leftStagingOf(
       reason: `実行の worktree で起動されたプロセス（PID ${found.map((f) => f.pid).join("、")}）がまだ動いています。終わるのを待つか、確かめてから止めてください`,
     };
   }
-  return warning === null ? { kind: "left" } : { kind: "unsure", reason: warning };
+  const problem = warning ?? look.commands(runDir);
+  return problem === null ? { kind: "left" } : { kind: "unsure", reason: problem };
 }
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
@@ -90,6 +98,32 @@ function git(args: readonly string[], cwd: string): { ok: boolean; out: string }
     ok: result.status === 0,
     out: (result.status === 0 ? result.stdout : result.stderr || result.stdout).trim(),
   };
+}
+
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** 片付けに使う記録（一時環境の名前・コミット）が、この実行のものと言えなければ理由 */
+export function recordMismatch(repoDir: string, runDir: string, run: RunRecord): string | null {
+  const staging = run.staging;
+  const attempt = /^staging-([1-9]\d*)$/.exec(staging?.dir ?? "")?.[1];
+  if (
+    run.runId !== basename(runDir) ||
+    attempt === undefined ||
+    staging?.name !== stagingName(`${run.runId}-${attempt}`)
+  ) {
+    return `記録の一時環境の名前（${staging?.name}）が、この実行のものと合わない`;
+  }
+  const { branch, commit } = run.base;
+  if (!COMMIT_ID.test(commit) || !COMMIT_ID.test(staging.headCommit)) {
+    return "記録のコミットの ID の形が違う";
+  }
+  // お試しモードは手元のブランチ、ほかは origin のブランチから始める
+  const inHistory = [`refs/remotes/origin/${branch}`, `refs/heads/${branch}`].some(
+    (ref) => git(["merge-base", "--is-ancestor", commit, ref], repoDir).ok,
+  );
+  return inHistory
+    ? null
+    : `記録のベースのコミット（${commit}）が、ベースのブランチ ${branch} の履歴にない`;
 }
 
 /** やり直しの結果。ok は片付けたとき。message は利用者に出す 1 行 */
@@ -116,6 +150,8 @@ export async function retryRunStagingCleanup(options: {
   if (staging === undefined || staging === null) {
     return { ok: false, message: "ステージングの段の記録がありません" };
   }
+  const mismatch = recordMismatch(repoDir, runDir, run);
+  if (mismatch !== null) return { ok: false, message: `${mismatch}ので、触りません` };
   let config: OkloomConfig;
   try {
     config = readConfigAtRef({ repoDir, ref: run.base.commit, projectDir: run.projectDir });

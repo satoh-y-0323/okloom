@@ -4,18 +4,22 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { cleanCommand } from "./clean.ts";
 import {
   claimLockName,
+  cleanLockCommand,
   formatOwner,
   LockError,
   type LockOwner,
+  LockRefusedError,
   localLocks,
   MERGE_LOCK_NAME,
   originLocks,
+  releaseFile,
   waitForLock,
 } from "./remote-lock.ts";
 import { failRecordWrites } from "./testing/fail-log-writes.ts";
@@ -277,4 +281,74 @@ test("印を消す：示した持ち主と違っていれば消さない（#468�
     assert.deepEqual(clean.holder(MERGE_LOCK_NAME), owner("new"), clean.kind);
     assert.equal(clean.remove(MERGE_LOCK_NAME, owner("new")), true, clean.kind);
   }
+});
+
+test("手元の印：放すとき読めなければ、自分のものと確かめられるまで消さない（#468）", async () => {
+  const dir = mkdtempSync(join(workDir, "release-"));
+  const file = join(dir, "lock");
+  // 読めない（ディレクトリになっている）間は消さず、試し直す
+  mkdirSync(file);
+  const clock = fakeClock();
+  assert.equal(await releaseFile(file, "own", clock), false);
+  assert.equal(clock.now(), 2_000);
+  assert.ok(existsSync(file));
+  rmSync(file, { recursive: true });
+  assert.equal(await releaseFile(file, "own", clock), true, "もうない");
+  writeFileSync(file, "other");
+  assert.equal(await releaseFile(file, "own", clock), true, "ほかの実行のもの");
+  assert.equal(readFileSync(file, "utf8"), "other");
+  writeFileSync(file, "own");
+  assert.equal(await releaseFile(file, "own", clock), true);
+  assert.equal(existsSync(file), false);
+  assert.equal(clock.now(), 2_000);
+});
+
+test("origin の印：作るのを断られた失敗は、つながらない失敗と見分けられる（#468）", () => {
+  const { a } = clones("refused");
+  const remote = join(dirname(a), "remote.git");
+  const hooks = join(git(["rev-parse", "--absolute-git-dir"], remote), "hooks");
+  mkdirSync(hooks, { recursive: true });
+  writeFileSync(join(hooks, "pre-receive"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  assert.throws(() => originLocks(a).tryTake(claimLockName(1), owner("run-a")), LockRefusedError);
+  git(["config", "remote.origin.url", join(dirname(a), "missing.git")], a);
+  assert.throws(
+    () => originLocks(a).tryTake(claimLockName(1), owner("run-a")),
+    (error) => error instanceof LockError && !(error instanceof LockRefusedError),
+  );
+});
+
+test("お試しモードの取り込みの印を外すコマンドは --local を付ける（#468）", () => {
+  assert.equal(cleanLockCommand(claimLockName(7), "origin"), "okloom clean --claim 7");
+  assert.equal(cleanLockCommand(claimLockName(7), "local"), "okloom clean --claim 7 --local");
+  assert.equal(cleanLockCommand(MERGE_LOCK_NAME, "local"), "okloom clean --merge-lock");
+});
+
+test("okloom clean --claim は origin の印だけを、--local を付けるとお試しモードの印だけを消す（#468）", async () => {
+  const { a } = clones("clean");
+  const name = claimLockName(7);
+  const [origin, local] = [originLocks(a), localLocks(a)];
+  const out: string[] = [];
+  const output = {
+    stdout: (text: string) => void out.push(text),
+    stderr: (text: string) => void out.push(text),
+  };
+  const clean = async (...args: string[]): Promise<string> => {
+    out.length = 0;
+    const code = await cleanCommand(args, output, a);
+    return `${code}: ${out.join("")}`;
+  };
+  const held = () => [origin.holder(name)?.runId, local.holder(name)?.runId];
+  assert.equal(origin.tryTake(name, owner("run-o")).kind, "taken");
+  assert.equal(local.tryTake(name, owner("run-l")).kind, "taken");
+  assert.match(await clean("--claim", "7"), /^0: 印を消しました: origin の .*run-o/);
+  assert.deepEqual(held(), [undefined, "run-l"]);
+  assert.equal(origin.tryTake(name, owner("run-o")).kind, "taken");
+  assert.match(await clean("--claim", "7", "--local"), /^0: 印を消しました: .*run-l/);
+  assert.deepEqual(held(), ["run-o", undefined]);
+
+  assert.match(await clean("--local"), /^1: .*--claim と一緒に/);
+  git(["remote", "remove", "origin"], a);
+  assert.equal(local.tryTake(name, owner("run-l")).kind, "taken");
+  assert.match(await clean("--claim", "7"), /^1: .*--local を付けて/);
+  assert.deepEqual(local.holder(name), owner("run-l"));
 });

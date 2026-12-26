@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { type Forge, ForgeError, type PullRequestView } from "./forge.ts";
 import {
   commentOnce,
-  labelCommand,
+  labelHint,
   readAgain,
   refuseIssue,
   settleIssue,
@@ -42,7 +42,7 @@ function fakeForge(
     throw new ForgeError(`${name} が失敗`);
   };
   const forge = {
-    kind: "github",
+    labelFix: (target: object) => `fix ${JSON.stringify(target)}`,
     editLabels: (issue: number, change: { add?: string[]; remove?: string[] }) =>
       act("editLabels", `${issue} +${change.add ?? ""} -${change.remove ?? ""}`),
     comment: (_issue: number, body: string) => {
@@ -81,7 +81,7 @@ test("Issue の後始末：コメントとラベルを別々に試み、残っ�
   assert.equal(settleIssue(noComment.forge, 7, { body: "本文", labels, notice }, warn), true);
   assert.deepEqual(noComment.calls, ["comment", "issueComments", "comment", LABELS]);
   assert.match(errors.join(""), /Issue #7 にコメントを書けませんでした: comment が失敗/);
-  assert.doesNotMatch(errors.join(""), /次のコマンド/);
+  assert.doesNotMatch(errors.join(""), /直し方/);
 
   // ラベルは 3 回目に通れば直ったとする
   const twice = fakeForge({ editLabels: 2 });
@@ -94,15 +94,12 @@ test("Issue の後始末：コメントとラベルを別々に試み、残っ�
   assert.equal(settleIssue(noLabel.forge, 7, { body: "本文", labels, notice }, warn), false);
   assert.equal(noLabel.calls.length, 4);
   assert.equal(noLabel.comments.length, 1);
-  assert.match(
-    errors.join(""),
-    /gh issue edit 7 --add-label okloom:needs-human --remove-label okloom:in-progress/,
-  );
+  assert.match(errors.join(""), / {2}直し方: fix \{"issue":7\}\n$/);
+  // 置き場所がコマンドを言えなければ、足すものと外すものを書く
   assert.equal(
-    labelCommand("gitlab", 7, labels, "run-1"),
-    "glab issue update 7 --label okloom:needs-human --unlabel okloom:in-progress",
+    labelHint({ labelFix: () => null }, { issue: 7 }, labels),
+    "  直し方: okloom:needs-human を付ける、okloom:in-progress を外す\n",
   );
-  assert.equal(labelCommand("local", 7, labels, "run-1"), "okloom retry run-1 --force --local");
 });
 
 test("コメント：返事だけが失われていれば書き直さず、ないと確かめられたときだけあと 1 回書く。見分けは実行 ID と種類の両方（#468）", () => {
@@ -152,7 +149,7 @@ test("PR の後始末：印とコメントを別々に試みる。読む操作�
   const errors: string[] = [];
   settlePullRequest(f.forge, url, "本文", (text) => void errors.push(text));
   assert.deepEqual(f.comments, ["本文"]);
-  assert.match(errors.join(""), /gh pr edit \S+\/9 --add-label okloom:needs-review/);
+  assert.match(errors.join(""), /直し方: fix \{"pullRequest":"\S+\/9"\}/);
 
   let reads = 0;
   const read = (failures: number) => () => {
@@ -176,11 +173,16 @@ test("ランナー自身の失敗：PR がなければ Issue を、あれば PR 
       merge: null,
       ...change,
     }) as RunRecord;
-  const report = (f: ReturnType<typeof fakeForge>, change: Partial<RunRecord> = {}): void =>
+  const report = (
+    f: ReturnType<typeof fakeForge>,
+    change: Partial<RunRecord> = {},
+    told = false,
+  ): void =>
     reportRunFailure({
       forge: f.forge,
       record: record(change),
       reason: "証拠が前の試行のままです",
+      told,
       output: { stdout: () => {}, stderr: () => {} },
     });
   const issue = fakeForge();
@@ -196,6 +198,11 @@ test("ランナー自身の失敗：PR がなければ Issue を、あれば PR 
     "commentPullRequest",
   ]);
   assert.match(pr.comments[0] ?? "", /自動マージしません（実行 ID `run-1`）/);
+
+  // この実行がもう PR に知らせていれば、印が付いていなくても 2 つ目を書かない
+  const told = fakeForge();
+  report(told, { pullRequest: url }, true);
+  assert.deepEqual(told.calls, []);
 
   const merged = fakeForge({}, { view: { state: "MERGED" } });
   report(merged, { pullRequest: url });

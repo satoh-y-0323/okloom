@@ -1,7 +1,7 @@
 /**
  * Issue と PR に印（ラベル）とコメントを書く後始末（docs/decisions.md「#468」）。
  *
- * 書くものを 1 つずつ試み、どれかが失敗しても残りを書く。書けなかったものは、投げずに理由を返し、人が直すコマンドを示す。
+ * 書くものを 1 つずつ試み、どれかが失敗しても残りを書く。書けなかったものは、投げずに理由を返し、人が直すコマンドか直し方を示す。
  * ラベルは何度書いても同じなので、すぐに合計 3 回まで試みる。コメントは、返事だけが失われて書けていることがあるので、
  * 実行 ID と知らせの種類を入れた隠し印で Issue のコメントを読み直し、ないと確かめられたときだけ、あと 1 回書く。
  * PR のコメントを読む操作は口にないので、PR には 1 回だけ書く
@@ -12,6 +12,8 @@ import {
   LABEL_IN_PROGRESS,
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
+  type LabelChange,
+  type LabelTarget,
 } from "./forge.ts";
 import { hiddenMark } from "./hidden-marks.ts";
 import { type LogWriteError, logWriteErrorOf, UnsafePathError } from "./safe-write.ts";
@@ -21,7 +23,6 @@ export const LABEL_TRIES = 3;
 /** 合格した後や失敗の後始末で、置き場所を読むのを試す回数の上限 */
 const READ_TRIES = 3;
 
-export type LabelChange = { readonly add?: readonly string[]; readonly remove?: readonly string[] };
 /** 書けなかった理由。書けていれば null */
 export type Unwritten = ForgeError | LogWriteError | UnsafePathError | null;
 /** 知らせの見分け。同じ実行が同じ Issue に書く知らせは、種類ごとに 1 つ */
@@ -57,8 +58,8 @@ export function readAgain<T>(read: () => T): T {
   }
 }
 
-type IssueForge = Pick<Forge, "kind" | "editLabels" | "comment" | "issueComments">;
-type PullRequestForge = Pick<Forge, "kind" | "addPullRequestLabels" | "commentPullRequest">;
+type IssueForge = Pick<Forge, "editLabels" | "labelFix" | "comment" | "issueComments">;
+type PullRequestForge = Pick<Forge, "labelFix" | "addPullRequestLabels" | "commentPullRequest">;
 
 export const changeLabels = (
   forge: Pick<Forge, "editLabels">,
@@ -90,21 +91,18 @@ export function commentOnce(
   return written ? null : tryWrite(write);
 }
 
-/** 人が Issue のラベルを直すコマンド。お試しモードはやり直しのコマンド */
-export function labelCommand(
-  kind: Forge["kind"],
-  issue: number,
+/** 人がラベルを直すときの案内（1 行）。置き場所がコマンドを言えなければ、足すラベルと外すラベルを書く */
+export function labelHint(
+  forge: Pick<Forge, "labelFix">,
+  target: LabelTarget,
   change: LabelChange,
-  runId: string,
 ): string {
-  if (kind === "local") return `okloom retry ${runId} --force --local`;
-  const [command, add, remove] =
-    kind === "gitlab"
-      ? [`glab issue update ${issue}`, "--label", "--unlabel"]
-      : [`gh issue edit ${issue}`, "--add-label", "--remove-label"];
-  const part = (option: string, labels: readonly string[] = []): string =>
-    labels.length === 0 ? "" : ` ${option} ${labels.join(",")}`;
-  return `${command}${part(add, change.add)}${part(remove, change.remove)}`;
+  const { add = [], remove = [] } = change;
+  const words = [
+    ...(add.length > 0 ? [`${add.join("・")} を付ける`] : []),
+    ...(remove.length > 0 ? [`${remove.join("・")} を外す`] : []),
+  ].join("、");
+  return `  直し方: ${forge.labelFix?.(target, change) ?? words}\n`;
 }
 
 const changeText = ({ add = [], remove = [] }: LabelChange): string =>
@@ -113,18 +111,17 @@ const changeText = ({ add = [], remove = [] }: LabelChange): string =>
     ...(remove.length > 0 ? [`${remove.join("・")} を外せず`] : []),
   ].join("、");
 
-/** Issue のラベルを変え、変えられなければ直すコマンドを warn に示す。変えられたら true */
+/** Issue のラベルを変え、変えられなければ直し方を warn に示す。変えられたら true */
 export function settleLabels(
-  forge: Pick<Forge, "kind" | "editLabels">,
+  forge: Pick<Forge, "editLabels" | "labelFix">,
   issue: number,
   change: LabelChange,
-  runId: string,
   warn: (text: string) => void,
 ): boolean {
   const failed = changeLabels(forge, issue, change);
   if (failed === null) return true;
   warn(
-    `okloom: Issue #${issue} のラベルを直せませんでした（${changeText(change)}）: ${failed.message}\n  次のコマンドで直してください: ${labelCommand(forge.kind, issue, change, runId)}\n`,
+    `okloom: Issue #${issue} のラベルを直せませんでした（${changeText(change)}）: ${failed.message}\n${labelHint(forge, { issue }, change)}`,
   );
   return false;
 }
@@ -141,7 +138,7 @@ export function settleIssue(
     const what = write.notice.kind === "stopped" ? "止めたこと" : "コメント";
     warn(`okloom: Issue #${issue} に${what}を書けませんでした: ${failed.message}\n`);
   }
-  return settleLabels(forge, issue, write.labels, write.notice.runId, warn);
+  return settleLabels(forge, issue, write.labels, warn);
 }
 
 /**
@@ -180,23 +177,13 @@ export function settlePullRequest(
   );
   if (unlabeled !== null) {
     warn(
-      `okloom: PR に人に回す印を付けられませんでした: ${unlabeled.message}\n${pullRequestHint(forge.kind, pullRequest)}`,
+      `okloom: PR に人に回す印を付けられませんでした: ${unlabeled.message}\n${labelHint(forge, { pullRequest }, { add: [LABEL_NEEDS_REVIEW] })}`,
     );
   }
   const failed = tryWrite(() => forge.commentPullRequest(pullRequest, body));
   if (failed !== null) {
     warn(`okloom: PR にコメントを書けませんでした: ${failed.message}\n`);
   }
-}
-
-function pullRequestHint(kind: Forge["kind"], pullRequest: string): string {
-  // お試しモードの手元の PR は自動マージしないので、印がなくても動きは変わらない
-  if (kind === "local") return "";
-  const command =
-    kind === "gitlab"
-      ? `glab mr update ${pullRequest.split("/").at(-1)} --label ${LABEL_NEEDS_REVIEW}`
-      : `gh pr edit ${pullRequest} --add-label ${LABEL_NEEDS_REVIEW}`;
-  return `  次のコマンドで付けてください: ${command}\n`;
 }
 
 /** 取り込み中の印だけを外す変更 */

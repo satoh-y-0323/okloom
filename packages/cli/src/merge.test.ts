@@ -677,7 +677,7 @@ test("マージの順番：止まった実行（もういないプロセス）�
 test("マージの順番：PID が使い回されていても、開始の違う印は引き継ぐ。引き継ぐのは消す印を作れた 1 つだけ（#468）", async () => {
   const lockPath = join(root, "reused.lock");
   const own = currentProcess();
-  assert.ok(own !== null);
+  assert.ok(own.start !== null);
   const reused = JSON.stringify({ ...own, start: own.start - 60_000, runId: "dead" });
   writeFileSync(lockPath, reused);
   const lock = await acquireMergeLock(lockPath, "alive", { pollMs: 5, timeoutMs: 0 });

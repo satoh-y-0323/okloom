@@ -297,6 +297,25 @@ test("チーム：--assignee で、自分の担当の Issue だけを取り込�
   // 自分の印は終われば放し、ほかの実行の印は残す
   assert.equal(t.remoteLocks(), "refs/okloom/claims/issue-1", result.detail);
 
+  // origin が印の作成を断ったら、残りの Issue を試さず、ラベルにも触れずに止める（#468）
+  const hook = join(t.remote, "hooks", "pre-receive");
+  mkdirSync(dirname(hook), { recursive: true });
+  writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  t.gh([issueOf(5), issueOf(6)]);
+  const refused = t.alice.run({});
+  assert.equal(refused.status, 1, refused.detail);
+  assert.deepEqual(
+    refused.stderr.match(/取り込みの印を作れないので[^#]*#\d+/g),
+    ["取り込みの印を作れないので、ほかの Issue も取り込みません（Issue #5"],
+    refused.detail,
+  );
+  assert.deepEqual(
+    t.state().issues.map((i) => i.labels),
+    [issueOf(5).labels, issueOf(6).labels],
+    refused.detail,
+  );
+  rmSync(hook);
+
   // お試しモードでは担当者で絞れない
   const local = t.alice.cli(["run", "--local", "--assignee", "@me"]);
   assert.equal(local.status, 1, local.detail);

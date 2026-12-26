@@ -24,10 +24,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { type Bounds, KILL_GRACE_MS } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { GATED_COMMAND_ENV } from "./config.ts";
+import type { CommandsMark, TiedKeeper } from "./liveness.ts";
 
 import { isLink, withRealPath } from "./real-path.ts";
 import { createOutputRedactor } from "./redact.ts";
 import { cacheRootOf } from "./sandbox-cache.ts";
+import { runPowerShell, spawnPowerShell, windowsStartTimes } from "./windows-powershell.ts";
 import { guardedWorktreeOf } from "./worktree-guard.ts";
 
 /** 記録に残すコマンドの長さの上限 */
@@ -250,20 +252,13 @@ function listWindowsProcesses(): ProcessRow[] | null {
   const script =
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
     "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;q=[int]$_.ParentProcessId;c=[string]$_.CommandLine} } | ConvertTo-Json -Compress";
-  const result = spawnSync(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-    {
-      cwd: tmpdir(),
-      encoding: "utf8",
-      timeout: PROBE_TIMEOUT_MS,
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-    },
-  );
-  if (result.status !== 0 || typeof result.stdout !== "string") return null;
+  const stdout = runPowerShell(script, {
+    timeoutMs: PROBE_TIMEOUT_MS,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (stdout === null) return null;
   try {
-    return windowsRows(JSON.parse(result.stdout.replace(/^\uFEFF/, "")));
+    return windowsRows(JSON.parse(stdout.replace(/^\uFEFF/, "")));
   } catch {
     return null;
   }
@@ -833,6 +828,8 @@ export type JobKeeper = {
   kill(): Promise<boolean>;
   /** ジョブに残ったものを止めて、見張り役を返す */
   close(): void;
+  /** ジョブに何も残っていないと確かめられたか */
+  empty(): Promise<boolean>;
   /** ジョブに残ったものを止めずに手放して、見張り役を返す */
   release(): void;
 };
@@ -1030,14 +1027,7 @@ const noJob = (reason: string): string =>
  */
 export function keeperArgs(): string[] {
   const script = KEEPER_SCRIPT.replace(/^ +/gm, "");
-  return [
-    "-NoProfile",
-    "-NonInteractive",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64"),
-  ];
+  return ["-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
 }
 
 /** 見張り役を起動する。args はテストで差し替える */
@@ -1047,11 +1037,7 @@ export async function spawnKeeper(
   if (unavailableReason !== null) return { unavailable: unavailableReason };
   let child: ChildProcess;
   try {
-    child = spawn("powershell.exe", args, {
-      cwd: tmpdir(),
-      stdio: ["pipe", "pipe", "ignore"],
-      windowsHide: true,
-    });
+    child = spawnPowerShell(args);
   } catch (error) {
     // 引数が長すぎるときなど、起動の前に投げるもの
     return {
@@ -1105,7 +1091,7 @@ async function takeKeeper(flags: number): Promise<Keeper | { readonly unavailabl
 /**
  * Windows で、ジョブを持つ見張り役を用意する。ジョブを使えなければ理由を返す（言語制限モード・PowerShell が
  * ないなど）。Windows 以外では呼ばない。command（プロジェクトのコマンド）なら、自分からジョブを抜ける道具を許し、見張り役が
- * 終わっても中のものを止めない
+ * 終わっても中のものを止めない。ほかは、抜けることを許さず、Okloom が落ちて見張り役が終われば中のものも終わる
  */
 export async function startJobKeeper(
   options: { readonly command?: boolean } = {},
@@ -1149,6 +1135,12 @@ export async function startJobKeeper(
     },
     async kill() {
       return (await keeper.ask("kill")) === "ok";
+    },
+    async empty() {
+      const answer = await keeper.ask(`list ${KILL_GRACE_MS}`);
+      const listed = answer === null ? "" : readJobList(answer, process.pid);
+      if (typeof listed === "string" || !listed.settled || listed.rows === null) return false;
+      return listed.processes.length === 0;
     },
     async stopAll(graceMs, places = false) {
       const stopped = await stopJob(keeper.ask, graceMs, places);
@@ -1238,34 +1230,11 @@ export function etimeSeconds(text: string): number | null {
   return ((days ?? 0) * 24 + (hours ?? 0)) * 3600 + (minutes ?? 0) * 60 + (seconds ?? 0);
 }
 
-/** Windows のプロセスの開始時刻（ミリ秒）。読めないものは入らない */
-function windowsStartTimes(pids: readonly number[]): Map<number, number> {
-  const filter = pids.map((pid) => `ProcessId=${pid}`).join(" or ");
-  const result = spawnSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-Command",
-      `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { "$([int]$_.ProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }`,
-    ],
-    { cwd: tmpdir(), encoding: "utf8", timeout: PROBE_TIMEOUT_MS, windowsHide: true },
-  );
-  return new Map(
-    [...(result.stdout ?? "").matchAll(/^(\d+) (\d+)\s*$/gm)].map((m) => [
-      Number(m[1]),
-      Number(m[2]),
-    ]),
-  );
-}
-
 /** pids のうち、startedAt（ミリ秒）より前から動いているものと、開始時刻を読めないものを除く */
 export function startedSince(pids: readonly number[], startedAt: number): number[] {
   if (pids.length === 0) return [];
   if (process.platform === "win32") {
-    const times = windowsStartTimes(pids);
+    const times = windowsStartTimes(pids, PROBE_TIMEOUT_MS);
     return pids.filter((pid) => (times.get(pid) ?? 0) >= startedAt);
   }
   const ps = spawnSync("ps", ["-o", "pid=", "-o", "etime=", "-p", pids.join(",")], {
@@ -1341,14 +1310,54 @@ export type CommandGuard = {
 };
 
 /**
+ * Okloom が落ちたら一緒に終わらせるコマンドの組（Windows のステージングの段。decisions.md「#468」）。後から片付ける側が、
+ * 段のコマンドがもう動いていないと言えるよう、見張り役の様子を record に渡して残す。段が終わるまで見張り役を手放さないので、
+ * 前のコマンドが残したものも、Okloom が落ちれば一緒に終わる
+ */
+export type CommandTie = {
+  /** コマンドを起動する前に呼ぶ。見張りに入れるまでは、確かめられないものとする */
+  readonly starting: () => void;
+  /** 見張り役の下に入れたコマンドを、動かす直前に呼ぶ */
+  readonly tied: (keeperPid: number | undefined) => void;
+  /** コマンドの結果が出た後に、見張り役を預ける */
+  readonly hold: (job: JobKeeper) => void;
+  /** 段の終わりに呼ぶ。何も残っていないかを確かめて、見張り役を手放す */
+  readonly end: () => Promise<void>;
+};
+
+export function tieCommands(record: (mark: CommandsMark) => void): CommandTie {
+  const keepers: TiedKeeper[] = [];
+  const held: JobKeeper[] = [];
+  return {
+    starting: () => record({ state: "unconfirmed" }),
+    tied: (pid) => {
+      if (pid === undefined) return;
+      keepers.push({ pid, at: Date.now() });
+      record({ state: "tied", keepers: [...keepers] });
+    },
+    hold: (job) => void held.push(job),
+    end: async () => {
+      if (held.length === 0) return;
+      const empty = await Promise.all(held.map((job) => job.empty()));
+      // 残せなければ手放さない（残ったものは、Okloom と一緒に終わる）
+      record({ state: empty.every(Boolean) ? "ended" : "unconfirmed" });
+      for (const job of held.splice(0)) job.release();
+    },
+  };
+}
+
+/**
  * プロジェクトのコマンドを子孫ごと止める用意をする。起動の前に呼ぶ（decisions.md「#441」）。
  * - Windows：ジョブに入れる。途中の親が先に終わった子孫も止められる
  * - どの OS でも：Okloom が作った worktree の中で動かすなら、それでも口が閉じないときに、worktree の中のものを探して止める。
  *   利用者のチェックアウトでは、利用者のプロセスと見分けられないので探さない
+ *
+ * tie を渡すと、Windows では、Okloom が落ちたときにコマンドも一緒に終わる（tieCommands）
  */
-export async function guardCommand(cwd: string): Promise<CommandGuard> {
+export async function guardCommand(cwd: string, tie?: CommandTie): Promise<CommandGuard> {
   const root = guardedWorktreeOf(cwd)?.root ?? null;
-  const keeper = process.platform === "win32" ? await startJobKeeper({ command: true }) : null;
+  const keeper =
+    process.platform === "win32" ? await startJobKeeper({ command: tie === undefined }) : null;
   const job = keeper === null || "unavailable" in keeper ? null : keeper;
   let assigned: Promise<string | null> = Promise.resolve("起動していません");
   let open: () => void = () => {};
@@ -1357,6 +1366,7 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
   const shell = process.env.comspec ?? "";
   return {
     spawnShell: (command, options) => {
+      tie?.starting();
       if (
         job === null ||
         !/^[^"%!&<>|^]+\\cmd\.exe$/i.test(shell) ||
@@ -1387,7 +1397,7 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
             // 入れられなくても、コマンドは動かす（止めるときは taskkill /T を使う）
             gate: {
               prepare: async () => {
-                if (gated) await assigned;
+                if (gated && (await assigned) === null) tie?.tied(job.pid);
               },
               open: () => open(),
             },
@@ -1408,6 +1418,10 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
           }),
     },
     keeperPid: job?.pid,
-    release: () => job?.release(),
+    release: () => {
+      if (job === null) return;
+      if (tie === undefined) job.release();
+      else tie.hold(job);
+    },
   };
 }

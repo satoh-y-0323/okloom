@@ -120,7 +120,7 @@ import {
 } from "./forge.ts";
 import {
   changeLabels,
-  labelCommand,
+  labelHint,
   RELEASE_IN_PROGRESS,
   readAgain,
   refuseIssue,
@@ -175,7 +175,7 @@ import {
   type PreviousFailure,
   parseIssueBody,
 } from "./issue.ts";
-import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
+import { formatSweep, type LeftoverSweep, tieCommands } from "./leftover-processes.ts";
 import { writeProcessIdentity } from "./liveness.ts";
 import { testKeysOf } from "./llm-keys.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
@@ -247,6 +247,7 @@ import {
   claimLockName,
   formatOwner,
   LockError,
+  LockRefusedError,
   type LockStore,
   localLocks,
   originLocks,
@@ -714,12 +715,15 @@ async function pickIssues(
     let claim: (() => Promise<void>) | undefined;
     let marked = false;
     let keep = false;
+    /** 印を取った後に読み直した Issue。取り込みの途中で失敗したら、ラベルをこのときに戻す */
+    let before: Issue | null = null;
     try {
       claim = takeClaim(team, candidate.number, runId, output);
       if (claim === undefined) continue;
       // 印を取る前に読んだ一覧は古いかもしれない（ほかの実行が終えて印を放した直後など）。読み直して確かめる
       const labels = forge.issueLabels(candidate.number);
       const listed: Issue = { ...candidate, labels };
+      before = listed;
       if (!isPickable(listed, forge.listOpenPullRequestHeads())) {
         output.stdout(`Issue #${listed.number} はほかの実行が先に進めていたので、取り込みません\n`);
         continue;
@@ -749,21 +753,21 @@ async function pickIssues(
       if (strategy.parallelAllowed !== true || chosen.length >= config.maxParallelIssues) break;
     } catch (error) {
       // 答えがそろって外した返事待ちの印も戻す
-      restoreLabels(forge, candidate, marked, [LABEL_WAITING_INFO], runId, output);
+      if (before !== null) restoreLabels(forge, before, marked, [LABEL_WAITING_INFO], output);
       if (!isRunnerError(error)) {
         for (const taken of chosen) {
-          settleLabels(
-            forge,
-            taken.picked.issue.number,
-            RELEASE_IN_PROGRESS,
-            taken.runId,
-            output.stderr,
-          );
+          settleLabels(forge, taken.picked.issue.number, RELEASE_IN_PROGRESS, output.stderr);
         }
         await releaseClaims(chosen, output);
         throw error;
       }
       failed = true;
+      if (error instanceof LockRefusedError) {
+        output.stderr(
+          `okloom run: 取り込みの印を作れないので、ほかの Issue も取り込みません（Issue #${candidate.number}）: ${error.message}\n`,
+        );
+        break;
+      }
       output.stderr(
         `okloom run: Issue #${candidate.number} を取り込めませんでした。取り込む前に戻して、ほかの Issue に進みます: ${messageOf(logWriteErrorOf(error) ?? error)}\n`,
       );
@@ -783,7 +787,6 @@ function restoreLabels(
   before: { readonly number: number; readonly labels: readonly string[] },
   marked: boolean,
   restored: readonly string[],
-  runId: string,
   output: Output,
 ): void {
   const add = restored.filter((label) => before.labels.includes(label));
@@ -793,7 +796,6 @@ function restoreLabels(
     forge,
     before.number,
     { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) },
-    runId,
     output.stderr,
   );
 }
@@ -1137,14 +1139,7 @@ async function pickRetryIssue(
     keep = true;
     return chosen;
   } catch (error) {
-    restoreLabels(
-      forge,
-      { number, labels },
-      true,
-      [...SKIP_LABELS, LABEL_WAITING_INFO],
-      runId,
-      output,
-    );
+    restoreLabels(forge, { number, labels }, true, [...SKIP_LABELS, LABEL_WAITING_INFO], output);
     throw error;
   } finally {
     if (!keep) await releaseClaim(number, releaseOwn, output);
@@ -1624,8 +1619,8 @@ export function formatIssueOutcome(
 export function reportRunFailure(input: {
   readonly forge: Pick<
     Forge,
-    | "kind"
     | "editLabels"
+    | "labelFix"
     | "comment"
     | "issueComments"
     | "viewPullRequest"
@@ -1634,12 +1629,14 @@ export function reportRunFailure(input: {
   >;
   readonly record: Pick<RunRecord, "runId" | "issue" | "branch" | "pullRequest" | "merge">;
   readonly reason: string;
+  /** この実行が、もう PR に人へ回す知らせを書いた */
+  readonly told: boolean;
   readonly output: Output;
 }): void {
-  const { forge, record, reason, output } = input;
+  const { forge, record, reason, told, output } = input;
   const { runId, branch, pullRequest } = record;
   const { number } = record.issue;
-  if (record.merge !== null) return;
+  if (record.merge !== null || told) return;
   if (pullRequest === null) {
     const labeled = settleIssue(
       forge,
@@ -1695,7 +1692,7 @@ async function runIssue(
     git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
     guardWorktree(worktree);
   } catch (error) {
-    settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, runId, output.stderr);
+    settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, output.stderr);
     throw error;
   }
   output.stdout(
@@ -1705,6 +1702,8 @@ async function runIssue(
     `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
   );
   output.stdout(`構成と effort: ${formatStrategy(strategy)}（${strategy.reason}）\n`);
+  /** PR に人へ回す知らせを書いた */
+  let told = false;
   /** 片付けられなくても、Issue を戻すなどの続きを止めない */
   const removeOwnWorktree = (): void => {
     try {
@@ -1764,7 +1763,7 @@ async function runIssue(
     log = new RunLog(runDir, first, output.stderr);
   } catch (error) {
     // 何も始めていないので、取り込む前に戻す
-    settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, runId, output.stderr);
+    settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, output.stderr);
     removeOwnWorktree();
     throw error;
   }
@@ -1858,7 +1857,7 @@ async function runIssue(
       }
       return 1;
     }
-    if (settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, runId, output.stderr)) {
+    if (settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, output.stderr)) {
       output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
     }
     return 1;
@@ -1945,6 +1944,9 @@ async function runIssue(
             issueDigest: digest,
             issueAnswers: picked.incident?.answers ?? [],
             forge,
+            told: () => {
+              told = true;
+            },
             output,
             log,
             runDir,
@@ -1962,7 +1964,7 @@ async function runIssue(
     if (unwritable !== null && log.record.pullRequest !== null) {
       // PR があるので、取り込む前には戻さない
       output.stderr(`okloom: ${unwritable.message}\n`);
-      reportRunFailure({ forge, record: log.record, reason: unwritable.message, output });
+      reportRunFailure({ forge, record: log.record, reason: unwritable.message, told, output });
       if (log.record.status === "running") finish("pr_created", null);
       return { exitCode: 1, record: log.record };
     }
@@ -1986,7 +1988,7 @@ async function runIssue(
     if (log.record.status === "running") {
       const reason = messageOf(unwritable ?? error);
       finish("failed", reason);
-      reportRunFailure({ forge, record: log.record, reason, output });
+      reportRunFailure({ forge, record: log.record, reason, told, output });
     }
     throw error;
   }
@@ -3629,6 +3631,11 @@ async function runAttempts(
           if (beforeStaging !== undefined) return beforeStaging;
           const stagingDir = `staging-${attempt}`;
           output.stdout(`${attempt} 回目：ステージングにデプロイして起動を確かめます\n`);
+          // Windows では、残ったコマンドを作業ディレクトリから見つけられないので、Okloom が落ちたら一緒に終わらせる
+          const tie =
+            process.platform === "win32"
+              ? tieCommands((mark) => writeProcessIdentity(runDir, mark))
+              : undefined;
           const staged = await runStaging({
             settings: stagingSettings,
             deny: config.production.deny,
@@ -3639,9 +3646,13 @@ async function runAttempts(
             name: stagingName(`${runId}-${attempt}`),
             headCommit,
             remainingMs: () => budget.status().remainingMs,
+            tie,
             onDeploy: (staging) => {
               // 途中で止まっても、okloom clean が見つけて片付けられるようにする（decisions.md「#468」）
-              writeProcessIdentity(runDir);
+              writeProcessIdentity(
+                runDir,
+                tie === undefined ? undefined : { state: "unconfirmed" },
+              );
               log.update({ staging });
             },
           });
@@ -4234,6 +4245,8 @@ type PullRequestContext = PassedResult & {
   /** 障害の Issue の質問への答えに使ったコメント（decisions.md「M6 #201」）。なければ空 */
   readonly issueAnswers: readonly AnswerRef[];
   readonly forge: Forge;
+  /** PR に人へ回す知らせを書くとき呼ぶ */
+  readonly told: () => void;
   readonly output: Output;
   readonly log: RunLog;
   readonly runDir: string;
@@ -4338,7 +4351,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     unwritable ??= labelsLeft;
   } else if (labelsLeft !== null) {
     output.stderr(
-      `okloom: Issue #${summary.issue.number} の ${LABEL_IN_PROGRESS} を外せませんでした: ${labelsLeft.message}\n  次のコマンドで外してください: ${labelCommand(forge.kind, summary.issue.number, RELEASE_IN_PROGRESS, summary.runId)}\n`,
+      `okloom: Issue #${summary.issue.number} の ${LABEL_IN_PROGRESS} を外せませんでした: ${labelsLeft.message}\n${labelHint(forge, { issue: summary.issue.number }, RELEASE_IN_PROGRESS)}`,
     );
   }
   output.stdout(
@@ -4357,6 +4370,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const leaveToHuman = (problem: LogWriteError): void => {
     exitCode = 1;
     output.stderr(`okloom: ${problem.message}。自動マージせずに、PR を人に回します\n`);
+    context.told();
     settlePullRequest(
       forge,
       pullRequest,
@@ -4389,6 +4403,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         trailers: formatVerificationTrailers(verification),
         env: context.env,
         forge,
+        told: context.told,
         output,
         timing: context.timing,
         keep: (merge) => {

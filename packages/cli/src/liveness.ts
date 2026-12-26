@@ -12,11 +12,13 @@
  * 片付け）は、プロセスそのものの開始時刻まで比べる `judgeProcess` で見分ける（docs/decisions.md「#468」）。
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import { hostname, tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { writeJsonInside } from "./safe-write.ts";
+import { windowsStartTimes } from "./windows-powershell.ts";
 
 export const PROCESS_FILE = "process.json";
 export const PROCESS_MARK_VERSION = 1;
@@ -149,14 +151,18 @@ export function livenessOf(dir: string): Liveness {
 /**
  * プロセスそのものの印。PID は使い回されるので、開始した時刻も書く。
  *
- * - Linux：カーネルの起動ごとの ID（boot_id）・PID の名前空間・開始の刻み（`/proc/<PID>/stat` の 22 番目）
+ * - Linux：機械の ID（`/etc/machine-id`）・カーネルの起動ごとの ID（boot_id）・PID の名前空間・開始の刻み
+ *   （`/proc/<PID>/stat` の 22 番目）
  * - Windows・macOS：プロセスが始まった時刻（ミリ秒）
  */
 export type ProcessIdentity = {
   readonly pid: number;
   readonly host: string;
   readonly platform: string;
-  readonly start: number;
+  /** 自分の開始を読めなければ null */
+  readonly start: number | null;
+  /** Linux だけ。機械の ID をそのまま残さないよう、ハッシュにしたもの */
+  readonly machineId: string | null;
   readonly bootId: string | null;
   readonly pidNamespace: string | null;
 };
@@ -169,6 +175,7 @@ export type ProcessProbe = {
   readonly host: string;
   readonly platform: string;
   /** Linux だけ。読めなければ null */
+  readonly machineId: string | null;
   readonly bootId: string | null;
   readonly pidNamespace: string | null;
   /** PID のプロセスがないと確かめられたか（ESRCH のときだけ true。ほかの失敗は false） */
@@ -211,31 +218,16 @@ function startOfProcess(pid: number): number | null {
     const stat = tryRead(() => readFileSync(`/proc/${pid}/stat`, "utf8"));
     return stat === null ? null : parseStatStart(stat);
   }
-  const [command, args] =
-    process.platform === "win32"
-      ? [
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            `Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' | ForEach-Object { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }`,
-          ],
-        ]
-      : ["ps", ["-o", "lstart=", "-p", String(pid)]];
-  const result = spawnSync(command, args, {
+  if (process.platform === "win32") {
+    return windowsStartTimes([pid], START_PROBE_TIMEOUT_MS).get(pid) ?? null;
+  }
+  const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     cwd: tmpdir(),
     encoding: "utf8",
     env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     timeout: START_PROBE_TIMEOUT_MS,
-    windowsHide: true,
   });
-  if (result.error !== undefined || result.status !== 0) return null;
-  const text = result.stdout.trim();
-  if (process.platform !== "win32") return parseLstart(text);
-  return /^\d+$/.test(text) ? Number(text) : null;
+  return result.error === undefined && result.status === 0 ? parseLstart(result.stdout) : null;
 }
 
 /** PID のプロセスがないと確かめられたか。権限などほかの理由で確かめられないときは、ないとは言わない */
@@ -248,11 +240,20 @@ function isGone(pid: number): boolean {
   }
 }
 
+/** 機械の ID のハッシュ。置き場所を分け合う別の機械と見分けるためだけに使う */
+function readMachineId(): string | null {
+  const id = tryRead(() => readFileSync("/etc/machine-id", "utf8"));
+  return id === null || !/^[0-9a-f]{32}$/.test(id)
+    ? null
+    : createHash("sha256").update(`okloom ${id}`).digest("hex");
+}
+
 export function currentProbe(): ProcessProbe {
   const linux = process.platform === "linux";
   return {
     host: hostname(),
     platform: process.platform,
+    machineId: linux ? readMachineId() : null,
     bootId: linux ? tryRead(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8")) : null,
     pidNamespace: linux ? tryRead(() => readlinkSync("/proc/self/ns/pid")) : null,
     gone: isGone,
@@ -260,12 +261,11 @@ export function currentProbe(): ProcessProbe {
   };
 }
 
-/** いまのプロセスの印。自分の開始を読めなければ null（印には PID とホスト名だけを書く） */
-export function currentProcess(): ProcessIdentity | null {
-  const { host, platform, bootId, pidNamespace } = currentProbe();
+/** いまのプロセスの印 */
+export function currentProcess(): ProcessIdentity {
+  const { host, platform, machineId, bootId, pidNamespace } = currentProbe();
   const start = platform === "linux" ? startOfProcess(process.pid) : performance.timeOrigin;
-  if (start === null) return null;
-  return { pid: process.pid, host, platform, start, bootId, pidNamespace };
+  return { pid: process.pid, host, platform, start, machineId, bootId, pidNamespace };
 }
 
 function parseIdentity(value: unknown): ProcessIdentity | null {
@@ -276,13 +276,12 @@ function parseIdentity(value: unknown): ProcessIdentity | null {
   const platform = text(v.platform);
   if (host === null || platform === null) return null;
   if (typeof v.pid !== "number" || !Number.isInteger(v.pid) || v.pid <= 0) return null;
-  if (typeof v.start !== "number" || !Number.isFinite(v.start)) return null;
-  const { pid, start } = v as { pid: number; start: number };
   return {
-    pid,
+    pid: v.pid,
     host,
     platform,
-    start,
+    start: typeof v.start === "number" && Number.isFinite(v.start) ? v.start : null,
+    machineId: text(v.machineId),
     bootId: text(v.bootId),
     pidNamespace: text(v.pidNamespace),
   };
@@ -310,14 +309,20 @@ export function judgeProcess(value: unknown, probe: ProcessProbe = currentProbe(
       return unknown("OS の起動の ID を読めないので、動いているか確かめられません");
     }
     if (mark.bootId !== probe.bootId) {
+      // 置き場所を分け合う別の機械も、起動の ID が違う
+      if (mark.machineId === null || mark.machineId !== probe.machineId) {
+        return unknown("OS の起動の ID が違い、同じ機械で動かしたかを確かめられません");
+      }
       return { state: "stopped", reason: "OS の起動より前に始めたので、止まっています" };
     }
   }
   if (probe.gone(mark.pid)) {
     return { state: "stopped", reason: `プロセス（PID ${mark.pid}）がもうありません` };
   }
-  const start =
-    mark.pid === process.pid ? (currentProcess()?.start ?? null) : probe.startOf(mark.pid);
+  if (mark.start === null) {
+    return unknown(`印に開始時刻がなく、プロセス（PID ${mark.pid}）が同じものか確かめられません`);
+  }
+  const start = mark.pid === process.pid ? currentProcess().start : probe.startOf(mark.pid);
   if (start === null) return unknown(`プロセス（PID ${mark.pid}）の開始時刻を読めません`);
   if (start === "gone") {
     return { state: "stopped", reason: `プロセス（PID ${mark.pid}）がもうありません` };
@@ -332,9 +337,53 @@ export function judgeProcess(value: unknown, probe: ProcessProbe = currentProbe(
       };
 }
 
-/** dir に、いまのプロセスの印を、開始時刻まで比べられる形で書く */
-export function writeProcessIdentity(dir: string): void {
-  writeJsonInside(dir, PROCESS_FILE, { ...currentProcessMark(), process: currentProcess() });
+/** 段のコマンドの見張り役（Windows）。at は印を書いた時刻（ミリ秒）で、見張り役はこれより前に始まっている */
+export type TiedKeeper = { readonly pid: number; readonly at: number };
+
+/**
+ * Windows で、段のコマンドが Okloom と一緒に終わると言えるか（leftover-processes.ts の tieCommands）。
+ * unconfirmed：言えない。tied：見張り役が終わっていれば、どれも終わっている。ended：どれも終わったと確かめた
+ */
+export type CommandsMark =
+  | { readonly state: "unconfirmed" | "ended" }
+  | { readonly state: "tied"; readonly keepers: readonly TiedKeeper[] };
+
+/** dir に、いまのプロセスの印を、開始時刻まで比べられる形で書く。commands は、Windows で動かした段のコマンドの様子 */
+export function writeProcessIdentity(dir: string, commands?: CommandsMark): void {
+  writeJsonInside(dir, PROCESS_FILE, {
+    ...currentProcessMark(),
+    process: currentProcess(),
+    ...(commands === undefined ? {} : { commands }),
+  });
+}
+
+/**
+ * dir の印から、止まった実行の段のコマンドが残っていないと言えるかを決める（Windows）。言えなければ理由、言えれば null
+ */
+export function leftCommandsOf(dir: string, probe: ProcessProbe = currentProbe()): string | null {
+  let mark: { readonly commands?: Partial<CommandsMark> & { readonly keepers?: unknown } } | null;
+  try {
+    mark = JSON.parse(readMark(dir) ?? "null") as typeof mark;
+  } catch {
+    mark = null;
+  }
+  const commands = mark?.commands;
+  if (commands?.state === "ended") return null;
+  const keepers = commands?.state === "tied" ? commands.keepers : undefined;
+  const unsure = "ステージングの段のコマンドがまだ動いていないかを確かめられません";
+  if (!Array.isArray(keepers) || keepers.length === 0) return unsure;
+  for (const keeper of keepers as Partial<TiedKeeper>[]) {
+    const { pid, at } = keeper;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || typeof at !== "number") {
+      return unsure;
+    }
+    if (probe.gone(pid)) continue;
+    const start = probe.startOf(pid);
+    // 後から始まった別のプロセスが、同じ PID を使っている
+    if (start === "gone" || (start !== null && start > at + START_MARGIN_MS)) continue;
+    return `${unsure}（見張り役 PID ${pid} が終わっていません）`;
+  }
+  return null;
 }
 
 /** dir の印（writeProcessIdentity）を、いまの機械で見分ける */

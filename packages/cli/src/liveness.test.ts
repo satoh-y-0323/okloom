@@ -14,6 +14,7 @@ import {
   isProcessAlive,
   judgeLiveness,
   judgeProcess,
+  leftCommandsOf,
   PROCESS_FILE,
   type ProcessIdentity,
   type ProcessMark,
@@ -26,6 +27,7 @@ import {
   writeProcessIdentity,
   writeProcessMark,
 } from "./liveness.ts";
+import { powerShellCall } from "./windows-powershell.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-liveness-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -106,6 +108,7 @@ const probe = (change: Partial<ProcessProbe> = {}): ProcessProbe => ({
   host: "pc",
   platform: "linux",
   bootId: "boot-1",
+  machineId: "machine-1",
   pidNamespace: "pid:[1]",
   gone: () => false,
   startOf: () => 500,
@@ -117,6 +120,7 @@ const identity: ProcessIdentity = {
   platform: "linux",
   start: 500,
   bootId: "boot-1",
+  machineId: "machine-1",
   pidNamespace: "pid:[1]",
 };
 
@@ -128,6 +132,9 @@ test("judgeProcess：止まったと言うのは、同じ機械・OS・名前空
     ["PID を別のプロセスが使っている", identity, { startOf: () => 501 }, "stopped"],
     ["調べている間に終わった", identity, { startOf: () => "gone" }, "stopped"],
     ["OS が起動し直した", identity, { bootId: "boot-2" }, "stopped"],
+    ["名前が同じ別の機械", identity, { bootId: "boot-2", machineId: "machine-2" }, "unknown"],
+    ["機械の ID を読めない", identity, { bootId: "boot-2", machineId: null }, "unknown"],
+    ["機械の ID のない印", { ...identity, machineId: undefined }, { bootId: "boot-2" }, "unknown"],
     ["開始時刻を読めない", identity, { startOf: () => null }, "unknown"],
     ["別の機械", identity, { ...gone, host: "mac" }, "unknown"],
     ["別の OS", identity, { ...gone, platform: "win32" }, "unknown"],
@@ -135,7 +142,14 @@ test("judgeProcess：止まったと言うのは、同じ機械・OS・名前空
     ["名前空間を読めない", { ...identity, pidNamespace: null }, gone, "unknown"],
     ["起動の ID を読めない", identity, { ...gone, bootId: null }, "unknown"],
     ["印がない", undefined, gone, "unknown"],
-    ["開始のない印", { ...identity, start: undefined }, gone, "unknown"],
+    ["開始のない印で PID がない", { ...identity, start: null }, gone, "stopped"],
+    ["開始のない印で PID がある", { ...identity, start: null }, {}, "unknown"],
+    [
+      "開始のない印で別の名前空間",
+      { ...identity, start: null },
+      { ...gone, pidNamespace: "pid:[2]" },
+      "unknown",
+    ],
   ];
   for (const [name, mark, change, expected] of cases) {
     assert.equal(judgeProcess(mark, probe(change)).state, expected, name);
@@ -169,7 +183,7 @@ test("本物のプロセスで見分ける：動いている子は alive、開�
   });
   const exited = new Promise((resolve) => child.on("exit", resolve));
   const own = currentProcess();
-  assert.ok(own !== null && child.pid !== undefined);
+  assert.ok(own.start !== null && child.pid !== undefined);
   try {
     const start = currentProbe().startOf(child.pid);
     assert.ok(typeof start === "number", String(start));
@@ -187,4 +201,46 @@ test("本物のプロセスで見分ける：動いている子は alive、開�
   writeProcessIdentity(place);
   assert.equal(processStateOf(place).state, "alive");
   assert.equal(readProcessMark(place)?.pid, process.pid);
+});
+
+test("段のコマンドの印：見張り役が終わっているか、終わらせたと記録があるときだけ、残っていないとする（#468）", () => {
+  const place = mkdtempSync(join(dir, "commands-"));
+  const left = (commands: Parameters<typeof writeProcessIdentity>[1], alive: boolean) => {
+    writeProcessIdentity(place, commands);
+    return leftCommandsOf(
+      place,
+      probe({ ...currentProcess(), gone: () => !alive, startOf: () => (alive ? 500 : "gone") }),
+    );
+  };
+  const tied = { state: "tied", keepers: [{ pid: 2 ** 30, at: 500 }] } as const;
+  assert.equal(left(tied, false), null);
+  assert.match(left(tied, true) ?? "", /見張り役 PID 1073741824/);
+  // 見張り役を起動した後に始まった、同じ PID の別のプロセス
+  assert.equal(
+    left({ ...tied, keepers: [{ pid: 2 ** 30, at: 499 - START_MARGIN_MS }] }, true),
+    null,
+  );
+  assert.match(left({ state: "unconfirmed" }, false) ?? "", /./);
+  assert.match(left(undefined, false) ?? "", /./);
+  assert.equal(left({ state: "ended" }, true), null);
+});
+
+test("Windows の PowerShell：SystemRoot から決めた場所のものを、要る環境変数だけで起動する（#468）", () => {
+  const call = powerShellCall({
+    systemroot: "C:\\Windows",
+    PATH: "C:\\elsewhere",
+    PSModulePath: "C:\\elsewhere",
+    SOME_TOKEN: "x",
+    Temp: "C:\\t",
+  });
+  assert.ok(call !== null);
+  assert.match(
+    call.file,
+    /^C:\\Windows[\\/]System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/,
+  );
+  assert.deepEqual(Object.keys(call.env).sort(), ["PATH", "PSModulePath", "SystemRoot", "TEMP"]);
+  assert.doesNotMatch(JSON.stringify(call.env), /elsewhere/);
+  for (const SystemRoot of [undefined, "", "Windows", "\\\\server\\share"]) {
+    assert.equal(powerShellCall({ SystemRoot }), null, String(SystemRoot));
+  }
 });

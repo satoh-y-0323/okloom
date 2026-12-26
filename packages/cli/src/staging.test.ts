@@ -3,6 +3,7 @@
  * 手元のディレクトリを「クラウド」に見立てる Node のスクリプトを段のコマンドにする
  */
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -16,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type StagingSettings, validateConfig } from "./config.ts";
@@ -35,8 +36,17 @@ import {
   stagingName,
   withoutStagingAliases,
 } from "./staging.ts";
-import { leftStagingOf } from "./staging-cleanup.ts";
+import { leftStagingOf, recordMismatch } from "./staging-cleanup.ts";
 import { failLogWrites, failRecordWrites } from "./testing/fail-log-writes.ts";
+import { processInfo } from "./testing/left-process.ts";
+import {
+  killForTest,
+  processLog,
+  readPidFile,
+  remaining,
+  waitStopped,
+} from "./testing/process-log.ts";
+import { waitUntil } from "./testing/wait.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-staging-")));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -50,7 +60,7 @@ const SCRIPTS: Record<string, string> = {
   "identity.mjs": `process.stdout.write(process.env.FAKE_CLOUD_TOKEN === ${JSON.stringify(TOKEN)} ? "staging-account\\n" : "prod-account\\n");`,
   // デプロイ：環境を記録し、クラウドに名前のディレクトリを作る。トークンを出力にも出す（伏せられることを確かめる）
   "deploy.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 const cloud = process.env.FAKE_CLOUD_DIR;
 writeFileSync(join(cloud, "deploy-env.json"), JSON.stringify({
   token: process.env.FAKE_CLOUD_TOKEN ?? null,
@@ -64,7 +74,7 @@ mkdirSync(join(cloud, process.env.OKLOOM_STAGING_NAME), { recursive: true });
 writeFileSync(join(cloud, process.env.OKLOOM_STAGING_NAME, "app.txt"), "up");`,
   // 確かめ：クラウドにあることを確かめ、HAR を証拠に書く
   "verify.mjs": `import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 const app = join(process.env.FAKE_CLOUD_DIR, process.env.OKLOOM_STAGING_NAME, "app.txt");
 const ok = existsSync(app) && process.env.FAKE_VERIFY_FAIL !== "1";
 writeFileSync(join(process.env.OKLOOM_STAGING_EVIDENCE, "health.har"), JSON.stringify({ log: { entries: [
@@ -73,7 +83,7 @@ writeFileSync(join(process.env.OKLOOM_STAGING_EVIDENCE, "health.har"), JSON.stri
 if (!ok) { console.error("health check returned 503"); process.exit(1); }`,
   // 片付け：クラウドから名前のディレクトリを消す
   "cleanup.mjs": `import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 if (process.env.FAKE_CLEANUP_FAIL === "1") { console.error("cleanup failed"); process.exit(3); }
 rmSync(join(process.env.FAKE_CLOUD_DIR, process.env.OKLOOM_STAGING_NAME), { recursive: true, force: true });`,
 };
@@ -569,12 +579,18 @@ test("最初のデプロイの直前に 1 回だけ、名前とコミットを p
 test("残った一時環境：終わった実行か、止まったと確かめられて何も残っていない実行だけを片付ける（#468）", () => {
   const run = (status: string, cleanup: string): RunRecord =>
     ({ status, worktree: "w", staging: { cleanup: { status: cleanup } } }) as unknown as RunRecord;
-  const look = (state: "alive" | "stopped" | "unknown", pids: number[] = [], warning = "") => ({
+  const look = (
+    state: "alive" | "stopped" | "unknown",
+    pids: number[] = [],
+    warning = "",
+    commands: string | null = null,
+  ) => ({
     process: () => ({ state, reason: state }),
     inWorktree: () => ({
       found: pids.map((pid) => ({ pid, command: "deploy", foundBy: "cwd" as const })),
       warning: warning === "" ? null : warning,
     }),
+    commands: () => commands,
   });
   const kind = (r: RunRecord, l = look("alive")) => leftStagingOf(r, "dir", l).kind;
   assert.equal(kind(run("needs_human", "failed")), "left");
@@ -585,6 +601,131 @@ test("残った一時環境：終わった実行か、止まったと確かめ�
   assert.equal(kind(run("running", "failed"), look("stopped")), "left");
   assert.equal(kind(run("running", "pending"), look("unknown")), "unsure");
   assert.equal(kind(run("running", "pending"), look("stopped", [], "読めない")), "unsure");
+  assert.equal(kind(run("running", "pending"), look("stopped", [], "", "まだ")), "unsure");
   const busy = leftStagingOf(run("running", "pending"), "dir", look("stopped", [41, 42]));
   assert.ok(busy.kind === "unsure" && /PID 41、42/.test(busy.reason), JSON.stringify(busy));
+});
+
+/** デプロイの途中の run.json にあたるもの */
+const deploying = (worktree: string): RunRecord =>
+  ({
+    status: "running",
+    worktree,
+    staging: { cleanup: { status: "pending" } },
+  }) as unknown as RunRecord;
+
+test("デプロイの途中で Okloom だけが止まったとき：Windows ではデプロイも一緒に終わって片付けられ、ほかの OS では残っている間は片付けない（#468）", async () => {
+  const dir = realpathSync.native(mkdtempSync(join(root, "killed-")));
+  const runDir = join(dir, "run");
+  const worktree = join(dir, "tree");
+  mkdirSync(runDir);
+  mkdirSync(worktree);
+  const pidFile = join(dir, "deploy.pid");
+  const marker = `okloom-deploy-${basename(dir)}.mjs`;
+  writeFileSync(
+    join(worktree, marker),
+    `import { renameSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(`${pidFile}.tmp`)}, String(process.pid));
+renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(pidFile)});
+setInterval(() => {}, 1000);
+`,
+  );
+  const url = (name: string): string => JSON.stringify(new URL(name, import.meta.url).href);
+  const okloom = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { executeCommand } from ${url("./gate.ts")};
+import { tieCommands } from ${url("./leftover-processes.ts")};
+import { writeProcessIdentity } from ${url("./liveness.ts")};
+const [runDir, worktree, script] = process.argv.slice(1);
+const tie = process.platform === "win32" ? tieCommands((mark) => writeProcessIdentity(runDir, mark)) : undefined;
+if (tie === undefined) writeProcessIdentity(runDir);
+await executeCommand("node " + script, worktree, process.env, 600_000, runDir + "/deploy.log", null, { tie });`,
+      runDir,
+      worktree,
+      marker,
+    ],
+    { stdio: ["ignore", "inherit", "inherit"] },
+  );
+  const exited = new Promise((resolve) => okloom.on("exit", resolve));
+  const log = processLog(import.meta.url);
+  const okloomPid = okloom.pid;
+  assert.ok(okloomPid !== undefined);
+  const expected = { marker };
+  let deploy: number | null = null;
+  try {
+    await waitUntil("デプロイの開始", () => existsSync(pidFile) || okloom.exitCode !== null);
+    deploy = readPidFile(pidFile);
+    assert.ok(deploy !== null, `終了コード ${okloom.exitCode}`);
+    assert.equal(leftStagingOf(deploying(worktree), runDir).kind, "none", "Okloom が動いている");
+
+    const { started } = processInfo(okloomPid) ?? {};
+    assert.ok(started !== undefined);
+    killForTest(okloomPid, "Okloom だけを止める", log, { started });
+    await exited;
+    const target = { pid: deploy, expected, label: "デプロイ" };
+    if (process.platform !== "win32") {
+      const left = leftStagingOf(deploying(worktree), runDir);
+      assert.ok(left.kind === "unsure" && left.reason.includes(String(deploy)), left.kind);
+      assert.ok(remaining(target) !== null);
+      killForTest(deploy, "残ったデプロイを止める", log, expected);
+    }
+    await waitStopped("デプロイ", [target]);
+    // 見張り役は、デプロイが終わった後に終わる
+    await waitUntil(
+      "片付けられる状態",
+      () => leftStagingOf(deploying(worktree), runDir).kind === "left",
+    );
+  } finally {
+    okloom.kill("SIGKILL");
+    if (deploy !== null) killForTest(deploy, "後片付け", log, expected);
+  }
+});
+
+test("片付けの前の確かめ：名前・コミットの形・ベースの履歴のどれかが実行の記録と合わなければ、理由を示す（#468）", () => {
+  const repo = mkdtempSync(join(root, "mismatch-"));
+  const git = (...args: string[]): string => {
+    const result = spawnSync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args],
+      { cwd: repo, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "--quiet", "-b", "main");
+  git("commit", "--quiet", "--allow-empty", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  git("commit", "--quiet", "--allow-empty", "-m", "next");
+  git("checkout", "--quiet", "--orphan", "other");
+  git("commit", "--quiet", "--allow-empty", "-m", "other");
+  const other = git("rev-parse", "HEAD");
+
+  const runId = "20261227T000000Z-abcdef";
+  const check = (change: {
+    id?: string;
+    name?: string;
+    dir?: string;
+    base?: string;
+    head?: string;
+  }) =>
+    recordMismatch(repo, join(repo, "runs", runId), {
+      runId: change.id ?? runId,
+      base: { branch: "main", commit: change.base ?? base },
+      staging: {
+        dir: change.dir ?? "staging-2",
+        name: change.name ?? stagingName(`${runId}-2`),
+        headCommit: change.head ?? other,
+      },
+    } as unknown as RunRecord);
+  assert.equal(check({}), null);
+  assert.match(check({ name: stagingName(`${runId}-1`) }) ?? "", /名前/);
+  assert.match(check({ name: "production" }) ?? "", /名前/);
+  assert.match(check({ dir: "../staging-2" }) ?? "", /名前/);
+  assert.match(check({ id: "20261227T000000Z-000000" }) ?? "", /名前/);
+  assert.match(check({ head: "main" }) ?? "", /ID の形/);
+  assert.match(check({ base: "--help" }) ?? "", /ID の形/);
+  assert.match(check({ base: other }) ?? "", /履歴にない/);
 });

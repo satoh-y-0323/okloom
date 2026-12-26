@@ -650,51 +650,51 @@ test("ステージングの段の最後の結末・身元・片付けのやり�
     durationMs: 1000,
   });
   const failedAttempt = { ...attempt(1), outcome: "staging_failed" } as AttemptRecord;
-  const m = computeMetrics(
-    input({
-      runs: [
-        run("r1", 1, "2026-12-10T00:00:00Z", {
-          attempts: [failedAttempt, attempt(1)],
-          staging: staging("passed", { status: "done", failedCommands: [] }),
-        }),
-        run("r2", 2, "2026-12-10T01:00:00Z", {
-          attempts: [failedAttempt],
-          staging: staging("deploy_failed", { status: "failed", failedCommands: ["down"] }),
-        }),
-        run("r3", 3, "2026-12-10T02:00:00Z", {
-          staging: staging("verify_failed", {
-            status: "done",
-            failedCommands: ["down"],
-            retries: [
-              {
-                at: "2026-12-11T00:00:00Z",
-                status: "skipped",
-                failedCommands: [],
-                reason: "x",
-                dir: "cleanup-retry-1",
-              },
-              {
-                at: "2026-12-11T01:00:00Z",
-                status: "done",
-                failedCommands: [],
-                reason: null,
-                dir: "cleanup-retry-2",
-              },
-            ],
-          }),
-        }),
-        run("r4", 4, "2026-12-10T03:00:00Z"),
-        // 動いている実行のデプロイの途中の記録は、結果に数えない（#468）
-        run("r5", 5, "2026-12-10T04:00:00Z", {
-          status: "running",
-          finishedAt: null,
-          durationMs: null,
-          staging: staging("interrupted", { status: "pending", failedCommands: [] }),
-        }),
-      ],
+  const runs = [
+    run("r1", 1, "2026-12-10T00:00:00Z", {
+      attempts: [failedAttempt, attempt(1)],
+      staging: staging("passed", { status: "done", failedCommands: [] }),
     }),
-  );
+    run("r2", 2, "2026-12-10T01:00:00Z", {
+      attempts: [failedAttempt],
+      staging: staging("deploy_failed", { status: "failed", failedCommands: ["down"] }),
+    }),
+    run("r3", 3, "2026-12-10T02:00:00Z", {
+      staging: staging("verify_failed", {
+        status: "done",
+        failedCommands: ["down"],
+        retries: [
+          {
+            at: "2026-12-11T00:00:00Z",
+            status: "skipped",
+            failedCommands: [],
+            reason: "x",
+            dir: "cleanup-retry-1",
+          },
+          {
+            at: "2026-12-11T01:00:00Z",
+            status: "done",
+            failedCommands: [],
+            reason: null,
+            dir: "cleanup-retry-2",
+          },
+        ],
+      }),
+    }),
+    run("r4", 4, "2026-12-10T03:00:00Z"),
+    // 動いている実行のデプロイの途中の記録は、結果に数えない（#468）
+    run("r5", 5, "2026-12-10T04:00:00Z", {
+      status: "running",
+      finishedAt: null,
+      durationMs: null,
+      staging: staging("interrupted", { status: "pending", failedCommands: [] }),
+    }),
+  ];
+  const m = computeMetrics(input({ runs }));
   assert.equal(m.perIssue[4]?.staging, null);
+  // 止まったと確かめられた実行は、片付けの残りに数える（#468）
+  const stopped = computeMetrics(input({ runs, stoppedStaging: new Set(["r5"]) }));
+  assert.equal(stopped.staging.cleanupPending, m.staging.cleanupPending + 1);
   assert.deepEqual(m.staging, {
     total: 3,
     passed: 1,
