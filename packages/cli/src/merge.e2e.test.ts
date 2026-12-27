@@ -19,6 +19,7 @@ import {
   runSync,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
+import { pastRun, writePastRun } from "./testing/past-runs.ts";
 import { parseVerificationTrailers } from "./verification.ts";
 
 test("合格：進んだベースを merge で取り込んで ①② を回し直し、来るはずの CI のチェックが遅れて現れても終わるまで待ってからマージし（M7 #244）、マージ後のベースでも回す", () => {
@@ -39,6 +40,11 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
     ],
     { rulesetChecks: ["build"] },
   );
+  // 過去の実行の時間（#466）：この実行の速さによらず、新しい側の中央値が古い側より延びている
+  for (const n of [1, 2, 3, 4, 5]) {
+    const ms = n <= 3 ? 1_000 : 10_000_000;
+    writePastRun(runsDirOf(f.user), pastRun({ n, checkMs: ms, e2eMs: ms }));
+  }
   const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
@@ -113,6 +119,8 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   assert.ok(calls.slice(0, mergedAt).includes("run list"), calls.join("\n"));
   assert.equal(pr.state, "MERGED");
   assert.deepEqual(pr.labels, []);
+  // テストの時間が延びていても、PR に示すだけで、承認判定・ラベル・終了コード・マージは変わらない（#466）
+  assert.equal(pr.body.match(/\*\*前より延びています\*\*/g)?.length, 2, result.detail);
   assert.equal(f.state().issues.find((i) => i.number === 1)?.state, "CLOSED");
 
   // 記録：1 巡でマージし、取り込んだ後とマージ後の ①② はどちらも合格

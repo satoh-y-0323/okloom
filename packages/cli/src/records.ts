@@ -89,7 +89,9 @@ import {
   COMPLEXITY_STATUSES,
   type ComplexityStatus,
   TEST_QUALITY_STATUSES,
+  TESTS_NOT_COUNTED,
   type TestQualityStatus,
+  type TestsNotCounted,
 } from "./test-quality.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 import type { VulnerabilityRecord, VulnerabilityUpdate } from "./vulnerability.ts";
@@ -179,6 +181,31 @@ export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 export const BUDGET_EXCEEDED = ["cost", "time"] as const;
 export type BudgetExceeded = (typeof BUDGET_EXCEEDED)[number];
 
+/** 時間を残す検証ゲートの段（test-times.ts） */
+export const TIMED_STAGES = ["check", "e2e"] as const;
+export type TimedStage = (typeof TIMED_STAGES)[number];
+/** passed：1 回で通った。failed：落ちた。retried：E2E をやり直した（通ったかは e2eRetry） */
+export const STAGE_TIME_OUTCOMES = ["passed", "failed", "retried"] as const;
+
+/** 検証ゲートの段 1 つの時間（コマンドの時間の合計。E2E の順番待ちは含まない） */
+export type StageTime = {
+  readonly stage: TimedStage;
+  /** 動かしたコマンド（順） */
+  readonly commands: readonly string[];
+  readonly durationMs: number;
+  readonly outcome: (typeof STAGE_TIME_OUTCOMES)[number];
+};
+
+/** 時間を比べる条件（ホスト名は launchedBy、サンドボックスは sandbox にある） */
+export type RunConditions = {
+  readonly platform: string;
+  readonly arch: string;
+  readonly cpus: number;
+  readonly cpuModel: string | null;
+  /** 1 回の `okloom run` の中で同時に進め始めた Issue の件数（この Issue を含む） */
+  readonly concurrentIssues: number;
+};
+
 /** ①② 検証ゲート 1 回の要約。段と種類は gate.ts が正本 */
 export type GateSummary = {
   /** 出力先。実行記録のディレクトリからの相対パス */
@@ -198,6 +225,8 @@ export type GateSummary = {
    * 動かしていなければ null。#200 より前の記録にはない
    */
   readonly reproduction?: GateReproductionSummary | null;
+  /** 動かした check と E2E の時間（#466）。#466 より前の記録にはない */
+  readonly stages?: readonly StageTime[];
   /** setup・check・E2E が書き換えた、管理しているファイル（rewrites.ts）。なければ省略。#446 より前の記録にはない */
   readonly rewrites?: readonly StageRewrites[];
 };
@@ -343,6 +372,8 @@ export type TestQualityAttemptSummary = {
   readonly testsRemoved: number;
   /** 見分け方がパックになく数えなかったテストのファイルの数 */
   readonly testsUnverified: number;
+  /** すべてのテストは数えられなかった理由（#466）。数えたか、#466 より前の記録では省略 */
+  readonly testsNotCounted?: TestsNotCounted;
   readonly complexityStatus: ComplexityStatus;
   /** 測ったファイルの CCN の和の増減。測れなければ null */
   readonly complexityDelta: number | null;
@@ -662,6 +693,8 @@ export type RunRecord = {
    * 採点の実行は省略
    */
   readonly launchedBy?: LaunchedBy | null;
+  /** check と E2E の時間を比べる条件（test-times.ts。#466 で足した項目）。`okloom run`・`okloom retry` の実行だけが持つ */
+  readonly conditions?: RunConditions;
   /**
    * 動かした Okloom（ハーネス）の版（#349 で足した項目）。後から版ごとに結末を比べる材料。採点の実行（版は採点の
    * result.json の harness にある）と、この項目を足す前の記録は省略
@@ -1044,6 +1077,22 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
     kind: nullableStringAt(g, "kind", path),
     reason: nullableStringAt(g, "reason", path),
     durationMs: numberAt(g, "durationMs", path),
+    ...(g.stages === undefined
+      ? {}
+      : {
+          stages: arrayAt(g, "stages", path).map((item, i): StageTime => {
+            const sp = `${path}.stages[${i}]`;
+            const s = objectAt(item, sp);
+            const durationMs = numberAt(s, "durationMs", sp);
+            if (durationMs < 0) throw new ShapeError(`${sp}.durationMs が負の値です`);
+            return {
+              stage: oneOf(s, "stage", sp, TIMED_STAGES),
+              commands: stringsAt(s, "commands", sp),
+              durationMs,
+              outcome: oneOf(s, "outcome", sp, STAGE_TIME_OUTCOMES),
+            };
+          }),
+        }),
     ...(g.rewrites === undefined ? {} : { rewrites: rewritesAt(g, path) }),
     ...(g.e2eRetry === undefined
       ? {}
@@ -1079,6 +1128,17 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
                   };
                 })(),
         }),
+  };
+}
+
+function conditionsAt(value: unknown, path: string): RunConditions {
+  const c = objectAt(value, path);
+  return {
+    platform: stringAt(c, "platform", path),
+    arch: stringAt(c, "arch", path),
+    cpus: integerAt(c, "cpus", path, 1),
+    cpuModel: nullableStringAt(c, "cpuModel", path),
+    concurrentIssues: integerAt(c, "concurrentIssues", path, 1),
   };
 }
 
@@ -1210,6 +1270,11 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                     testsAdded: integerAt(o, "testsAdded", qp, 0),
                     testsRemoved: integerAt(o, "testsRemoved", qp, 0),
                     testsUnverified: integerAt(o, "testsUnverified", qp, 0),
+                    ...(o.testsNotCounted === undefined
+                      ? {}
+                      : {
+                          testsNotCounted: oneOf(o, "testsNotCounted", qp, TESTS_NOT_COUNTED),
+                        }),
                     complexityStatus: oneOf(o, "complexityStatus", qp, COMPLEXITY_STATUSES),
                     complexityDelta:
                       o.complexityDelta === null
@@ -2132,6 +2197,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
                     ),
                   },
           }),
+      ...(r.conditions === undefined
+        ? {}
+        : { conditions: conditionsAt(r.conditions, `${p}.conditions`) }),
       ...(r.harness === undefined ? {} : { harness: harnessRecordOf(r.harness, `${p}.harness`) }),
       ...(r.packs === undefined
         ? {}

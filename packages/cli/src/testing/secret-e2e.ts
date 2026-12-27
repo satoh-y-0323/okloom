@@ -16,29 +16,29 @@ export const LLM_TEST_KEYS = {
   ANTHROPIC_API_KEY: "fake-test-anthropic-0123456789",
 };
 
-/** プロジェクト read-token と test-key の、渡された値を調べるスクリプト（run-e2e-fixture.ts がリポジトリに書く） */
-export const SECRET_PROJECT_FILES = {
-  // 別名そのものが見えても落ちる
-  "read-token/install.mjs": `const token = process.env.NPM_TOKEN;
+// 別名そのものが見えても落ちる
+const INSTALL = `const token = process.env.NPM_TOKEN;
 console.log("install: token=" + token);
 if (Object.keys(process.env).some((name) => name.startsWith("OKLOOM_READ_"))) process.exit(4);
 if (token !== ${JSON.stringify(NPM_READ_TOKEN)}) {
   console.error("install: 401 Unauthorized");
   process.exit(3);
 }
-`,
-  "read-token/show-token.mjs": `import { readFileSync } from "node:fs";
-console.log("show " + process.env.NPM_TOKEN);
-if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
-`,
+`;
+
+/** プロジェクト read-token と test-key の、渡された値を調べるスクリプト（run-e2e-fixture.ts がリポジトリに書く） */
+export const SECRET_PROJECT_FILES = {
+  "read-token/install.mjs": INSTALL,
+  "test-key/install.mjs": INSTALL,
   // 渡した値と違う鍵・渡していない鍵・別名そのものが見えても落ちる
   "test-key/show-key.mjs": `import { readFileSync } from "node:fs";
+console.log("show " + process.env.NPM_TOKEN);
 const expected = ${JSON.stringify(LLM_TEST_KEYS)};
 for (const [name, value] of Object.entries(expected)) {
   console.log("show " + process.env[name]);
   if (process.env[name] !== value) process.exit(3);
 }
-if (Object.keys(process.env).some((n) => n === "GEMINI_API_KEY" || n.startsWith("OKLOOM_TEST_"))) process.exit(4);
+if (Object.keys(process.env).some((n) => n === "GEMINI_API_KEY" || /^OKLOOM_(TEST|READ)_/.test(n))) process.exit(4);
 if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
 `,
 };

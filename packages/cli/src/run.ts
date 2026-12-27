@@ -341,6 +341,7 @@ import {
   type TestQualityResult,
   testQualityAttemptSummary,
 } from "./test-quality.ts";
+import { conditionsOf, readTestTimes } from "./test-times.ts";
 import type { Trace } from "./trace.ts";
 import {
   evidenceChangedSince,
@@ -1466,7 +1467,11 @@ async function runChosen(chosen: Chosen[], shared: SharedRun, output: Output): P
   output.stdout(
     `${chosen.length} 件の Issue（${numbers.map((n) => `#${n}`).join("・")}）を同時に進めます（上限 ${config.maxParallelIssues} 件）\n`,
   );
-  const parallel: SharedRun = { ...shared, e2eTurn: createE2eTurn() };
+  const parallel: SharedRun = {
+    ...shared,
+    e2eTurn: createE2eTurn(),
+    concurrentIssues: chosen.length,
+  };
   const settled = await Promise.allSettled(
     chosen.map((c) =>
       runIssue(
@@ -1537,6 +1542,8 @@ type SharedRun = {
   readonly by: string | null;
   /** 起動した人（実行記録の launchedBy。ホスト名は公開される文に書かない） */
   readonly launchedBy: LaunchedBy;
+  /** 同時に進める Issue の件数（実行記録の conditions）。並べないときは省略 */
+  readonly concurrentIssues?: number;
   /** 動かした Okloom の版（実行記録の harness。#349） */
   readonly harness: HarnessRecord;
   /** 緊急停止の合図を区切りごとに読む（stop.ts。decisions.md「M7 #227」） */
@@ -1749,6 +1756,7 @@ async function runIssue(
     verification: null,
     retryOf: retry?.runId ?? null,
     launchedBy: shared.launchedBy,
+    conditions: conditionsOf(shared.concurrentIssues ?? 1),
     harness: shared.harness,
     environmentFailure: null,
     quarantined: false,
@@ -4315,6 +4323,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     staging: log.record.staging ?? null,
     baseCheck: log.record.baseCheck ?? null,
     testQuality: context.testQuality,
+    testTimes: readTestTimes(log.record, dirname(runDir)),
     sandbox: log.record.sandbox ?? null,
   });
   writeRecord(runDir, PR_BODY_FILE, body);

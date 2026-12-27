@@ -6,6 +6,7 @@
  * - 1 件あたりの費用・時間・試行の回数
  * - Okloom の PR のうち、リバートされた割合（自動マージと人のマージに分けても出す）
  * - PR ができてから、マージまたは人の判断（マージ・閉じる）までの時間。判断待ちの PR は、いままでの経過
+ * - check と E2E の時間（test-times.ts）。条件の同じ実行の、古い側と新しい側を比べたもの（#466）
  * - 作業役と評価役のトレースの検査（trace-inspection.ts）の結果を、役と観点ごとに試行で数えたもの（M4 #117）
  *
  * 読むもの：実行記録（records.ts の readRunRecords）、PR の経過（置き場所の口の `pullRequestTimeline`）、ベースブランチの履歴
@@ -48,11 +49,12 @@ import type {
   StagingRecordOutcome,
 } from "./staging.ts";
 import { leftStagingOf } from "./staging-cleanup.ts";
+import { formatTestTimesTable, groupTimes, type TestTimes } from "./test-times.ts";
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 7;
+export const METRICS_VERSION = 8;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -293,6 +295,8 @@ export type Metrics = {
     readonly cleanupPending: number;
     readonly cleanedByRetry: number;
   };
+  /** check と E2E の時間を、条件の同じ実行どうしで比べたもの（#466。版 8 で足した） */
+  readonly testTimes: TestTimes;
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
 };
@@ -693,6 +697,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       ).length,
       cleanedByRetry: perIssue.filter((issue) => issue.staging?.cleanedByRetry === true).length,
     },
+    testTimes: groupTimes(runs),
     perIssue,
     perPullRequest,
   };
@@ -892,6 +897,8 @@ export function formatMetricsTable(m: Metrics): string {
       );
     }
   }
+  const times = formatTestTimesTable(m.testTimes);
+  if (times.length > 0) lines.push("", ...times);
   if (m.perIssue.length > 0) {
     lines.push(
       "",
@@ -917,7 +924,7 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
 実行記録（git の共通ディレクトリの下の okloom/runs/）と置き場所（GitHub・GitLab）から、指標を出す：
 処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
 作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数、依存の脆弱性の対応（Dependabot alert から作った Issue）の
-結末と、何を何から何に上げたか。
+結末と、何を何から何に上げたか、check と E2E の時間が前の実行より延びているか。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
 お試しモード（okloom run --local）の手元の PR は、ブランチが残っていれば判断待ち、ベースのブランチに取り込んで

@@ -38,6 +38,7 @@ import { redactBeforeCut } from "./redact.ts";
 import { formatSandboxSection, type SandboxRecord } from "./sandbox.ts";
 import { formatStagingSection, type StagingRecord } from "./staging.ts";
 import { formatTestQualitySection, type TestQualityResult } from "./test-quality.ts";
+import { formatTestTimesSection, type TestTimesReport } from "./test-times.ts";
 import { formatVerificationSection, type VerificationRecord } from "./verification.ts";
 import { formatVulnerabilityUpdate, type VulnerabilityRecord } from "./vulnerability.ts";
 
@@ -180,6 +181,8 @@ export type PullRequestInput = {
   readonly staging?: StagingRecord | null;
   /** テストの品質の硬いルールの結果（#347）。動かしていなければ null か省略 */
   readonly testQuality?: TestQualityResult | null;
+  /** check と E2E の時間を過去の実行と比べた結果（#466）。比べていなければ省略 */
+  readonly testTimes?: TestTimesReport;
   /** 作業役を起動する前のベースの check（decisions.md「#321」）。明示で飛ばしたら、そのことを本文に残す */
   readonly baseCheck?: BaseCheckRecord | null;
   /** 作業役・評価役・検証ゲートのサンドボックス（run.json の sandbox。#348）。off なら null か省略 */
@@ -293,6 +296,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     ...(input.testQuality === undefined || input.testQuality === null
       ? []
       : [formatTestQualitySection(input.testQuality), ""]),
+    ...(input.testTimes === undefined ? [] : [formatTestTimesSection(input.testTimes), ""]),
     ...baselineUpdateSection(input.baselineUpdate),
   ];
   const tail = [

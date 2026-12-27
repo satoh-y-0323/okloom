@@ -73,6 +73,15 @@ import {
 /** 出力先に書く結果のファイル名 */
 export const TEST_QUALITY_RESULT_FILE = "test-quality.json";
 
+/** no_test_paths：設定に単体テストなどの置き場所（tests）がない。git_failed：差分を読めない */
+export const TESTS_NOT_COUNTED = ["no_test_paths", "git_failed"] as const;
+export type TestsNotCounted = (typeof TESTS_NOT_COUNTED)[number];
+
+export const TESTS_NOT_COUNTED_LABELS: Readonly<Record<TestsNotCounted, string>> = {
+  no_test_paths: "テストの置き場所の設定（tests）がない",
+  git_failed: "git の差分を読めない",
+};
+
 /** テストの宣言を数えたファイル 1 つ。見分け方がパックにない言語や、中身を読めないときは before・after が null */
 export type TestCountFile = {
   /** リポジトリのルートからのパス（`/` 区切り） */
@@ -91,6 +100,8 @@ export type TestCounts = {
   readonly files: readonly TestCountFile[];
   /** 数えられなかったテストのファイル（見分け方がパックにない・中身を読めない） */
   readonly unverified: readonly string[];
+  /** すべてのテストは数えられなかった理由。added・removed は数えた分だけ。あれば合否は変えずに示す（#466） */
+  readonly notCounted?: TestsNotCounted;
 };
 
 /** 変わった関数 1 つの複雑さ */
@@ -594,7 +605,7 @@ async function measure(
   ]);
   if (!nameStatus.ok) {
     return finish(
-      { added: 0, removed: 0, files: [], unverified: [] },
+      { added: 0, removed: 0, files: [], unverified: [], notCounted: "git_failed" },
       emptyComplexity("failed", nameStatus.error),
       nameStatus.error,
     );
@@ -636,7 +647,13 @@ async function measure(
       testsUnverified.push(path);
     }
   }
-  const tests: TestCounts = { added, removed, files: testFiles, unverified: testsUnverified };
+  const tests: TestCounts = {
+    added,
+    removed,
+    files: testFiles,
+    unverified: testsUnverified,
+    ...(config.tests.length === 0 ? { notCounted: "no_test_paths" as const } : {}),
+  };
 
   // 複雑さ
   type Measured = { complexity: ComplexityResult; gitError: string | null };
@@ -952,7 +969,7 @@ export function formatTestQualitySection(result: TestQualityResult): string {
     "",
     `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${result.reason}）`}`,
     "",
-    `- テストの数：+${result.tests.added} / -${result.tests.removed}（変わったテストのファイル ${result.tests.files.length} 個）`,
+    `- テストの数：${result.tests.notCounted === undefined ? "" : `未確認（${TESTS_NOT_COUNTED_LABELS[result.tests.notCounted]}）。数えた分は `}+${result.tests.added} / -${result.tests.removed}（変わったテストのファイル ${result.tests.files.length} 個）`,
   ];
   if (c.status === "measured") {
     lines.push(
@@ -1087,6 +1104,7 @@ export function testQualityAttemptSummary(dir: string, result: TestQualityResult
     testsAdded: result.tests.added,
     testsRemoved: result.tests.removed,
     testsUnverified: result.tests.unverified.length,
+    ...(result.tests.notCounted === undefined ? {} : { testsNotCounted: result.tests.notCounted }),
     complexityStatus: c.status,
     complexityDelta: c.status === "measured" ? c.delta : null,
     violations: c.violations.length,
