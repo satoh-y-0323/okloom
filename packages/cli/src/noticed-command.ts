@@ -19,7 +19,7 @@ import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records
 
 export const NOTICED_HELP = `使い方: okloom noticed [<実行 ID>] [オプション]
 
-評価役が判定のついでに気付いた、完了条件にない脆弱性とバグを、手元の実行記録から表示する。合否には使っていない。
+評価役が判定のついでに気付いた、脆弱性と、完了条件にないバグを、手元の実行記録から表示する。合否には使っていない。
 PR とコメントには件数だけを書くので、中身はこのコマンドで読む。評価役の申告で、確かめたものではない。
 実行 ID を省くと、まだ印を付けていないものが残る実行を並べる。
 

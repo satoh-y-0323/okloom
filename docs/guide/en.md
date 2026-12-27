@@ -944,7 +944,7 @@ The "テストの時間" (test times) section compares how long the check and E2
 - When the settings have no `tests` (where the unit tests are), or Okloom cannot count tests in the language, the number of tests is shown as "未確認" (not verified)
 - After the time grew for a good reason, the message stays as long as the runs from before are among the last 50
 
-The "評価役が気付いたこと" (what the evaluator noticed) section shows only the number, from the last evaluation, of vulnerabilities and bugs outside the completion criteria that the evaluator noticed while judging. Read the details on your own machine (5.2). However many there are, the verdict, the approval decision, the labels and the auto-merge do not change. The comment that hands an Issue to a person has the same section.
+The "評価役が気付いたこと" (what the evaluator noticed) section shows only the number, from the last evaluation, of vulnerabilities, and of bugs outside the completion criteria, that the evaluator noticed while judging. Read the details on your own machine (5.2). However many there are, the verdict, the approval decision, the labels and the auto-merge do not change. The comment that hands an Issue to a person has the same section.
 
 Every title, body and comment Okloom writes to Issues and PRs goes through the same processing:
 
@@ -963,7 +963,7 @@ The record of one run is under `okloom/runs/<run ID>/` in the git common directo
 | Gate records | Output of the ① and ② commands |
 | Traces | Summaries of the worker's and evaluator's tool calls and results (secrets masked, no file contents) |
 | Hook records | Operations the hooks stopped |
-| What the evaluator noticed | `evaluator-<n>/noticed.json`: vulnerabilities and bugs outside the completion criteria that the evaluator noticed (secrets masked) |
+| What the evaluator noticed | `evaluator-<n>/noticed.json`: vulnerabilities, and bugs outside the completion criteria, that the evaluator noticed (secrets masked) |
 
 Read what the evaluator noticed on the machine that ran Okloom. The details are kept out of PRs and comments so that weaknesses nobody has fixed yet do not appear in public.
 

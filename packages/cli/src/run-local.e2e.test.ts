@@ -408,10 +408,12 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
     counted.run.detail,
   );
   assert.deepEqual(
-    counted.metrics.noticed.groups.map((g) => [g.kind, g.items, g.hitRate]),
+    counted.metrics.noticed.groups.map((g) => [g.passed, g.kind, g.items, g.hitRate]),
     [
-      ["vulnerability", 1, 1],
-      ["uncovered_bug", 1, 0],
+      [true, "vulnerability", 1, 1],
+      [true, "uncovered_bug", 1, 0],
+      [false, "vulnerability", 0, null],
+      [false, "uncovered_bug", 0, null],
     ],
     counted.run.detail,
   );

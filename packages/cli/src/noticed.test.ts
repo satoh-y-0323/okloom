@@ -53,6 +53,7 @@ test("評価役に渡す観点の文を変えたら、観点の版を上げる",
   // 版ごとの文（プロンプト・JSON Schema・評価役の定義の noticed の行）の SHA-256。文を変えたら NOTICED_GUIDE_VERSION を上げ、新しい版の行を足す（前の版の行は残す）
   const hashes: Readonly<Record<number, string>> = {
     1: "dbf0a89f181d32a05870a8cbb71eb94138e2f10c27f55e45388dcb60a68504a6",
+    2: "260ffae536aa80dfca2ad475718754af939acd3d67be7ec680e7af14c856a441",
   };
   // 評価役の定義は、同じ話の行だけを見る
   const agent = readFileSync(
@@ -200,7 +201,14 @@ function record(runDir: string, attempt: number, response: unknown): NoticedSumm
 const runOf = (...summaries: (NoticedSummary | undefined | null)[]) => ({
   attempts: summaries.map((noticed, i) => ({
     attempt: i + 1,
-    evaluator: noticed === null ? null : noticed === undefined ? {} : { noticed },
+    // 最後の試行だけ合格
+    evaluator:
+      noticed === null
+        ? null
+        : {
+            status: i === summaries.length - 1 ? "pass" : "fail",
+            ...(noticed === undefined ? {} : { noticed }),
+          },
   })),
 });
 
@@ -271,30 +279,29 @@ test("指標：記録あり・記録なし・読めない・評価役なしを�
     partlyUnreadable: 0,
     marksUnreadable: 0,
   });
-  assert.deepEqual(metrics.groups, [
-    {
-      guideVersion: 1,
-      kind: "vulnerability",
-      items: 3,
-      hit: 1,
-      miss: 1,
-      unmarked: 1,
-      hitRate: 0.5,
-    },
-    {
-      guideVersion: 1,
-      kind: "uncovered_bug",
-      items: 1,
-      hit: 0,
-      miss: 0,
-      unmarked: 1,
-      hitRate: null,
-    },
-  ]);
+  // 1 回目（不合格）と 2 回目（合格）の試行を分けて数える
+  assert.deepEqual(
+    metrics.groups.map((g) => [
+      g.guideVersion,
+      g.passed,
+      g.kind,
+      g.items,
+      g.hit,
+      g.miss,
+      g.unmarked,
+      g.hitRate,
+    ]),
+    [
+      [NOTICED_GUIDE_VERSION, true, "vulnerability", 1, 0, 0, 1, null],
+      [NOTICED_GUIDE_VERSION, true, "uncovered_bug", 0, 0, 0, 0, null],
+      [NOTICED_GUIDE_VERSION, false, "vulnerability", 2, 1, 1, 0, 0.5],
+      [NOTICED_GUIDE_VERSION, false, "uncovered_bug", 1, 0, 0, 1, null],
+    ],
+  );
   const table = formatNoticedTable(metrics).join("\n");
   assert.match(table, /記録のある実行 2、記録なし 2/);
-  assert.match(table, /\| 1 \| 脆弱性 \| 3 \| 1 \| 1 \| 1 \| 50\.0%（1\/2） \|/);
-  assert.match(table, /\| 1 \| 完了条件にないバグ \| 1 \| 0 \| 0 \| 1 \| - \|/);
+  assert.match(table, /\| 2 \| 不合格 \| 脆弱性 \| 2 \| 1 \| 1 \| 0 \| 50\.0%（1\/2） \|/);
+  assert.match(table, /\| 2 \| 合格 \| 脆弱性 \| 1 \| 0 \| 0 \| 1 \| - \|/);
   assert.deepEqual(formatNoticedTable(tallyNoticed([noticedWithoutRecord(runOf(null))])), []);
 });
 
@@ -404,15 +411,14 @@ test("指標：一部の試行だけ読めない実行は、記録のある実�
     partlyUnreadable: 1,
     marksUnreadable: 1,
   });
-  assert.deepEqual(metrics.groups[0], {
-    guideVersion: NOTICED_GUIDE_VERSION,
-    kind: "vulnerability",
-    items: 2,
-    hit: 1,
-    miss: 0,
-    unmarked: 1,
-    hitRate: 1,
-  });
+  assert.deepEqual(
+    metrics.groups.slice(0, 3).map((g) => [g.passed, g.kind, g.items, g.hit]),
+    [
+      [true, "vulnerability", 1, 1],
+      [true, "uncovered_bug", 0, 0],
+      [false, "vulnerability", 1, 0],
+    ],
+  );
   const table = formatNoticedTable(metrics).join("\n");
   assert.match(table, /この版では読めない 0/);
   assert.match(table, /記録のある実行のうち 1 は、読めない試行/);

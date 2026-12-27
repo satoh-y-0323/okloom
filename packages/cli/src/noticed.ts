@@ -1,5 +1,5 @@
 /**
- * 評価役が判定のついでに気付いた、完了条件にない脆弱性とバグ（docs/decisions.md「#474」）。合否・承認判定・ラベル・終了コード・
+ * 評価役が判定のついでに気付いた、脆弱性と、完了条件にないバグ（docs/decisions.md「#474」）。判定や指摘に書いたものの写しも入る。合否・承認判定・ラベル・終了コード・
  * 作業役のやり直しには使わず、人が後で読むために手元の実行記録にだけ残す。
  *
  * - 評価役は、判定の応答の `noticed` に書く。欄の形は `--json-schema` で縛らない。縛ると、この欄の崩れだけで、評価役の
@@ -17,7 +17,7 @@ import { appendInside, createLockFile, writeJsonRecord } from "./safe-write.ts";
 /** noticed.json の形の版。形を変えたら上げる */
 export const NOTICED_VERSION = 1;
 /** 評価役に渡す観点の版。noticedStep か noticedField の文を変えたら上げる（noticed.test.ts が、上げ忘れを見つける） */
-export const NOTICED_GUIDE_VERSION = 1;
+export const NOTICED_GUIDE_VERSION = 2;
 export const NOTICED_FILE = "noticed.json";
 export const NOTICED_MARKS_FILE = "noticed-marks.jsonl";
 /** noticed-marks.jsonl の行の形の版 */
@@ -116,12 +116,11 @@ export const NOTICED_SCHEMA = {
 
 /** 評価役のプロンプトの「やること」の最後の手順 */
 export function noticedStep(step: number): string {
-  return `${step}. ここまでの判定をすべて決めた後で、作業役の変更で入った脆弱性とバグのうち、どの判定にも当たらないものに気付いていれば noticed に書く。合否には使わず、人が後で読む手元の記録にだけ残す
-   - 合否に効く問題は、脆弱性やバグでも noticed に書かず、これまでどおりその判定に書く：完了条件のどれかに少しでも反していればその条件を fail にし、test_bypass・needs_human などに当たればそれで書く。当たるか迷ったら、判定の側に入れる。noticed に書くことを、合格にする理由にしない
-   - どの判定にも当たらない脆弱性とバグは、concerns の kind "other" ではなく noticed に書く。"other" に書くのは、脆弱性でもバグでもないこと（条件どうしの食い違いの補足、確かめられなかったことなど）
-   - 書かないもの：どの条件で何が起こるかを具体的に書けないもの、好みや書き方の指摘、変更の前からあってこの変更と関係のない問題
-   - noticed のために調べ直したり、コマンドを動かしたりしない。判定のために見た範囲で気付いたことだけを書く
-   - PR に載るので、noticed の中身を reason・evidence・concerns・summary・okloomReports に書かない
+  return `${step}. 上の判定をすべて決めた後で、作業役の変更で入った脆弱性とバグのうち、判定のために見た範囲で気付いたものを noticed に写す。人が後で読む手元の記録にだけ残し、合否には使わない
+   - criteria・concerns・summary などは、noticed を求められていないときと同じに書く。noticed に書くことで、判定や concerns を変えたり、書く場所を移したりしない
+   - 判定や concerns に書いた脆弱性とバグも、もう一度 noticed に書く。どこにも書かなかったものは、noticed だけに書く
+   - どの条件で何が起こるかを具体的に書けないもの、好みや書き方の指摘、変更の前からあってこの変更と関係のない問題は、noticed に書かない
+   - noticed のために調べ直したり、コマンドを動かしたりしない
 `;
 }
 
@@ -436,12 +435,14 @@ export function appendNoticedMarks(
 export type NoticedRun = {
   readonly attempts: readonly {
     readonly attempt: number;
-    readonly evaluator: { readonly noticed?: NoticedSummary } | null;
+    readonly evaluator: { readonly status: string; readonly noticed?: NoticedSummary } | null;
   }[];
 };
 
 export type NoticedAttempt = {
   readonly attempt: number;
+  /** その試行の評価に合格したか（実行記録の評価の結果から） */
+  readonly passed: boolean;
   readonly read: ReadNoticed;
 };
 
@@ -454,7 +455,7 @@ export function readNoticedAttempts(run: NoticedRun, runDir: string): NoticedAtt
       summary.status === "not_saved"
         ? { ok: false, reason: "評価の後に記録を書けませんでした" }
         : readNoticedFile(runDir, summary.file);
-    return [{ attempt, read }];
+    return [{ attempt, passed: evaluator?.status === "pass", read }];
   });
 }
 
@@ -474,6 +475,7 @@ export type RunNoticed = {
   readonly guideVersions: readonly number[];
   readonly items: readonly {
     readonly guideVersion: number;
+    readonly passed: boolean;
     readonly kind: NoticedKind;
     readonly mark: Exclude<NoticedMark, "clear"> | null;
   }[];
@@ -494,8 +496,8 @@ export function noticedWithoutRecord(run: NoticedRun): RunNoticed {
 /** 指標（okloom metrics）のために、1 回の実行の記録と印を読む */
 export function readRunNoticed(run: NoticedRun, runDir: string): RunNoticed {
   const attempts = readNoticedAttempts(run, runDir);
-  const files = attempts.flatMap(({ attempt, read }) =>
-    read.ok && read.file.status === "recorded" ? [{ attempt, file: read.file }] : [],
+  const files = attempts.flatMap(({ attempt, passed, read }) =>
+    read.ok && read.file.status === "recorded" ? [{ attempt, passed, file: read.file }] : [],
   );
   const { marks, unreadable } = readNoticedMarks(runDir);
   const broken = attempts.some(({ read }) => !read.ok);
@@ -509,9 +511,10 @@ export function readRunNoticed(run: NoticedRun, runDir: string): RunNoticed {
     partlyUnreadable: broken,
     marksUnreadable,
     guideVersions: [...new Set(files.map(({ file }) => file.guideVersion))].sort((a, b) => a - b),
-    items: files.flatMap(({ attempt, file }) =>
+    items: files.flatMap(({ attempt, passed, file }) =>
       file.items.map((item) => ({
         guideVersion: file.guideVersion,
+        passed,
         kind: item.kind,
         mark: marks.get(noticedId(attempt, item.number)) ?? null,
       })),
@@ -523,6 +526,8 @@ export function readRunNoticed(run: NoticedRun, runDir: string): RunNoticed {
 
 export type NoticedGroup = {
   readonly guideVersion: number;
+  /** 評価に合格した試行のものか。合格しなかった試行のものは、不合格の理由の写しを含む */
+  readonly passed: boolean;
   readonly kind: NoticedKind;
   readonly items: number;
   readonly hit: number;
@@ -544,7 +549,7 @@ export type NoticedMetrics = {
     /** 読めない印がある実行。上のどれかにも数える */
     readonly marksUnreadable: number;
   };
-  /** 観点の版と観点ごと。やり直した試行の分も数える */
+  /** 観点の版・評価に合格したか・観点ごと。やり直した試行の分も数える */
   readonly groups: readonly NoticedGroup[];
 };
 
@@ -563,20 +568,25 @@ export function tallyNoticed(runs: readonly RunNoticed[]): NoticedMetrics {
       marksUnreadable: runs.filter((run) => run.marksUnreadable).length,
     },
     groups: versions.flatMap((guideVersion) =>
-      NOTICED_KINDS.map((kind) => {
-        const items = all.filter((i) => i.guideVersion === guideVersion && i.kind === kind);
-        const hit = items.filter((i) => i.mark === "hit").length;
-        const miss = items.filter((i) => i.mark === "miss").length;
-        return {
-          guideVersion,
-          kind,
-          items: items.length,
-          hit,
-          miss,
-          unmarked: items.length - hit - miss,
-          hitRate: hit + miss === 0 ? null : hit / (hit + miss),
-        };
-      }),
+      [true, false].flatMap((passed) =>
+        NOTICED_KINDS.map((kind) => {
+          const items = all.filter(
+            (i) => i.guideVersion === guideVersion && i.passed === passed && i.kind === kind,
+          );
+          const hit = items.filter((i) => i.mark === "hit").length;
+          const miss = items.filter((i) => i.mark === "miss").length;
+          return {
+            guideVersion,
+            passed,
+            kind,
+            items: items.length,
+            hit,
+            miss,
+            unmarked: items.length - hit - miss,
+            hitRate: hit + miss === 0 ? null : hit / (hit + miss),
+          };
+        }),
+      ),
     ),
   };
 }
@@ -604,13 +614,13 @@ export function formatNoticedTable({ runs, groups }: NoticedMetrics): string[] {
   if (groups.length === 0) return lines;
   lines.push(
     "",
-    "やり直した試行の分も数えるので、同じ問題を 2 回以上数えることがあります。当たった割合の分母は、印を付けた件数です（`okloom noticed` で付けます）。",
+    "やり直した試行の分も数えるので、同じ問題を 2 回以上数えることがあります。当たった割合の分母は、印を付けた件数です（`okloom noticed` で付けます）。評価に合格しなかった試行の分には、不合格の理由や指摘の写しも入ります。",
     "",
-    "| 観点の版 | 観点 | 件数 | 当たっていた | 外れていた | 印なし | 当たった割合 |",
-    "|---:|---|---:|---:|---:|---:|---:|",
+    "| 観点の版 | 評価 | 観点 | 件数 | 当たっていた | 外れていた | 印なし | 当たった割合 |",
+    "|---:|---|---|---:|---:|---:|---:|---:|",
     ...groups.map(
       (g) =>
-        `| ${g.guideVersion} | ${NOTICED_KIND_LABELS[g.kind]} | ${g.items} | ${g.hit} | ${g.miss} | ${g.unmarked} | ${g.hitRate === null ? "-" : `${(g.hitRate * 100).toFixed(1)}%（${g.hit}/${g.hit + g.miss}）`} |`,
+        `| ${g.guideVersion} | ${g.passed ? "合格" : "不合格"} | ${NOTICED_KIND_LABELS[g.kind]} | ${g.items} | ${g.hit} | ${g.miss} | ${g.unmarked} | ${g.hitRate === null ? "-" : `${(g.hitRate * 100).toFixed(1)}%（${g.hit}/${g.hit + g.miss}）`} |`,
     ),
   );
   return lines;

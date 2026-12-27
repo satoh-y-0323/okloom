@@ -20,6 +20,7 @@ import {
 } from "./evaluator.ts";
 import { READ_SETTINGS } from "./git.ts";
 import { INCIDENT_FIELDS } from "./incident.ts";
+import { noticedField, noticedStep } from "./noticed.ts";
 import type { LinkTest } from "./test-links.ts";
 
 test("完了条件を、いちばん外側の箇条書きごとに分ける", () => {
@@ -348,20 +349,30 @@ test("気付いたこと（#474）は、頼んだときだけ最後の手順と�
   };
   const without = buildEvaluatorPrompt(input);
   assert.doesNotMatch(without, /noticed/);
-  assert.match(buildEvaluatorPrompt({ ...input, noticed: true }), /\n5\. ここまでの判定をすべて/);
-  const withLinks = buildEvaluatorPrompt({
+  assert.match(buildEvaluatorPrompt({ ...input, noticed: true }), /\n5\. 上の判定をすべて/);
+  const linked = {
     ...input,
-    noticed: true,
     testLinks: { tests: [{ id: "a.test.ts:1", name: "a" } as LinkTest], enforce: false },
-  });
-  assert.match(withLinks, /\n5\. 下の「作業役のテスト」[^\n]*\n6\. ここまでの判定をすべて/);
+  };
+  const withLinks = buildEvaluatorPrompt({ ...linked, noticed: true });
+  assert.match(withLinks, /\n5\. 下の「作業役のテスト」[^\n]*\n6\. 上の判定をすべて/);
   assert.match(withLinks, /\n- testLinks: [^\n]*\n- noticed: 上の 6 で/);
+  // 足した節と欄を除けば、頼まないときのプロンプトと一字も違わない（判定と指摘の書き方を変えない）
+  for (const [prompt, step] of [
+    [input, 5],
+    [linked, 6],
+  ] as const) {
+    const asked = buildEvaluatorPrompt({ ...prompt, noticed: true });
+    const stripped = asked.replace(noticedStep(step), "").replace(`\n${noticedField(step)}`, "");
+    assert.equal(stripped, buildEvaluatorPrompt(prompt));
+  }
   // 形を縛ると、この欄の崩れだけで評価役の書き直しや失敗が起きる
   const schema = verdictSchema([], [], [], true) as {
     required: string[];
     properties: { noticed: object };
   };
   assert.deepEqual(schema.required, VERDICT_SCHEMA.required);
+  assert.equal(Object.keys(schema.properties).at(-1), "noticed", "欄は最後");
   const keys = new Set<string>();
   JSON.stringify(schema.properties.noticed, (key, value) => {
     keys.add(key);
