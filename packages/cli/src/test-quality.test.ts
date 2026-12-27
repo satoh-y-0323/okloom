@@ -19,6 +19,7 @@ import {
   runTestQuality,
   TEST_QUALITY_RESULT_FILE,
   type TestQualityResult,
+  testQualityAttemptSummary,
 } from "./test-quality.ts";
 
 const FAKE_LIZARD = join(dirname(fileURLToPath(import.meta.url)), "testing", "fake-lizard.ts");
@@ -364,6 +365,32 @@ test("テストの宣言の見分け方がパックにない言語のテスト�
   assert.match(result.reason ?? "", /見分け方がスタックパックになく/);
 });
 
+test("テストの置き場所の設定がない・差分を読めないときは、数えていないと残し、合否は変えない（#466）", async () => {
+  const files = { "src/a.test.ts": 'test("a", () => {});\n' };
+  const unset = await measure("no-test-paths", {}, files, configOf({ tests: [] }));
+  assert.equal(unset.status, "passed", "置き場所の設定がないだけでは止めない");
+  assert.equal(testQualityAttemptSummary("d", unset).testsNotCounted, "no_test_paths");
+  assert.match(formatTestQualitySection(unset), /テストの数：未確認（テストの置き場所の設定/);
+
+  const set = await measure("test-paths", {}, files);
+  assert.equal(set.tests.added, 1);
+  assert.equal("testsNotCounted" in testQualityAttemptSummary("d", set), false);
+
+  // リポジトリの外を指すパスでは、git diff が落ちる
+  const { repo, baseRef, headCommit } = repoWith("diff-fails", {}, files);
+  const failed = await runTestQuality({
+    sandbox: null,
+    worktreeDir: repo,
+    baseRef,
+    headCommit,
+    projectDir: "../outside",
+    config: configOf(),
+    outDir: join(dir, "diff-fails-out"),
+    env: process.env,
+  });
+  assert.equal(testQualityAttemptSummary("d", failed).testsNotCounted, "git_failed");
+});
+
 test("OKLOOM_COMPLEXITY_COMMAND はパックの道具の起動のしかただけを差し替え、選び方（拡張子）は変えない", async () => {
   assert.deepEqual(complexityCommandFromEnv({ OKLOOM_COMPLEXITY_COMMAND: '["a","b"]' }), [
     "a",
@@ -387,7 +414,7 @@ test("OKLOOM_COMPLEXITY_COMMAND はパックの道具の起動のしかただけ
 test("複雑さとミューテーションの道具のどちらにも、サンドボックスを、道具のレジストリを添えて渡す（#372）", async () => {
   const { repo, baseRef, headCommit } = repoWith(
     "sandbox-both",
-    { "src/a.js": SIMPLE, "src/a.test.js": 'test("a", () => {});\n' },
+    { "src/a.js": SIMPLE, "src/a.test.ts": 'test("a", () => {});\n' },
     { "src/a.js": `${SIMPLE}${BRANCHY(1)}`, "src/a.test.js": 'test("b", () => {});\n' },
   );
   const wrapped: string[] = [];

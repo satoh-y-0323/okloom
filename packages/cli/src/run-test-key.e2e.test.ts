@@ -66,6 +66,10 @@ test("別名で置いた LLM の鍵と読み取り専用のトークン：置い
             OKLOOM_TEST_OPENAI_API_KEY: undefined,
             GEMINI_API_KEY: undefined,
           }),
+          expectEnv("evaluator-token", {
+            NPM_TOKEN: NPM_READ_TOKEN,
+            OKLOOM_READ_NPM_TOKEN: undefined,
+          }),
         ],
       },
     ],
@@ -120,8 +124,9 @@ test("別名で置いた LLM の鍵と読み取り専用のトークン：置い
       ["worker", 0],
       ["worker-token", 0],
       ["evaluator", 0],
+      ["evaluator-token", 0],
     ],
-    because("作業役か評価役の環境が違います（worker：LLM の鍵、worker-token：トークン）"),
+    because("作業役か評価役の環境が違います（worker・evaluator：LLM の鍵、-token：トークン）"),
   );
   // Stop hook の check も検証ゲートと同じ値を受け取り、出力は伏せて残す
   const dir = join(runsDirOf(user), run.runId);

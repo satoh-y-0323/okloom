@@ -89,7 +89,9 @@ import {
   COMPLEXITY_STATUSES,
   type ComplexityStatus,
   TEST_QUALITY_STATUSES,
+  TESTS_NOT_COUNTED,
   type TestQualityStatus,
+  type TestsNotCounted,
 } from "./test-quality.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 import type { VulnerabilityRecord, VulnerabilityUpdate } from "./vulnerability.ts";
@@ -370,6 +372,8 @@ export type TestQualityAttemptSummary = {
   readonly testsRemoved: number;
   /** 見分け方がパックになく数えなかったテストのファイルの数 */
   readonly testsUnverified: number;
+  /** すべてのテストは数えられなかった理由（#466）。数えたか、#466 より前の記録では省略 */
+  readonly testsNotCounted?: TestsNotCounted;
   readonly complexityStatus: ComplexityStatus;
   /** 測ったファイルの CCN の和の増減。測れなければ null */
   readonly complexityDelta: number | null;
@@ -1079,10 +1083,12 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
           stages: arrayAt(g, "stages", path).map((item, i): StageTime => {
             const sp = `${path}.stages[${i}]`;
             const s = objectAt(item, sp);
+            const durationMs = numberAt(s, "durationMs", sp);
+            if (durationMs < 0) throw new ShapeError(`${sp}.durationMs が負の値です`);
             return {
               stage: oneOf(s, "stage", sp, TIMED_STAGES),
               commands: stringsAt(s, "commands", sp),
-              durationMs: numberAt(s, "durationMs", sp),
+              durationMs,
               outcome: oneOf(s, "outcome", sp, STAGE_TIME_OUTCOMES),
             };
           }),
@@ -1130,7 +1136,7 @@ function conditionsAt(value: unknown, path: string): RunConditions {
   return {
     platform: stringAt(c, "platform", path),
     arch: stringAt(c, "arch", path),
-    cpus: integerAt(c, "cpus", path, 0),
+    cpus: integerAt(c, "cpus", path, 1),
     cpuModel: nullableStringAt(c, "cpuModel", path),
     concurrentIssues: integerAt(c, "concurrentIssues", path, 1),
   };
@@ -1264,6 +1270,11 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                     testsAdded: integerAt(o, "testsAdded", qp, 0),
                     testsRemoved: integerAt(o, "testsRemoved", qp, 0),
                     testsUnverified: integerAt(o, "testsUnverified", qp, 0),
+                    ...(o.testsNotCounted === undefined
+                      ? {}
+                      : {
+                          testsNotCounted: oneOf(o, "testsNotCounted", qp, TESTS_NOT_COUNTED),
+                        }),
                     complexityStatus: oneOf(o, "complexityStatus", qp, COMPLEXITY_STATUSES),
                     complexityDelta:
                       o.complexityDelta === null

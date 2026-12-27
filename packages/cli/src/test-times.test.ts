@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { CommandRun, E2eRetry } from "./gate.ts";
+import type { CommandRun, E2eRetry, GateStage } from "./gate.ts";
 import { parseRunRecord, type TestQualityAttemptSummary } from "./records.ts";
 import {
   formatTestTimesSection,
@@ -52,6 +52,54 @@ test("比べ方：少しずつの延びも見つけ、50 回より前の実行�
   const steady = Array.from({ length: WINDOW }, () => 90);
   assert.equal(longer([60, 60, 60, ...steady]), false, "延びる前の実行が窓から外れた");
   assert.equal(compareE2e([60, 60, 60, ...steady]).runs, WINDOW);
+});
+
+test("並べた実行が始めた順と違う順に終わっても、開始の順に並べて期間を出す", () => {
+  const runs = [1, 2, 3, 4, 5, 6, 8].map((n) =>
+    pastRun({ n, checkMs: S, e2eMs: (n > 4 ? 90 : 60) * S }),
+  );
+  // 7 番目に始めた実行が、8 番目の実行より後に終わった
+  const current = pastRun({ n: 7, checkMs: S, e2eMs: 90 * S });
+  const result = reportTimes(current, runs.reverse()).stages[1]?.result;
+  assert.ok(typeof result === "object" && result.status === "compared");
+  assert.deepEqual(
+    [result.oldest, result.newest].map((e) => [e.from.slice(0, 10), e.to.slice(0, 10)]),
+    [
+      ["2026-01-01", "2026-01-03"],
+      ["2026-01-06", "2026-01-08"],
+    ],
+  );
+  assert.equal(result.newest.medianMs, 90 * S);
+});
+
+test("記録の時刻に混ざった文字は、表に出さない", () => {
+  const runs = [1, 2, 3, 4, 5, 6].map((n) =>
+    pastRun({
+      n,
+      checkMs: S,
+      e2eMs: S,
+      change: { startedAt: `(|x|\n# y) ${n} Jan 2026 12:00:00 GMT` },
+    }),
+  );
+  const last = runs.at(-1);
+  assert.ok(last);
+  for (const text of [
+    formatTestTimesSection(reportTimes(last, runs)),
+    formatTestTimesTable(groupTimes(runs)).join("\n"),
+  ]) {
+    assert.match(text, /（2026-01-01〜2026-01-03）/);
+    assert.doesNotMatch(text, /# y|\|x/);
+  }
+});
+
+test("負の時間と 0 のコア数の記録は、形の違う記録として断る", () => {
+  const run = pastRun({ n: 1, checkMs: S, e2eMs: S });
+  const parse = (value: unknown) => parseRunRecord(JSON.parse(JSON.stringify(value)));
+  assert.ok(parse(run).ok);
+  const negative = parse(pastRun({ n: 1, checkMs: -1, e2eMs: S }));
+  assert.match(negative.ok ? "" : negative.reason, /stages\[0\]\.durationMs/);
+  const zero = parse({ ...run, conditions: { ...run.conditions, cpus: 0 } });
+  assert.match(zero.ok ? "" : zero.reason, /conditions\.cpus/);
 });
 
 test("条件の違う実行・PR まで進まなかった実行・採点は、比べる値に入れない", () => {
@@ -120,6 +168,17 @@ test("テストの数：増減を足し、数えられない実行は 0 とせ�
     unknownText,
     /\| 未確認 \| 比べられない（条件の同じ実行が 1 回。6 回から比べる） \|/,
   );
+
+  // 数えていないものを +0 / -0 と出さない（記録に残しても同じ）
+  const unset = pastRun({
+    n: 8,
+    checkMs: S,
+    e2eMs: S,
+    attempt: { testQuality: { ...quality(0, 0), testsNotCounted: "no_test_paths" } },
+  });
+  const unsetText = formatTestTimesSection(reportTimes(unset, []));
+  assert.match(unsetText, /テスト：未確認（テストの置き場所の設定（tests）がない）\n/);
+  assert.doesNotMatch(unsetText, /\+0 \/ -0/);
 });
 
 test("段の時間：コマンドの時間を足し、落ちた段・時間切れ・やり直した E2E を見分ける", () => {
@@ -132,21 +191,44 @@ test("段の時間：コマンドの時間を足し、落ちた段・時間切�
       durationMs: 10,
       ...change,
     }) as CommandRun;
-  const outcomes = (commands: CommandRun[], e2eRetry: E2eRetry | null = null) =>
-    stageTimesOf({ commands, e2eRetry }).map((s) => [s.stage, s.outcome, s.durationMs]);
+  const outcomes = (
+    commands: CommandRun[],
+    passedStages: readonly GateStage[],
+    e2eRetry: E2eRetry | null = null,
+  ) =>
+    stageTimesOf({ commands, passedStages, e2eRetry }).map((s) => [
+      s.stage,
+      s.outcome,
+      s.durationMs,
+    ]);
   assert.deepEqual(
-    outcomes([command("setup"), command("check"), command("check"), command("e2e")]),
+    outcomes(
+      [command("setup"), command("check"), command("check"), command("e2e")],
+      ["setup", "check", "e2e"],
+    ),
     [
       ["check", "passed", 20],
       ["e2e", "passed", 10],
     ],
   );
-  assert.deepEqual(outcomes([command("check", { exitCode: 1 })]), [["check", "failed", 10]]);
-  assert.deepEqual(outcomes([command("check", { exitCode: null, timedOut: true })]), [
+  assert.deepEqual(outcomes([command("check", { exitCode: 1 })], ["setup"]), [
     ["check", "failed", 10],
   ]);
-  assert.deepEqual(outcomes([command("e2e")], {} as E2eRetry), [["e2e", "retried", 10]]);
-  assert.deepEqual(outcomes([command("setup")]), []);
+  assert.deepEqual(outcomes([command("check", { exitCode: null, timedOut: true })], ["setup"]), [
+    ["check", "failed", 10],
+  ]);
+  assert.deepEqual(outcomes([command("e2e")], ["e2e"], {} as E2eRetry), [["e2e", "retried", 10]]);
+  assert.deepEqual(outcomes([command("setup")], ["setup"]), []);
+  assert.deepEqual(
+    outcomes([command("check"), command("check", { exitCode: 1 })], ["setup", "check"]),
+    [["check", "passed", 20]],
+    "差分テストが記録との違いを示し、ゲートが評価役に渡して進んだ段",
+  );
+  assert.deepEqual(
+    outcomes([command("check", { durationMs: -5 })], ["check"]),
+    [["check", "passed", 0]],
+    "時計が戻された",
+  );
 });
 
 test("やり直した E2E と、時間の記録のない前の実行は、理由を出して比べない", () => {
@@ -210,6 +292,30 @@ test("表と JSON：条件ごとに分け、延びを示し、ホスト名を出
   for (const text of [table, JSON.stringify(times), body]) assert.ok(!text.includes(host));
 });
 
+test("マシンだけが違う組は、番号で見分け、CPU の種類を出さない", () => {
+  const model = "secret-cpu-466";
+  const runs = [1, 2].map((n) => {
+    const run = pastRun({ n, checkMs: S, e2eMs: S });
+    assert.ok(run.conditions);
+    return n === 1 ? run : { ...run, conditions: { ...run.conditions, cpuModel: model } };
+  });
+  const times = groupTimes(runs);
+  assert.deepEqual(
+    times.groups.map((g) => [g.stage, g.machine]),
+    [
+      ["check", 1],
+      ["check", 2],
+      ["e2e", 1],
+      ["e2e", 2],
+    ],
+  );
+  const table = formatTestTimesTable(times).join("\n");
+  assert.match(table, /\| マシン 1（/);
+  assert.match(table, /\| マシン 2（/);
+  assert.ok(!table.includes(model) && !JSON.stringify(times).includes(model));
+  assert.ok(!JSON.stringify(times).includes("cpuModel"));
+});
+
 test("過去の記録：読めない 1 件だけを飛ばして数を示し、置き場所を読めなくても例外にしない", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "okloom-times-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -217,12 +323,15 @@ test("過去の記録：読めない 1 件だけを飛ばして数を示し、�
   for (const run of runs.slice(0, 5)) writePastRun(dir, run);
   mkdirSync(join(dir, "broken"));
   writeFileSync(join(dir, "broken", "run.json"), "{");
+  // 開けない run.json（ここではディレクトリ）も 1 件だけ飛ばし、run.json を書く前に止まった実行は数えない
+  mkdirSync(join(dir, "unreadable", "run.json"), { recursive: true });
+  mkdirSync(join(dir, "stopped"));
   const current = runs[5];
   assert.ok(current);
   const report = readTestTimes(current, dir);
   assert.ok(typeof report.stages[0]?.result === "object");
   assert.equal(report.stages[0].result.runs, 6);
-  assert.match(formatTestTimesSection(report), /読めない過去の実行記録を 1 件飛ばしました/);
+  assert.match(formatTestTimesSection(report), /読めない過去の実行記録を 2 件飛ばしました/);
 
   const file = join(dir, "file");
   writeFileSync(file, "");

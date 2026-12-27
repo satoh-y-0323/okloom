@@ -238,12 +238,12 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "setup.mjs", "deps-check.mjs", "no-runner-env.mjs"],
     issueLabels: ["okloom", "example:runner-env"],
   },
-  // setup に読み取り専用のトークンが要り、setup と check がその値を出力してしまうプロジェクト（#418）
+  // setup に読み取り専用のトークンが要り、その値を出力してしまうプロジェクト（#418）
   "read-token": {
     ...config,
     setup: ["node install.mjs"],
-    check: { commands: ["node show-token.mjs", "node check.mjs"] },
-    protectedPaths: [...config.protectedPaths, "install.mjs", "show-token.mjs"],
+    check: { commands: ["node check.mjs"] },
+    protectedPaths: [...config.protectedPaths, "install.mjs"],
     issueLabels: ["okloom", "example:read-token"],
   },
   // setup に読み取り専用のトークン、check に LLM の鍵が要り、その値を出力してしまうプロジェクト（#418・#460）

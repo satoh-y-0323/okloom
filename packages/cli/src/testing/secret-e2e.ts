@@ -29,10 +29,6 @@ if (token !== ${JSON.stringify(NPM_READ_TOKEN)}) {
 /** プロジェクト read-token と test-key の、渡された値を調べるスクリプト（run-e2e-fixture.ts がリポジトリに書く） */
 export const SECRET_PROJECT_FILES = {
   "read-token/install.mjs": INSTALL,
-  "read-token/show-token.mjs": `import { readFileSync } from "node:fs";
-console.log("show " + process.env.NPM_TOKEN);
-if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
-`,
   "test-key/install.mjs": INSTALL,
   // 渡した値と違う鍵・渡していない鍵・別名そのものが見えても落ちる
   "test-key/show-key.mjs": `import { readFileSync } from "node:fs";

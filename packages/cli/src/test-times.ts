@@ -10,20 +10,23 @@
  *   少しずつ延びる積み重なりが見えない
  * - テストの数は test-quality.ts が数えたものを使い、数えられなかった実行は「未確認」とする
  *
- * マシンの名前と種類は、組を分けるためだけに使う。ホスト名は PR にも metrics にも出さない。
+ * ホスト名と CPU の種類は、組を分けるためだけに使う。PR にも metrics にも出さず、metrics ではマシンの番号で見分ける。
  */
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { arch, cpus, platform } from "node:os";
+import { join } from "node:path";
 import type { GateResult } from "./gate.ts";
 import {
   type AttemptRecord,
+  parseRunRecord,
   RUN_RECORD_FILE,
   type RunConditions,
   type RunRecord,
-  readRunRecords,
   type StageTime,
   TIMED_STAGES,
   type TimedStage,
 } from "./records.ts";
+import { TESTS_NOT_COUNTED_LABELS, type TestsNotCounted } from "./test-quality.ts";
 
 /** さかのぼる回数（この実行を含む） */
 export const WINDOW = 50;
@@ -36,17 +39,26 @@ export const LONGER_RATIO = 1.5;
 /** 延びたと示す差（ミリ秒。以上） */
 export const LONGER_MS = 10_000;
 
-/** 検証ゲートの check と E2E の時間。動かしていない段は入れない */
-export function stageTimesOf(gate: Pick<GateResult, "commands" | "e2eRetry">): StageTime[] {
+/**
+ * 検証ゲートの check と E2E の時間。動かしていない段は入れない。通ったかは終了コードではなくゲートの判定で決める：
+ * 差分テストが記録との違いを示して終わったのを、ゲートが評価役に渡して先へ進んだ段は、通った段に数える
+ */
+export function stageTimesOf(
+  gate: Pick<GateResult, "commands" | "e2eRetry" | "passedStages">,
+): StageTime[] {
   return TIMED_STAGES.flatMap((stage): StageTime[] => {
     const ran = gate.commands.filter((run) => run.stage === stage);
     if (ran.length === 0) return [];
-    const passed = ran.every((run) => run.exitCode === 0 && !run.timedOut);
+    const passed = gate.passedStages.includes(stage);
     return [
       {
         stage,
         commands: ran.map((run) => run.command),
-        durationMs: ran.reduce((sum, run) => sum + run.durationMs, 0),
+        // 時計が戻された回でも、読めない記録（負の時間）を残さない
+        durationMs: Math.max(
+          0,
+          ran.reduce((sum, run) => sum + run.durationMs, 0),
+        ),
         outcome:
           stage === "e2e" && gate.e2eRetry !== null ? "retried" : passed ? "passed" : "failed",
       },
@@ -60,7 +72,8 @@ export function conditionsOf(concurrentIssues: number): RunConditions {
   return {
     platform: platform(),
     arch: arch(),
-    cpus: list.length,
+    // 数を読めない環境では空が返る
+    cpus: Math.max(1, list.length),
     cpuModel: list[0]?.model.trim() ?? null,
     concurrentIssues,
   };
@@ -79,6 +92,8 @@ export type TimeSample = {
   readonly stage: TimedStage;
   /** 条件の同じ実行を見分ける鍵。ホスト名を含むので表示しない */
   readonly key: string;
+  /** マシンを見分ける鍵。同じく表示せず、番号に置き換える */
+  readonly machine: string;
   readonly projectDir: string;
   readonly commands: readonly string[];
   readonly conditions: RunConditions;
@@ -107,7 +122,7 @@ const lastAttempt = (run: RunRecord): AttemptRecord | null => run.attempts.at(-1
 /** 作業役の変更で増減したテストの数。すべては数えられなかったら null */
 export function testDeltaOf(run: RunRecord): TestDelta | null {
   const quality = lastAttempt(run)?.testQuality ?? null;
-  return quality === null || quality.testsUnverified > 0
+  return quality === null || quality.testsUnverified > 0 || quality.testsNotCounted !== undefined
     ? null
     : { added: quality.testsAdded, removed: quality.testsRemoved };
 }
@@ -125,22 +140,14 @@ export function sampleOf(run: RunRecord, stage: TimedStage): TimeSample | Unusab
       ? "off"
       : `${run.sandbox.mode}/${run.sandbox.status}`;
   const { platform, arch, cpus, cpuModel, concurrentIssues } = conditions;
+  const machine = JSON.stringify([host, platform, arch, cpus, cpuModel]);
   return {
     runId: run.runId,
-    startedAt: run.startedAt,
+    // 記録の文字列は Date.parse が読み飛ばす文字を含められるので、読み直した時刻から作る
+    startedAt: new Date(Date.parse(run.startedAt)).toISOString(),
     stage,
-    key: JSON.stringify([
-      run.projectDir,
-      stage,
-      time.commands,
-      host,
-      platform,
-      arch,
-      cpus,
-      cpuModel,
-      concurrentIssues,
-      sandbox,
-    ]),
+    key: JSON.stringify([run.projectDir, stage, time.commands, machine, concurrentIssues, sandbox]),
+    machine,
     projectDir: run.projectDir,
     commands: time.commands,
     conditions,
@@ -188,9 +195,14 @@ function edgeOf(samples: readonly TimeSample[]): TimeEdge {
   };
 }
 
-/** 条件の同じ値（古い順）を比べる */
+/** 開始の古い順。並べた実行は、後から始めたものが先に終わることがある */
+const byStart = (a: TimeSample, b: TimeSample): number =>
+  Date.parse(a.startedAt) - Date.parse(b.startedAt) ||
+  (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0);
+
+/** 条件の同じ値を比べる */
 export function compareTimes(all: readonly TimeSample[]): TimeComparison {
-  const samples = all.slice(-WINDOW);
+  const samples = [...all].sort(byStart).slice(-WINDOW);
   const counted = samples.flatMap((s) => (s.tests === null ? [] : [s.tests]));
   const common = {
     runs: samples.length,
@@ -232,14 +244,19 @@ export type StageReport = {
 export type TestTimesReport = {
   readonly stages: readonly StageReport[];
   /** この実行のテストの増減。数えていなければ（品質の段を動かしていない）null */
-  readonly tests: (TestDelta & { readonly unverifiedFiles: number }) | null;
+  readonly tests:
+    | (TestDelta & {
+        readonly unverifiedFiles: number;
+        readonly notCounted: TestsNotCounted | null;
+      })
+    | null;
   /** 読めずに飛ばした過去の記録の数 */
   readonly skipped: number;
   /** 過去の記録をまったく読めなかった理由。読めたら null */
   readonly problem: string | null;
 };
 
-/** この実行（まだ PR を作っていない）を、過去の実行（開始の古い順）と比べる */
+/** この実行（まだ PR を作っていない）を、過去の実行と比べる */
 export function reportTimes(
   current: RunRecord,
   past: readonly RunRecord[],
@@ -274,21 +291,35 @@ export function reportTimes(
             added: quality.testsAdded,
             removed: quality.testsRemoved,
             unverifiedFiles: quality.testsUnverified,
+            notCounted: quality.testsNotCounted ?? null,
           },
     skipped,
     problem,
   };
 }
 
-/** 置き場所の過去の実行記録を読んで比べる。読めなくても例外にせず、理由を結果に入れる（PR は作る） */
+/**
+ * 置き場所の過去の実行記録を読んで比べる。読めなくても例外にせず、理由を結果に入れる（PR は作る）。
+ * 開けない・形の違う run.json は、その 1 件だけを飛ばして数える（records.ts の readRunRecords は、開けない 1 件で止まる）。
+ * run.json のないディレクトリ（書く前に止まった実行など）は、読めない記録に数えない
+ */
 export function readTestTimes(current: RunRecord, runsDir: string): TestTimesReport {
   try {
-    const { runs, skipped } = readRunRecords(runsDir);
-    return reportTimes(
-      current,
-      runs.map((loaded) => loaded.run),
-      skipped.filter((s) => s.file === RUN_RECORD_FILE).length,
-    );
+    const past: RunRecord[] = [];
+    let skipped = 0;
+    for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === current.runId) continue;
+      const file = join(runsDir, entry.name, RUN_RECORD_FILE);
+      try {
+        if (lstatSync(file, { throwIfNoEntry: false }) === undefined) continue;
+        const parsed = parseRunRecord(JSON.parse(readFileSync(file, "utf8")));
+        if (parsed.ok && parsed.value.runId === entry.name) past.push(parsed.value);
+        else skipped += 1;
+      } catch {
+        skipped += 1;
+      }
+    }
+    return reportTimes(current, past, skipped);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     return reportTimes(current, [], 0, code ?? "原因が分かりません");
@@ -343,9 +374,11 @@ export function formatTestTimesSection(report: TestTimesReport): string {
   const own =
     tests === null
       ? "未確認（テストの品質の段を動かしていません）"
-      : tests.unverifiedFiles > 0
-        ? `未確認（数え方のないテストのファイルが ${tests.unverifiedFiles} 個。ほかは +${tests.added} / -${tests.removed}）`
-        : `+${tests.added} / -${tests.removed}`;
+      : tests.notCounted !== null
+        ? `未確認（${TESTS_NOT_COUNTED_LABELS[tests.notCounted]}）`
+        : tests.unverifiedFiles > 0
+          ? `未確認（数え方のないテストのファイルが ${tests.unverifiedFiles} 個。ほかは +${tests.added} / -${tests.removed}）`
+          : `+${tests.added} / -${tests.removed}`;
   const lines = [
     "### テストの時間（合否には使いません）",
     "",
@@ -382,7 +415,9 @@ export type TestTimeGroup = {
   readonly projectDir: string;
   readonly stage: TimedStage;
   readonly commands: readonly string[];
-  readonly conditions: RunConditions;
+  /** マシンの番号（1 から。最初の実行の古い順）。ホスト名と CPU の種類は出さず、番号だけで見分ける */
+  readonly machine: number;
+  readonly conditions: Omit<RunConditions, "cpuModel">;
   /** サンドボックスのモードと、効いたか（`enforce/active` など）。使っていなければ off */
   readonly sandbox: string;
   readonly comparison: TimeComparison;
@@ -398,7 +433,7 @@ export type TestTimes = {
   }[];
 };
 
-/** 期間の中の実行（古い順）を、条件ごとに分けて比べる */
+/** 期間の中の実行を、条件ごとに分けて比べる */
 export function groupTimes(runs: readonly RunRecord[]): TestTimes {
   const groups = new Map<string, TimeSample[]>();
   const excluded = new Map<string, number>();
@@ -413,15 +448,26 @@ export function groupTimes(runs: readonly RunRecord[]): TestTimes {
       }
     }
   }
+  const machines = [
+    ...new Set(
+      [...groups.values()]
+        .flat()
+        .sort(byStart)
+        .map((s) => s.machine),
+    ),
+  ];
   return {
     groups: [...groups.values()]
       .map((samples): TestTimeGroup => {
-        const { projectDir, stage, commands, conditions, sandbox } = samples[0] as TimeSample;
+        const { projectDir, stage, commands, conditions, sandbox, machine } =
+          samples[0] as TimeSample;
+        const { cpuModel: _, ...shown } = conditions;
         return {
           projectDir,
           stage,
           commands,
-          conditions,
+          machine: machines.indexOf(machine) + 1,
+          conditions: shown,
           sandbox,
           comparison: compareTimes(samples),
         };
@@ -429,7 +475,8 @@ export function groupTimes(runs: readonly RunRecord[]): TestTimes {
       .sort(
         (a, b) =>
           (a.projectDir < b.projectDir ? -1 : a.projectDir > b.projectDir ? 1 : 0) ||
-          TIMED_STAGES.indexOf(a.stage) - TIMED_STAGES.indexOf(b.stage),
+          TIMED_STAGES.indexOf(a.stage) - TIMED_STAGES.indexOf(b.stage) ||
+          a.machine - b.machine,
       ),
     excluded: TIMED_STAGES.flatMap((stage) =>
       UNUSABLE_REASONS.flatMap((reason) => {
@@ -454,13 +501,14 @@ export function formatTestTimesTable({ groups, excluded }: TestTimes): string[] 
       "|---|---|---|---|---:|---|---|---:|---|---|",
     );
   }
-  for (const { projectDir, stage, commands, conditions: c, sandbox, comparison } of groups) {
+  for (const group of groups) {
+    const { projectDir, stage, commands, machine, conditions: c, sandbox, comparison } = group;
     const edges =
       comparison.status === "insufficient"
         ? "- | -"
         : `${formatEdge(comparison.oldest)} | ${formatEdge(comparison.newest)}`;
     lines.push(
-      `| ${cell(projectDir)} | ${TIMED_STAGE_LABELS[stage]} | ${cell(commands.join(" ／ "))} | ${c.platform} ${c.arch}・${c.cpus} コア・同時に ${c.concurrentIssues} 件・サンドボックス ${sandbox} | ${comparison.runs} | ${edges} | ${formatChange(comparison)} | ${formatTests(comparison)} | ${formatVerdict(comparison)} |`,
+      `| ${cell(projectDir)} | ${TIMED_STAGE_LABELS[stage]} | ${cell(commands.join(" ／ "))} | マシン ${machine}（${c.platform} ${c.arch}・${c.cpus} コア）・同時に ${c.concurrentIssues} 件・サンドボックス ${sandbox} | ${comparison.runs} | ${edges} | ${formatChange(comparison)} | ${formatTests(comparison)} | ${formatVerdict(comparison)} |`,
     );
   }
   if (excluded.length > 0) {
