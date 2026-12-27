@@ -414,7 +414,7 @@ test("OKLOOM_COMPLEXITY_COMMAND はパックの道具の起動のしかただけ
 test("複雑さとミューテーションの道具のどちらにも、サンドボックスを、道具のレジストリを添えて渡す（#372）", async () => {
   const { repo, baseRef, headCommit } = repoWith(
     "sandbox-both",
-    { "src/a.js": SIMPLE, "src/a.test.ts": 'test("a", () => {});\n' },
+    { "src/a.js": SIMPLE, "src/a.test.js": 'test("a", () => {});\n' },
     { "src/a.js": `${SIMPLE}${BRANCHY(1)}`, "src/a.test.js": 'test("b", () => {});\n' },
   );
   const wrapped: string[] = [];

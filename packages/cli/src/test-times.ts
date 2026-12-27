@@ -508,7 +508,7 @@ export function formatTestTimesTable({ groups, excluded }: TestTimes): string[] 
         ? "- | -"
         : `${formatEdge(comparison.oldest)} | ${formatEdge(comparison.newest)}`;
     lines.push(
-      `| ${cell(projectDir)} | ${TIMED_STAGE_LABELS[stage]} | ${cell(commands.join(" ／ "))} | マシン ${machine}（${c.platform} ${c.arch}・${c.cpus} コア）・同時に ${c.concurrentIssues} 件・サンドボックス ${sandbox} | ${comparison.runs} | ${edges} | ${formatChange(comparison)} | ${formatTests(comparison)} | ${formatVerdict(comparison)} |`,
+      `| ${cell(projectDir)} | ${TIMED_STAGE_LABELS[stage]} | ${cell(commands.join(" ／ "))} | マシン ${machine}（${cell(c.platform)} ${cell(c.arch)}・${c.cpus} コア）・同時に ${c.concurrentIssues} 件・サンドボックス ${sandbox} | ${comparison.runs} | ${edges} | ${formatChange(comparison)} | ${formatTests(comparison)} | ${formatVerdict(comparison)} |`,
     );
   }
   if (excluded.length > 0) {
