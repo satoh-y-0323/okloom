@@ -189,6 +189,7 @@ import {
 } from "./login-refresh.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { describedE2eCommands } from "./mobile-platforms.ts";
+import { formatNoticedLine } from "./noticed.ts";
 import { openForge, parseRemoteUrl } from "./open-forge.ts";
 import { type UnsafeCommitMessage, unsafeCommitMessages, unsafeReasons } from "./outgoing.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
@@ -1936,6 +1937,7 @@ async function runIssue(
           ? null
           : { runnerEnv: withoutCredentials(env, config.investigation) },
       stop: { guard: shared.stopGuard, stopped: stopRun },
+      noticed: { okloomVersion: shared.harness.okloomVersion },
       outlet: {
         handOff,
         returnIssue,
@@ -2292,6 +2294,10 @@ export type LoopContext = {
    * ①② の後・評価役の前にランナーが動かす確かめ。config はランナーが組んだ設定。ほかは null か省略
    */
   readonly firstE2e?: LoopFirstE2e | null;
+  /**
+   * 評価役に、気付いたこと（noticed.ts。#474）を頼むなら、記録に残す Okloom の版。`okloom run`・`okloom retry` と採点だけが渡す
+   */
+  readonly noticed?: { readonly okloomVersion: string };
   /** 依存のキャッシュを、終わっても残す（`okloom eval` が採点で使ってから消す。decisions.md「#407」） */
   readonly keepCache?: boolean;
   readonly outlet: Outlet;
@@ -3414,6 +3420,7 @@ async function runAttempts(
           ...(quality?.links?.status === "listed" && quality.links.tests.length > 0
             ? { testLinks: { tests: quality.links.tests, enforce: qualityMode === "enforce" } }
             : {}),
+          ...(context.noticed === undefined ? {} : { noticed: context.noticed }),
           outDir: join(runDir, evaluatorDir),
           env: { ...env, ...bashTimeoutEnv(config, env) },
           runId,
@@ -3438,7 +3445,10 @@ async function runAttempts(
           reason: evaluation.reason,
           durationMs: evaluation.durationMs,
           costUsd: evaluation.costUsd,
+          ...(evaluation.noticed === undefined ? {} : { noticed: evaluation.noticed }),
         };
+        const noticedLine = formatNoticedLine(evaluation.noticed, runId);
+        if (noticedLine !== "") output.stdout(noticedLine);
         if (qualitySummary !== null && evaluation.verdict !== null) {
           const judged = evaluation.verdict.testLinks;
           if (judged.length > 0) {

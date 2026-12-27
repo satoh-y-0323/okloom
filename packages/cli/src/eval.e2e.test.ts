@@ -463,6 +463,10 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   assert.ok(evaluatorCalls.every((c) => (c.env.OKLOOM_EVALUATOR_RUN_ID ?? "") !== ""));
   // criterion の判定には、事例の criterion を完了条件として渡す
   assert.ok(evaluatorCalls.some((c) => c.prompt.includes(CRITERION)));
+  // 気付いたことは、事例を解く評価役にだけ頼む。criterion の判定には頼まない（#474）
+  for (const c of evaluatorCalls) {
+    assert.equal(c.prompt.includes("- noticed: "), !c.prompt.includes(CRITERION));
+  }
   // 設定で固定した effort は作業役にだけ渡り、評価役（criterion の判定も）には渡らない（M5 #165）
   assert.ok(workerCalls.length > 0);
   for (const c of workerCalls) {

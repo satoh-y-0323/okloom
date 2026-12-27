@@ -506,7 +506,7 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 8);
+  assert.equal(m.version, 9);
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },

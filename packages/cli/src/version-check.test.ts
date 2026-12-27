@@ -383,6 +383,7 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["baseline"],
     ["ready"],
     ["metrics", "--json"],
+    ["noticed", "run", "--hit", "1-1"],
     ["dashboard"],
     ["dashboard", "send", "--dry-run"],
     ["failures"],

@@ -15,6 +15,7 @@ import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
 import { missesEntry } from "./misses.ts";
 import { checkNodeVersion } from "./node-version.ts";
+import { noticedCommand } from "./noticed-command.ts";
 import { packCommand } from "./pack.ts";
 import { perfEntry } from "./perf-propose.ts";
 import { pocEntry } from "./poc-run.ts";
@@ -54,6 +55,7 @@ const HELP = `使い方: okloom <コマンド>
   resume         緊急停止を解く
   clean          終わった実行と止まった採点の worktree を片付ける
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
+  noticed        評価役が気付いた、完了条件にない脆弱性とバグを手元の記録から読み、当たっていたかの印を付ける
   dashboard      チームのページ（人を待っているもの・結末・費用・人ごとの手がかり）を HTML 1 枚と JSON に書く。--layer で部署と会社のページ
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
   compare        新旧のハーネス（Okloom の 2 つのコミット）を同じ評価セットで採点して比べる（観察モード）
@@ -145,6 +147,9 @@ export function run(
   }
   if (first === "metrics") {
     return metricsCommand(args.slice(1), output);
+  }
+  if (first === "noticed") {
+    return noticedCommand(args.slice(1), output);
   }
   // 部署と会社の層。チームのページと、チームへの行の送信は、これまでの入口のまま
   if (first === "dashboard" && args[1] === "send" && hasOption(args, "to")) {

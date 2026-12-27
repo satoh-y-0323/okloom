@@ -32,7 +32,7 @@ import {
 } from "./leftover-processes.ts";
 import { outdatedPluginReason } from "./plugin-interface.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { createOutputRedactor, withoutPartialLine } from "./redact.ts";
+import { createOutputRedactor, redactBeforeCut, withoutPartialLine } from "./redact.ts";
 import { writeJsonRecord, writeRecord } from "./safe-write.ts";
 import { type CommandWrapper, quoteArgv, transcriptSaved, type WrappedCommand } from "./sandbox.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
@@ -91,6 +91,11 @@ export type ClaudeOptions = {
   readonly onOutdatedPlugin?: (warning: string) => void;
   /** 実行記録を書くファイル。省略時は書かない */
   readonly recordFile?: string;
+  /**
+   * 記録に残す前に、claude が返した JSON を変える（評価役の気付いたことを、別の記録にだけ残すため。noticed.ts）。失敗の理由の
+   * 文にも、変えた後のものを使う。呼び出し側に返す output は変えない。省略時はそのまま残す
+   */
+  readonly recordOutput?: (raw: unknown) => unknown;
   /** トレース（trace.ts）を書くファイル。省略時はトレースを組み立てない */
   readonly traceFile?: string;
   /**
@@ -164,6 +169,21 @@ export type ClaudeRun =
       readonly trace: Trace | null;
     };
 
+/** 標準出力の行の見取り図。応答とツールの中身は残さず、種類・名前・長さだけにする */
+export type OutputEnd = {
+  /** 行の長さ（文字） */
+  readonly chars: number;
+  /** stream-json の行の type。JSON として読めなければ null */
+  readonly type: string | null;
+  readonly blocks: readonly {
+    readonly type: string;
+    readonly name: string | null;
+    readonly chars: number;
+  }[];
+  /** claude 自身の知らせ（type が system の行）と、JSON ではない行の文。秘密を伏せて切ったもの。ほかは null */
+  readonly text: string | null;
+};
+
 /** 実行記録。1 回の起動につき 1 つ。M2 で予算や監査に広げる前提の最小の形 */
 export type RunRecord = {
   readonly startedAt: string;
@@ -184,6 +204,8 @@ export type RunRecord = {
   readonly reason: string | null;
   /** claude が返した JSON（読み取れたときだけ） */
   readonly output: unknown;
+  /** 結果を返さずに終わったときの、標準出力の最後の行。結果を読めたか、何も出していなければ null */
+  readonly outputEnd: OutputEnd | null;
   /** 標準エラー出力の末尾 */
   readonly stderrTail: string;
   /** claude が終わった後に止めた、残ったプロセス（`cleanupDir` を渡したときだけ。渡さなければ null） */
@@ -390,6 +412,36 @@ function lastLine(text: string): string {
   return lines.at(-1) ?? "";
 }
 
+const looksLikeJson = (line: string): boolean => line.trimStart().startsWith("{");
+
+/** 結果の前に終わったときの最後の行を、中身を残さずに記録の形にする */
+function outputEndOf(line: string): OutputEnd {
+  const text = (): string => clipText(redactBeforeCut(line.trim()), STDOUT_TAIL_CHARS);
+  if (!looksLikeJson(line)) return { chars: line.length, type: null, blocks: [], text: text() };
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    event = null;
+  }
+  const type = isRecord(event) && typeof event.type === "string" ? event.type : null;
+  const message = isRecord(event) ? event.message : undefined;
+  const content = isRecord(message) && Array.isArray(message.content) ? message.content : [];
+  return {
+    chars: line.length,
+    type,
+    blocks: content.filter(isRecord).map((block) => ({
+      type: typeof block.type === "string" ? block.type : "",
+      name: typeof block.name === "string" ? block.name : null,
+      chars: JSON.stringify(block).length,
+    })),
+    text: type === "system" ? text() : null,
+  };
+}
+
+const clipText = (text: string, max: number): string =>
+  text.length > max ? `${text.slice(0, max)}…（以下省略）` : text;
+
 /** `claude --version` を呼ぶ。見つからなければ null */
 function readVersion(
   invocation: Invocation,
@@ -457,6 +509,8 @@ type Exit = {
   readonly resultLine: string | undefined;
   /** 標準出力の末尾（結果を読めなかったときの理由に使う） */
   readonly stdoutTail: string;
+  /** 標準出力の、空でない最後の行。なければ空 */
+  readonly lastOut: string;
   readonly stderr: string;
   readonly timedOut: boolean;
   /** 起動の直後に止めた理由（plugin-interface.ts）。止めていなければ null */
@@ -523,6 +577,8 @@ function execute(
     let skipping = false;
     let stdoutTail = "";
     let stdoutCut = false;
+    /** 空でない最後の行。長すぎて捨てた行は "{" だけ */
+    let lastOut = "";
     let resultLine: string | undefined;
     let stderr = "";
     let jobWarning: string | null = null;
@@ -542,6 +598,7 @@ function execute(
           refusal.abort();
         } else if (typeof reason === "string") options.onOutdatedPlugin?.(reason);
       }
+      if (line.trim() !== "") lastOut = line;
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);
     };
@@ -561,6 +618,7 @@ function execute(
       if (skipping || pending.length > LINE_MAX_CHARS) {
         skipping = true;
         pending = "";
+        lastOut = "{";
       }
     };
     const stdoutText = new StringDecoder("utf8");
@@ -600,6 +658,7 @@ function execute(
         signal: end.signal,
         resultLine,
         stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
+        lastOut: redactOutput(lastOut),
         stderr: redactOutput(stderr),
         timedOut: end.timedOut,
         refused,
@@ -645,7 +704,13 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const finish = (
     fields: Pick<
       RunRecord,
-      "claudeVersion" | "exitCode" | "signal" | "output" | "stderrTail" | "leftoverProcesses"
+      | "claudeVersion"
+      | "exitCode"
+      | "signal"
+      | "output"
+      | "outputEnd"
+      | "stderrTail"
+      | "leftoverProcesses"
     >,
     outcome: RunRecord["outcome"],
     reason: string | null,
@@ -685,6 +750,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
         exitCode: null,
         signal: null,
         output: null,
+        outputEnd: null,
         stderrTail: "",
         leftoverProcesses: null,
       },
@@ -741,11 +807,18 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   wrapped?.finish();
   const trace = writeTrace(options.traceFile, collector);
   const parsed = exit.resultLine === undefined ? undefined : parseOutput(exit.resultLine);
+  const kept =
+    parsed === undefined || options.recordOutput === undefined
+      ? parsed?.raw
+      : options.recordOutput(parsed.raw);
+  /** 失敗の理由に使う、記録に残すのと同じ中身 */
+  const shown = kept === parsed?.raw ? parsed : parseOutput(JSON.stringify(kept));
   const base = {
     claudeVersion: version.version,
     exitCode: exit.exitCode,
     signal: exit.signal,
-    output: parsed?.raw ?? null,
+    output: kept ?? null,
+    outputEnd: parsed !== undefined || exit.lastOut === "" ? null : outputEndOf(exit.lastOut),
     stderrTail: tail(exit.stderr),
     leftoverProcesses,
   };
@@ -770,7 +843,13 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     );
   }
   if (parsed === undefined) {
-    const detail = lastLine(exit.stderr) || lastLine(exit.stdoutTail) || "出力なし";
+    // stream-json の行には応答の中身が入るので、公開される理由には写さない（docs/decisions.md「#474」）
+    const detail =
+      lastLine(exit.stderr) ||
+      (looksLikeJson(exit.lastOut)
+        ? "結果を返す前に出力が終わりました（最後の行の種類は、起動の記録の outputEnd にあります）"
+        : lastLine(exit.stdoutTail)) ||
+      "出力なし";
     if (exit.exitCode !== 0) {
       const status =
         exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
@@ -782,11 +861,13 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   if (isNotLoggedIn(output)) {
     return fail(
       "not_logged_in",
-      `claude にログインしていないか、認証に失敗しました（${output.result || output.apiError}）。${options.loginRefreshed === true ? "サンドボックスの中ではログインの更新を保存できないので、実行の途中で期限が切れたのかもしれません。もう一度動かせば、起動の前に外で更新します。それでも同じなら、" : ""}ターミナルで claude を起動して /login でログインしてください`,
+      `claude にログインしていないか、認証に失敗しました（${shown?.output.result || output.apiError}）。${options.loginRefreshed === true ? "サンドボックスの中ではログインの更新を保存できないので、実行の途中で期限が切れたのかもしれません。もう一度動かせば、起動の前に外で更新します。それでも同じなら、" : ""}ターミナルで claude を起動して /login でログインしてください`,
     );
   }
   if (output.isError || exit.exitCode !== 0) {
-    const detail = [output.result, ...output.errors].filter((text) => text !== "").join(" / ");
+    const detail = [shown?.output.result ?? "", ...(shown?.output.errors ?? [])]
+      .filter((text) => text !== "")
+      .join(" / ");
     return fail(
       "error",
       `claude が失敗を返しました（${output.subtype}、終了コード ${exit.exitCode}）: ${detail || "理由の記載なし"}`,

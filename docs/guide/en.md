@@ -944,6 +944,8 @@ The "テストの時間" (test times) section compares how long the check and E2
 - When the settings have no `tests` (where the unit tests are), or Okloom cannot count tests in the language, the number of tests is shown as "未確認" (not verified)
 - After the time grew for a good reason, the message stays as long as the runs from before are among the last 50
 
+The "評価役が気付いたこと" (what the evaluator noticed) section shows only the number of vulnerabilities and bugs outside the completion criteria that the evaluator noticed while judging. Read the details on your own machine (5.2). However many there are, the verdict, the approval decision, the labels and the auto-merge do not change. The comment that hands an Issue to a person has the same section.
+
 Every title, body and comment Okloom writes to Issues and PRs goes through the same processing:
 
 - Secret values become `[REDACTED]` or `[REDACTED:<environment variable name>]`
@@ -961,6 +963,22 @@ The record of one run is under `okloom/runs/<run ID>/` in the git common directo
 | Gate records | Output of the ① and ② commands |
 | Traces | Summaries of the worker's and evaluator's tool calls and results (secrets masked, no file contents) |
 | Hook records | Operations the hooks stopped |
+| What the evaluator noticed | `evaluator-<n>/noticed.json`: vulnerabilities and bugs outside the completion criteria that the evaluator noticed (secrets masked) |
+
+Read what the evaluator noticed on the machine that ran Okloom. The details are kept out of PRs and comments so that weaknesses nobody has fixed yet do not appear in public.
+
+```sh
+okloom noticed                                     # runs that still have unmarked items
+okloom noticed <run ID>                            # read the details
+okloom noticed <run ID> --hit 1-2 --miss 1-1,1-3   # mark items as right or wrong
+okloom noticed <run ID> --clear 1-2                # remove a mark
+```
+
+- Each item shows its kind (a vulnerability, or a bug outside the completion criteria), the file and line, when it happens and what happens, and whether the evaluator ran something to check it or only read the code
+- These are the evaluator's claims and can be wrong. Check an item before you make it an Issue. Handle a vulnerability in a public repository in a security advisory, not in a public Issue
+- The number is "attempt-item". The last mark wins. Marks are appended to `noticed-marks.jsonl` in the run record, and finished records are not rewritten. `okloom metrics` (5.3) shows the share that was right
+- You can also pass the run ID of a scoring run (`okloom eval`, `okloom compare`), but only to read it. It cannot be marked and is not counted in `okloom metrics`
+- The evaluator is not asked for this in PoCs, scaffolds, first E2E tests and security fixes
 
 Worktrees are created under `~/.okloom` (change it with the environment variable `OKLOOM_HOME`).
 
@@ -977,6 +995,8 @@ okloom metrics --launched-by alice     # only the runs alice started (3.9)
 Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. If there are staging deploys (3.8), it shows how many last stages passed and failed, how many cleanups are still pending and how many were cleaned up by `okloom clean --staging`, and per Issue the identity, cleanup, number of retries and number of attempts that failed at the stage. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
 "テストの時間" (test times) shows how the check and E2E times have changed for each group of runs under the same conditions, compared in the same way as in the PR body (5.1). In the JSON it is `testTimes`. Machines are told apart by number ("マシン 1", "マシン 2"), without their names. Runs with no recorded time, a failed stage or a retried E2E are left out of the comparison, and their number is shown.
+
+"評価役が気付いたこと" (what the evaluator noticed) shows, per kind, the number of items in the records of 5.2 and the share that was right according to your marks. In the JSON it is `noticed`. The share is taken over the marked items. Runs without a record (runs of earlier versions, or runs where the evaluator did not return the field) are counted as "記録なし" (no record), not as zero items. Retried attempts are counted too, so the same problem can be counted more than once. The numbers are split by the version of the request to the evaluator ("観点の版"), because a different request changes how often it is right.
 
 Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
 

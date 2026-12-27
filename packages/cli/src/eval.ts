@@ -1568,6 +1568,8 @@ type EvalContext = {
   readonly runsDir: string;
   readonly stateDir: string;
   readonly keepWorktrees: boolean;
+  /** 動いている Okloom の版 */
+  readonly okloomVersion: string;
   readonly env: NodeJS.ProcessEnv;
   readonly output: Output;
 };
@@ -1796,6 +1798,7 @@ async function runCase(
       incident,
       // ベースで check が落ちていてよい事例は tags で見分ける（decisions.md「#321」）
       keepCache: true,
+      noticed: { okloomVersion: context.okloomVersion },
       baseCheckSkippedBy: evalCase.tags.includes(BASE_FAILING_OK_TAG)
         ? `評価セットの事例のタグ ${BASE_FAILING_OK_TAG}`
         : null,
@@ -2051,6 +2054,7 @@ async function execute(
     runsDir,
     stateDir: repoStateDir(env, repoRoot),
     keepWorktrees: options.keepWorktrees,
+    okloomVersion: harness.okloomVersion,
     env,
     output: progress,
   };

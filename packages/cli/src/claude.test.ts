@@ -307,6 +307,58 @@ test("JSON を返さずに異常終了したら、標準エラーを添えて止
   assert.match(result.record.stderrTail, /panic/);
 });
 
+test("結果の前に終わったら、最後の行の中身を理由に写さず、行の種類だけを記録に残す（#474）", async () => {
+  const assistant = JSON.stringify({
+    type: "assistant",
+    message: {
+      content: [{ type: "tool_use", name: "StructuredOutput", input: { noticed: "目印の中身" } }],
+    },
+  });
+  const system = JSON.stringify({ type: "system", subtype: "api_retry", error: "overloaded" });
+  const cases = [
+    { line: assistant, type: "assistant", text: null, reason: /結果を返す前に出力が終わりました/ },
+    { line: assistant.slice(0, -5), type: null, text: null, reason: /結果を返す前に/ },
+    // 記録の末尾の上限（4000 文字）より長く、途中で切れた行
+    {
+      line: `${assistant.slice(0, -5)} ${"目印の中身 ".repeat(1000)}`,
+      type: null,
+      text: null,
+      reason: /結果を返す前に/,
+    },
+    { line: system, type: "system", text: system, reason: /結果を返す前に/ },
+    {
+      line: "Segmentation fault",
+      type: null,
+      text: "Segmentation fault",
+      reason: /Segmentation fault/,
+    },
+  ];
+  for (const { line, type, text, reason } of cases) {
+    const { run } = setup({ runs: [{ rawStdout: `{"type":"system"}\n${line}`, exitCode: 3 }] });
+    const result = await runClaude(run);
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.kind, "crashed");
+    assert.match(result.reason, reason);
+    assert.equal(result.record.outputEnd?.type, type);
+    assert.equal(result.record.outputEnd?.text, text);
+    assert.doesNotMatch(JSON.stringify(result.record), /目印の中身/);
+  }
+});
+
+test("recordOutput を渡すと、記録と失敗の理由には変えた後の中身を使い、呼び出し側には元の応答を返す（#474）", async () => {
+  const hide = (raw: unknown): unknown => ({ ...(raw as object), result: "除いた" });
+  for (const exitCode of [0, 1]) {
+    const { run, recordFile } = setup({ runs: [{ result: "目印の中身", exitCode }] });
+    const result = await runClaude({ ...run, recordOutput: hide });
+    assert.equal(result.output?.result, "目印の中身");
+    assert.match(readFileSync(recordFile, "utf8"), /除いた/);
+    assert.doesNotMatch(readFileSync(recordFile, "utf8"), /目印の中身/);
+    if (!result.ok) assert.match(result.reason, /除いた/);
+    assert.equal(result.ok, exitCode === 0);
+  }
+});
+
 test("終了コード 0 でも結果の JSON が壊れていれば止まる", async () => {
   const { run } = setup({ runs: [{ rawStdout: "{broken", exitCode: 0 }] });
   const result = await runClaude(run);

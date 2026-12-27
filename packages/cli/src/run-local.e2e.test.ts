@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -124,6 +125,47 @@ const evaluator: FakeRun = {
   costUsd: 0.25,
 };
 
+// 評価役が気付いたこと（#474）。本物と同じく、判定の JSON を最後の応答の文とツールの呼び出しにも入れて返す
+const NOTICED_MARK = "目印-noticed";
+const SECRET = `AKIA${"A2B3".repeat(4)}`;
+const noticing: FakeRun = (() => {
+  const structuredOutput = {
+    ...(evaluator.structuredOutput as object),
+    noticed: [
+      {
+        kind: "vulnerability",
+        file: "app/src/value.txt",
+        line: 1,
+        when: `${NOTICED_MARK} 条件 ${SECRET}`,
+        happens: `${NOTICED_MARK} 結果\u001b[31m`,
+        checked: "read",
+      },
+      {
+        kind: "uncovered_bug",
+        file: "app/src/value.txt",
+        when: `${NOTICED_MARK} 空の値`,
+        happens: `${NOTICED_MARK} 落ちる`,
+        checked: "ran",
+      },
+      { kind: `${NOTICED_MARK} 崩れた種類` },
+    ],
+  };
+  return {
+    ...evaluator,
+    structuredOutput,
+    result: JSON.stringify(structuredOutput),
+    models: ["model-a"],
+    trace: [{ tool: "StructuredOutput", input: structuredOutput }],
+  };
+})();
+
+/** root の下の、text を含むファイル */
+const filesWith = (root: string, text: string): string[] =>
+  readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name))
+    .filter((path) => readFileSync(path, "utf8").includes(text));
+
 let scripts = 0;
 /** 偽の claude の台本で `okloom run --local`（か retry など）を動かす。gh は呼べない場所に向ける */
 function local(runs: FakeRun[], ...args: string[]): CliRun & { readonly script: string } {
@@ -173,7 +215,7 @@ test("お試しモード：inbox の Issue を取り込み、合格したら手�
     "memo.md": "番号のないファイルは取り込まない\n",
   });
   const result = local(
-    [worker("ok", ["Issue #1", '"goal": "value を ok にする"']), evaluator],
+    [worker("ok", ["Issue #1", '"goal": "value を ok にする"']), noticing],
     "run",
     "--local",
   );
@@ -205,6 +247,36 @@ test("お試しモード：inbox の Issue を取り込み、合格したら手�
   assert.match(report, /^# Issue #1 の報告（Okloom のお試しモード）/);
   assert.match(report, new RegExp(`git merge ${branch}`));
   assert.match(report, /Okloom-Verified-By/, "PR の本文（検証の記録）を書く");
+
+  // 評価役が気付いたこと（#474）：公開する文と端末には件数だけ。中身は noticed.json だけにあり、伏せる前の値はどこにもない
+  const recordDir = record?.dir ?? "";
+  assert.match(
+    report,
+    new RegExp(`脆弱性 1 件、完了条件にないバグ 1 件。.+okloom noticed ${record?.run.runId}`),
+  );
+  assert.match(
+    result.stdout,
+    /評価役が気付いたこと（合否には使わない）: 脆弱性 1 件/,
+    result.detail,
+  );
+  assert.ok(!`${result.stdout}${result.stderr}`.includes(NOTICED_MARK), result.detail);
+  const noticedFile = join(recordDir, "evaluator-1", "noticed.json");
+  assert.deepEqual(
+    [join(repo, ".git", "okloom"), outbox, home].flatMap((dir) => filesWith(dir, NOTICED_MARK)),
+    [noticedFile],
+  );
+  assert.deepEqual(
+    [join(repo, ".git", "okloom"), outbox, home].flatMap((dir) => filesWith(dir, SECRET)),
+    [],
+  );
+  assert.deepEqual(record?.run.attempts[0]?.evaluator?.noticed, {
+    file: "evaluator-1/noticed.json",
+    status: "recorded",
+    counts: { vulnerability: 1, uncovered_bug: 1 },
+    skipped: 1,
+    omitted: 0,
+  });
+  assert.deepEqual(JSON.parse(readFileSync(noticedFile, "utf8")).models, ["model-a"]);
 
   // 実行記録の置き場所は、動かした利用者だけが読める（Linux と macOS。#440）
   if (process.platform !== "win32") {
@@ -287,6 +359,54 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
     table.detail,
   );
   assert.equal(table.stderr, "", table.detail);
+
+  // 評価役が気付いたこと（#474）：手元で中身を読み、印を付けると、当たった割合が出る。欄のない応答の実行は 0 件に数えない
+  const noticed = (...args: string[]): CliRun =>
+    runCli(["noticed", ...args], {
+      cwd: join(repo, "app"),
+      env: { ...baseEnv, OKLOOM_HOME: home, OKLOOM_GH: join(workDir, "no-gh-here") },
+    });
+  const { runId } = prRun(1);
+  const waiting = noticed();
+  assert.match(
+    waiting.stdout,
+    new RegExp(`\\| ${runId} \\| #1 \\| .+ \\| 2 \\| 2 \\|`),
+    waiting.detail,
+  );
+  const runJson = join(runsDirOf(repo), runId, "run.json");
+  const before = readFileSync(runJson, "utf8");
+  const marked = noticed(runId, "--hit", "1-1", "--miss", "1-2");
+  assert.equal(marked.status, 0, marked.detail);
+  assert.match(
+    marked.stdout,
+    /1-1 \[脆弱性\] app\/src\/value\.txt:1（読んだだけ）印：当たっていた/,
+    marked.detail,
+  );
+  assert.match(
+    marked.stdout,
+    /1-2 \[完了条件にないバグ\].+（動かして確かめた）印：外れていた/,
+    marked.detail,
+  );
+  assert.match(marked.stdout, /飛ばしたもの 1 件（3 件目: kind が決めた値でない）/, marked.detail);
+  assert.ok(!marked.stdout.includes("\u001b"), "端末を操る文字を出さない");
+  assert.equal(readFileSync(runJson, "utf8"), before, "終わった記録は書き換えない");
+  const wrong = noticed(runId, "--hit", "1-1,1-3");
+  assert.equal(wrong.status, 1, wrong.detail);
+  assert.match(wrong.stderr, /この実行にない番号です: 1-3/, wrong.detail);
+  const counted = metricsJson();
+  assert.deepEqual(
+    counted.metrics.noticed.runs,
+    { recorded: 1, none: 1, unreadable: 0, notEvaluated: 1 },
+    counted.run.detail,
+  );
+  assert.deepEqual(
+    counted.metrics.noticed.groups.map((g) => [g.kind, g.items, g.hitRate]),
+    [
+      ["vulnerability", 1, 1],
+      ["uncovered_bug", 1, 0],
+    ],
+    counted.run.detail,
+  );
 
   // ダッシュボード（#349）も gh を呼ばずに手元の置き場所を読む。URL は手元のパスなので出さない
   const dashboard = runCli(["dashboard"], {

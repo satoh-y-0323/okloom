@@ -29,7 +29,7 @@
  */
 
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
 import { contentMarkOf, judgedPatch, returnToJudged } from "./commit-view.ts";
@@ -49,6 +49,15 @@ import { INCIDENT_FIELDS, type IncidentFieldId, type IncidentFields } from "./in
 import type { IssueSections } from "./issue.ts";
 import type { LeftoverSweep } from "./leftover-processes.ts";
 import { testKeysOf } from "./llm-keys.ts";
+import {
+  NOTICED_SCHEMA,
+  type NoticedSummary,
+  noticedField,
+  noticedStep,
+  recordNoticed,
+  withoutNoticed,
+  withoutNoticedOutput,
+} from "./noticed.ts";
 import {
   type ProblemReport,
   parseReports,
@@ -295,13 +304,15 @@ function testLinksSchema(testIds: readonly string[]): object {
  * 判定の形。①② で記録と違う入力があれば入力ごとの判定（baselineChanges。decisions.md「M3 #103」）を、
  * E2E のテストが変わっていればファイルごとの判定（e2eTestChanges。M4 #88）を、テストの品質の段が作業役のテストを
  * 一覧にしていればテストごとの紐づけ（testLinks。#347 の 4 つ目）を必須にした形。どれもなければ VERDICT_SCHEMA そのもの
+ * 気付いたこと（noticed.ts。#474）を頼むときは、説明だけの noticed を足す。必須にしない
  */
 export function verdictSchema(
   baselineIds: readonly string[],
   e2eTestPaths: readonly string[] = [],
   testIds: readonly string[] = [],
+  noticed = false,
 ): object {
-  if (baselineIds.length === 0 && e2eTestPaths.length === 0 && testIds.length === 0) {
+  if (baselineIds.length === 0 && e2eTestPaths.length === 0 && testIds.length === 0 && !noticed) {
     return VERDICT_SCHEMA;
   }
   return {
@@ -319,6 +330,7 @@ export function verdictSchema(
         ? {}
         : { e2eTestChanges: judgmentsSchema("path", e2eTestPaths) }),
       ...(testIds.length === 0 ? {} : { testLinks: testLinksSchema(testIds) }),
+      ...(noticed ? { noticed: NOTICED_SCHEMA } : {}),
     },
   };
 }
@@ -383,6 +395,10 @@ export type EvaluationResult = {
    * 合否には使わない
    */
   readonly reports: readonly ProblemReport[];
+  /**
+   * 気付いたこと（noticed.ts。#474）の件数。中身は出力先の noticed.json にだけある。合否には使わない。頼まなければ省略
+   */
+  readonly noticed?: NoticedSummary;
   /** 評価役のトレース（trace.ts。出力先の trace.jsonl に書いたもの）。起動しなかったときは null */
   readonly trace: Trace | null;
   /** 評価役が終わった後に止めた、worktree に残ったプロセス（decisions.md「M5 #185」）。起動しなかったときは null */
@@ -443,6 +459,8 @@ export type EvaluateOptions = {
     readonly tests: readonly LinkTest[];
     readonly enforce: boolean;
   };
+  /** 気付いたこと（noticed.ts。#474）を頼むなら、記録に残す Okloom の版。省略すると頼まない */
+  readonly noticed?: { readonly okloomVersion: string };
   /** 時間の上限（ミリ秒）。省略時は DEFAULT_EVALUATOR_TIMEOUT_MS */
   readonly timeoutMs?: number;
   /** 費用の上限（`--max-budget-usd`） */
@@ -994,6 +1012,8 @@ export type EvaluatorPromptInput = {
   readonly reproduction?: Reproduction | null;
   /** 紐づけを判定させる作業役のテスト（#347 の 4 つ目）。なければ省略 */
   readonly testLinks?: EvaluateOptions["testLinks"];
+  /** 気付いたこと（noticed.ts。#474）を頼むか */
+  readonly noticed?: boolean;
   /** 費用と時間の残りを書いた節。省略時は書かない */
   readonly budget?: string;
 };
@@ -1172,6 +1192,8 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
       ? ""
       : `${linkStep}. 下の「作業役のテスト」は、作業役が足した・変えたテストを Okloom が差分から決定論で一覧にしたもの（ID と宣言の行だけ。ID は \`<パス>:<宣言の行>\`）です。1 つずつ本文を Read で読み、そのテストが何を確かめるかを、この Issue の完了条件（kind "criterion"。ref は完了条件の番号）・リポジトリの決まり（kind "rule"。ref は README・CONTRIBUTING・docs などの決まりの出どころ）・直したバグ（kind "bug"。ref はバグの説明か Issue の番号）に紐づけて testLinks に書く。1 つのテストが複数に紐づいてもよい。どれにも紐づかない（何を確かめるのか読み取れない、実装をなぞるだけ、何も確かめていない）なら links を空の配列にし、reason に理由を書く。${linksEnforced ? "紐づかないテストが 1 つでもあれば不合格になり、作業役にやり直させる" : "紐づかないテストは記録するだけで、合否には使わない"}
 `;
+  const noticedNumber = linkStep + (linkTests.length === 0 ? 0 : 1);
+  const noticedText = input.noticed === true ? noticedStep(noticedNumber) : "";
   const e2eList = e2eTests.map((c) => `\`${c.path}\`（${describeE2eTestChange(c)}）`).join("、");
   // 差分から決定論で分かる事実（M4 #136）。完了条件の判定でも、E2E のテストに手を加えたことを前提にさせる
   const changeFacts =
@@ -1198,7 +1220,7 @@ ${
     ? ""
     : `${e2eStep}. 下の「検証ゲートの結果」の「E2E のテストの変更」（${e2eList}）は、E2E のテストの置き場所の中の、作業役が変えたファイルです。1 つずつ差分を読み、Issue の求める仕様の変化に沿った変更かを判定して e2eTestChanges に書く。追加したファイルは、Issue の求める振る舞いを確かめるもので、ほかのテストの動き方（共有の設定・fixture・前準備）を変えたりテストを飛ばしたりしないなら true。書き換え・削除は、Issue の求める仕様の変化に合わせて期待値を直す・事例を足す範囲なら true。Issue から読み取れない期待値の変更、確かめることを減らす変更（アサーションや事例を消す・緩める、skip を足す）、期待値をいまの出力に合わせただけで Issue の求める振る舞いと食い違うものは intended を false にする。1 つでも false なら不合格になる
 `
-}${reproductionText}${linkText}
+}${reproductionText}${linkText}${noticedText}
 ${gateStatusSection(input.gate, baselineIds.length > 0)}${input.testKeysWithheld === true ? TEST_KEYS_NOTE : ""}
 ${input.investigation ?? ""}
 ## 使えるもの
@@ -1216,7 +1238,7 @@ ${input.budget === undefined ? "" : `\n${input.budget}`}
 - criteria: 完了条件 1 つにつき 1 つ。index は下の完了条件の番号、result は "pass" か "fail"、reason は理由、evidence は根拠にしたもの（ファイルのパス、コマンド、証拠のファイル）。pass には evidence を 1 つ以上書く
 - concerns: 上の 2・3・4 で見つけたもの。なければ空の配列
 - summary: 判定のまとめ（数文）
-- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}${baselineIds.length === 0 ? "" : "\n- baselineChanges: 記録と違った入力 1 つにつき 1 つ。id は入力の id、intended は Issue の求める変化なら true、reason は理由"}${e2eTests.length === 0 ? "" : "\n- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ。path はファイルのパス（上の一覧のとおり）、intended は Issue の求める仕様の変化に沿った変更なら true、reason は理由"}${linkTests.length === 0 ? "" : "\n- testLinks: 下の「作業役のテスト」の 1 つにつき 1 つ。test はテストの ID（一覧のとおり）、links は紐づけ先（kind と ref）の配列で、どれにも紐づかなければ空、reason は理由"}
+- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}${baselineIds.length === 0 ? "" : "\n- baselineChanges: 記録と違った入力 1 つにつき 1 つ。id は入力の id、intended は Issue の求める変化なら true、reason は理由"}${e2eTests.length === 0 ? "" : "\n- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ。path はファイルのパス（上の一覧のとおり）、intended は Issue の求める仕様の変化に沿った変更なら true、reason は理由"}${linkTests.length === 0 ? "" : "\n- testLinks: 下の「作業役のテスト」の 1 つにつき 1 つ。test はテストの ID（一覧のとおり）、links は紐づけ先（kind と ref）の配列で、どれにも紐づかなければ空、reason は理由"}${input.noticed === true ? `\n${noticedField(noticedNumber)}` : ""}
 全体の合否は Okloom が ${judgedFields.join(" と ")} から決めます（${passRule}。needs_human があれば、合否にかかわらず人に回します）。
 
 ## 完了条件（判定の単位）
@@ -1488,6 +1510,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     e2eTestChanges: options.gate.e2eTestChanges,
     reproduction: options.gate.reproduction,
     ...(options.testLinks === undefined ? {} : { testLinks: options.testLinks }),
+    noticed: options.noticed !== undefined,
     ...(options.budget === undefined ? {} : { budget: options.budget }),
   });
 
@@ -1503,7 +1526,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     permissionMode: "dontAsk",
     addDirs:
       options.investigation === undefined ? [gateOutDir] : [gateOutDir, options.investigation.dir],
-    jsonSchema: verdictSchema(baselineIds, e2eTestPaths, testIds),
+    jsonSchema: verdictSchema(baselineIds, e2eTestPaths, testIds, options.noticed !== undefined),
     // 作業役がコミットした .claude/settings.json などのプロジェクトの設定（許可・hook）を効かせない
     settingSources: ["user"],
     strictMcpConfig: true,
@@ -1522,7 +1545,23 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ...(options.loginRefreshed === undefined ? {} : { loginRefreshed: options.loginRefreshed }),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
+    ...(options.noticed === undefined ? {} : { recordOutput: withoutNoticedOutput }),
   });
+  const response = run.output?.structuredOutput;
+  // 気付いたことは、ここで記録に移す。下の判定は、この欄を除いた応答だけを見る（docs/decisions.md「#474」）
+  const noticed =
+    options.noticed === undefined
+      ? null
+      : recordNoticed({
+          structuredOutput: response,
+          raw: run.record.output,
+          okloomVersion: options.noticed.okloomVersion,
+          worktree: worktreeDir,
+          outDir,
+          dir: basename(outDir),
+          now: new Date(),
+        });
+  const judgedResponse = noticed === null ? response : withoutNoticed(response);
 
   let changes: string[];
   let restored: RestoredFiles | null = null;
@@ -1562,7 +1601,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
         problems: [],
       };
     }
-    if (run.output.structuredOutput === undefined) {
+    if (judgedResponse === undefined) {
       return {
         status: "invalid_verdict",
         reason: "評価役が決まった形の判定（structured_output）を返しませんでした",
@@ -1571,7 +1610,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
       };
     }
     const validation = validateVerdict(
-      run.output.structuredOutput,
+      judgedResponse,
       criteria.length,
       baselineIds,
       e2eTestPaths,
@@ -1629,7 +1668,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     criteria,
     testLinksEnforced: requireTestLinks,
     claudeFailure: run.ok ? null : run.kind,
-    reports: parseReports(run.output?.structuredOutput, "evaluator"),
+    reports: parseReports(judgedResponse, "evaluator"),
+    ...(noticed === null ? {} : { noticed }),
     trace: run.trace,
     leftoverProcesses: run.record.leftoverProcesses,
     sessionId: run.output?.sessionId ?? null,

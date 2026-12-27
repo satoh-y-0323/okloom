@@ -353,6 +353,39 @@ test("作業役と評価役の Okloom への報告を、PR の本文と人に回
   assert.doesNotMatch(formatPullRequestBody(input), /Okloom への報告/);
 });
 
+test("評価役が気付いたこと（#474）は、PR の本文と人に回すコメントに件数と読み方だけを書き、本文の長さの上限を守る", () => {
+  const noticed = {
+    file: "evaluator-2/noticed.json",
+    status: "recorded" as const,
+    counts: { vulnerability: 1, uncovered_bug: 2 },
+    skipped: 0,
+    omitted: 0,
+  };
+  const line =
+    /脆弱性 1 件、完了条件にないバグ 2 件。[^\n]*`okloom noticed 20261210T000000Z-abcdef`/;
+  const body = formatPullRequestBody({ ...input, evaluation: { ...evaluation, noticed } });
+  assert.match(body, line);
+  assert.doesNotMatch(formatPullRequestBody(input), /気付いたこと/);
+  const long = formatPullRequestBody({
+    ...input,
+    gate: gate(2000),
+    evaluation: { ...evaluation, noticed },
+  });
+  assert.match(long, line);
+  assert.ok(long.length <= PR_BODY_MAX_CHARS);
+  // 最後に評価した回の件数を使う
+  const [first, second] = attempts as [AttemptRecord, AttemptRecord];
+  const evaluated = { ...second, evaluator: { ...second.evaluator, noticed } } as AttemptRecord;
+  const comment = formatHandOffComment({
+    runId: input.runId,
+    branch: "b",
+    attempts: [evaluated, first],
+    headline: "人に回します。",
+    pushed: false,
+  });
+  assert.match(comment, line);
+});
+
 test("人に回すコメントに、各回の落ちた理由と、ラベルの外し方を書く", () => {
   const failed: AttemptRecord = { ...attempts[0], attempt: 2 } as AttemptRecord;
   const input = {

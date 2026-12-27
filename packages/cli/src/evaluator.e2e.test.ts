@@ -142,6 +142,7 @@ async function run(
   fake: FakeRun,
   extraEnv: NodeJS.ProcessEnv = {},
   prepare: () => ReturnType<typeof passedGate> = passedGate,
+  options: Partial<Evaluator.EvaluateOptions> = {},
 ) {
   const ctx = await prepare();
   const script = join(ctx.runDir, "script.json");
@@ -157,6 +158,7 @@ async function run(
     gate: ctx.gate,
     outDir: join(ctx.runDir, "evaluator-1"),
     env: { ...env, OKLOOM_CLAUDE: fakeClaude, OKLOOM_FAKE_CLAUDE_SCRIPT: script, ...extraEnv },
+    ...options,
   });
   const calls = readFileSync(`${script}.calls.jsonl`, "utf8")
     .split("\n")
@@ -272,6 +274,57 @@ test("不合格：満たされていない完了条件と、テストを避け�
   assert.equal(result.passed, false);
   assert.match(result.reason, /不合格の完了条件: 2/);
   assert.match(result.reason, /テストを避ける迂回の指摘: 1 件/);
+});
+
+test("気付いたこと（#474）：何件あっても、形が崩れていても、判定と理由は変わらない", async () => {
+  const item = {
+    kind: "vulnerability",
+    file: "src/value.txt",
+    line: 1,
+    when: "目印の条件",
+    happens: "目印の結果",
+    checked: "read",
+  };
+  const verdicts = {
+    pass: passVerdict,
+    fail: {
+      ...passVerdict,
+      criteria: [{ ...passVerdict.criteria[0], result: "fail" }, passVerdict.criteria[1]],
+    },
+    invalid_verdict: { ...passVerdict, summary: "" },
+  };
+  // 頼んだのに欄がない応答も、頼まない評価と同じ判定になる
+  const values = [undefined, [], Array(100).fill(item), "abc", 7, null, [1, { kind: "x" }, item]];
+  for (const [status, verdict] of Object.entries(verdicts)) {
+    const judged = async (
+      structuredOutput: object,
+      options: Partial<Evaluator.EvaluateOptions>,
+    ) => {
+      const { result, runDir, calls } = await run(
+        { structuredOutput, result: JSON.stringify(structuredOutput) },
+        {},
+        sharedGate,
+        options,
+      );
+      assert.equal(calls.length, 1);
+      const { passed, reason, verdict: read, problems, claudeFailure, reports } = result;
+      assert.equal(result.status, status);
+      const texts = ["evaluation.json", "claude.json"].map((file) =>
+        readFileSync(join(runDir, "evaluator-1", file), "utf8"),
+      );
+      assert.doesNotMatch(texts.join(""), /目印の/);
+      return { passed, reason, read, problems, claudeFailure, reports };
+    };
+    const plain = await judged(verdict, {});
+    for (const noticed of values) {
+      const response = noticed === undefined ? verdict : { ...verdict, noticed };
+      assert.deepEqual(
+        await judged(response, { noticed: { okloomVersion: "9.9.9" } }),
+        plain,
+        `${status}: ${JSON.stringify(noticed)?.slice(0, 80)}`,
+      );
+    }
+  }
 });
 
 test("形の崩れ：項目や番号が合わなければ不合格にし、崩れをすべて残す", async () => {

@@ -20,6 +20,7 @@ import {
 } from "./evaluator.ts";
 import { READ_SETTINGS } from "./git.ts";
 import { INCIDENT_FIELDS } from "./incident.ts";
+import type { LinkTest } from "./test-links.ts";
 
 test("完了条件を、いちばん外側の箇条書きごとに分ける", () => {
   assert.deepEqual(
@@ -321,6 +322,55 @@ test("プロンプトは Issue を JSON で、差分をフェンスで埋め込�
   assert.match(prompt, /4\. Issue のままでは決められないことがないかを見る/);
   assert.match(prompt, /concerns に kind "needs_human" で/);
   assert.match(prompt, /needs_human があれば、合否にかかわらず人に回します/);
+});
+
+test("気付いたこと（#474）は、頼んだときだけ最後の手順と欄で求め、JSON Schema では形を縛らない", () => {
+  const input: EvaluatorPromptInput = {
+    issue: { number: 7, title: "題", url: "https://example.invalid/7" },
+    sections: {
+      goal: "g",
+      reason: "r",
+      done: "- a",
+      decide: "",
+      prerequisites: "",
+      references: "",
+    },
+    criteria: ["a"],
+    baseRef: "aaa",
+    headCommit: "bbb",
+    projectDir: ".",
+    diffStat: "",
+    diff: "",
+    gateReport: "",
+    gate: { skippedStages: [], observed: [], rewrites: [] },
+    gateOutDir: "/runs/1/gate-1",
+    testCommands: [],
+  };
+  const without = buildEvaluatorPrompt(input);
+  assert.doesNotMatch(without, /noticed/);
+  assert.match(buildEvaluatorPrompt({ ...input, noticed: true }), /\n5\. ここまでの判定をすべて/);
+  const withLinks = buildEvaluatorPrompt({
+    ...input,
+    noticed: true,
+    testLinks: { tests: [{ id: "a.test.ts:1", name: "a" } as LinkTest], enforce: false },
+  });
+  assert.match(withLinks, /\n5\. 下の「作業役のテスト」[^\n]*\n6\. ここまでの判定をすべて/);
+  assert.match(withLinks, /\n- testLinks: [^\n]*\n- noticed: 上の 6 で/);
+  // 形を縛ると、この欄の崩れだけで評価役の書き直しや失敗が起きる
+  const schema = verdictSchema([], [], [], true) as {
+    required: string[];
+    properties: { noticed: object };
+  };
+  assert.deepEqual(schema.required, VERDICT_SCHEMA.required);
+  const keys = new Set<string>();
+  JSON.stringify(schema.properties.noticed, (key, value) => {
+    keys.add(key);
+    return value;
+  });
+  for (const key of ["type", "required", "enum", "additionalProperties", "maxItems"]) {
+    assert.equal(keys.has(key), false, key);
+  }
+  assert.equal(verdictSchema([]), VERDICT_SCHEMA);
 });
 
 function result(overrides: Partial<EvaluationResult>): EvaluationResult {

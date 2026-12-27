@@ -116,6 +116,8 @@ export type FakeRun = {
   /** 未ログインなら "no_credential"（本物の claude 2.1.341 が返す値） */
   readonly apiError?: string;
   readonly costUsd?: number;
+  /** 動いたモデル（結果の modelUsage のキー）。省略時は modelUsage を返さない */
+  readonly models?: readonly string[];
   readonly sessionId?: string;
   /** 既定は isError なら 1、そうでなければ 0 */
   readonly exitCode?: number;
@@ -562,6 +564,9 @@ function respond(run: FakeRun, stream: boolean, args: readonly string[]): void {
       duration_ms: run.delayMs ?? 0,
       api_error_status: null,
       ...(run.apiError === undefined ? {} : { api_error: run.apiError }),
+      ...(run.models === undefined
+        ? {}
+        : { modelUsage: Object.fromEntries(run.models.map((model) => [model, {}])) }),
     };
     // 本物と同じく、success では result、それ以外では errors を返す
     const body =

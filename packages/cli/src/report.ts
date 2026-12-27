@@ -22,6 +22,7 @@ import {
 } from "./gate.ts";
 import { formatSeverity } from "./incident.ts";
 import type { LoginRefreshRecord } from "./login-refresh.ts";
+import { formatNoticedSection } from "./noticed.ts";
 import { formatPerfSection, type PerfRecord } from "./perf.ts";
 import { formatReportsSection } from "./problem-report.ts";
 import { verdictLabel } from "./readiness.ts";
@@ -300,6 +301,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     ...baselineUpdateSection(input.baselineUpdate),
   ];
   const tail = [
+    ...withBlank(formatNoticedSection(evaluation?.noticed, input.runId)),
     "",
     "### 各回の結果",
     "",
@@ -372,6 +374,9 @@ export function formatHandOffComment(input: HandOffInput): string {
   ];
   const reports = formatAttemptReports(input.attempts);
   if (reports !== "") lines.push(reports, "");
+  const evaluated = input.attempts.findLast((attempt) => attempt.evaluator !== null);
+  const noticed = formatNoticedSection(evaluated?.evaluator?.noticed, input.runId);
+  if (noticed !== "") lines.push(noticed, "");
   for (const a of input.attempts) {
     if (a.feedback === null) continue;
     lines.push(

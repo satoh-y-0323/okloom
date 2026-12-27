@@ -41,6 +41,7 @@ import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
 import type { LoginRefreshRecord } from "./login-refresh.ts";
 import { MUTATION_STATUSES, type MutationStatus } from "./mutation.ts";
+import { NOTICED_STATUSES, type NoticedSummary } from "./noticed.ts";
 import {
   PERF_SANDBOX,
   type PerfMachine,
@@ -289,6 +290,11 @@ export type AttemptRecord = {
     readonly reason: string;
     readonly durationMs: number;
     readonly costUsd: number | null;
+    /**
+     * 評価役が気付いたこと（noticed.ts。#474）の件数と、中身の記録のファイル。合否には使わない。この項目を足す前の記録と、
+     * 頼んでいない実行にはない
+     */
+    readonly noticed?: NoticedSummary;
   } | null;
   readonly outcome: AttemptOutcome;
   /** 落ちた理由を作業役・人に向けて書いた文章。合格なら null */
@@ -1142,6 +1148,21 @@ function conditionsAt(value: unknown, path: string): RunConditions {
   };
 }
 
+function noticedOf(value: unknown, path: string): NoticedSummary {
+  const n = objectAt(value, path);
+  const counts = objectAt(n.counts, `${path}.counts`);
+  return {
+    file: stringAt(n, "file", path),
+    status: oneOf(n, "status", path, NOTICED_STATUSES),
+    counts: {
+      vulnerability: integerAt(counts, "vulnerability", `${path}.counts`, 0),
+      uncovered_bug: integerAt(counts, "uncovered_bug", `${path}.counts`, 0),
+    },
+    skipped: integerAt(n, "skipped", path, 0),
+    omitted: integerAt(n, "omitted", path, 0),
+  };
+}
+
 function attemptOf(value: unknown, path: string): AttemptRecord {
   const a = objectAt(value, path);
   const w = objectAt(a.worker, `${path}.worker`);
@@ -1159,6 +1180,7 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
             reason: stringAt(e, "reason", ep),
             durationMs: numberAt(e, "durationMs", ep),
             costUsd: nullableNumberAt(e, "costUsd", ep),
+            ...(e.noticed === undefined ? {} : { noticed: noticedOf(e.noticed, `${ep}.noticed`) }),
           };
         })();
   return {

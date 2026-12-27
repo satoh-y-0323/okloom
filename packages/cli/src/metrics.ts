@@ -7,6 +7,7 @@
  * - Okloom の PR のうち、リバートされた割合（自動マージと人のマージに分けても出す）
  * - PR ができてから、マージまたは人の判断（マージ・閉じる）までの時間。判断待ちの PR は、いままでの経過
  * - check と E2E の時間（test-times.ts）。条件の同じ実行の、古い側と新しい側を比べたもの（#466）
+ * - 評価役が気付いたこと（noticed.ts。合否には使わない）の件数と、人が付けた印から出した当たった割合（#474）
  * - 作業役と評価役のトレースの検査（trace-inspection.ts）の結果を、役と観点ごとに試行で数えたもの（M4 #117）
  *
  * 読むもの：実行記録（records.ts の readRunRecords）、PR の経過（置き場所の口の `pullRequestTimeline`）、ベースブランチの履歴
@@ -34,6 +35,14 @@ import { MERGE_UNKNOWN_CAUSE } from "./failure-causes.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
 import { mergeRequestRefOf } from "./gitlab.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
+import {
+  formatNoticedTable,
+  type NoticedMetrics,
+  noticedWithoutRecord,
+  type RunNoticed,
+  readRunNoticed,
+  tallyNoticed,
+} from "./noticed.ts";
 import { openForge } from "./open-forge.ts";
 import {
   RUN_STATUSES,
@@ -54,7 +63,7 @@ import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 8;
+export const METRICS_VERSION = 9;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -122,6 +131,8 @@ export type MetricsInput = {
   readonly now: Date;
   /** 段の途中で止まり、片付けの残っている実行の ID（#468） */
   readonly stoppedStaging?: ReadonlySet<string>;
+  /** 評価役が気付いたことの記録と印を、実行ごとに読んだもの（noticed.ts の readRunNoticed）。キーは実行の ID */
+  readonly noticed?: ReadonlyMap<string, RunNoticed>;
 };
 
 /** 数の要約。件数が 0 なら null */
@@ -297,6 +308,8 @@ export type Metrics = {
   };
   /** check と E2E の時間を、条件の同じ実行どうしで比べたもの（#466。版 8 で足した） */
   readonly testTimes: TestTimes;
+  /** 評価役が気付いたこと（#474。版 9 で足した）の件数と、当たった割合 */
+  readonly noticed: NoticedMetrics;
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
 };
@@ -698,6 +711,9 @@ export function computeMetrics(input: MetricsInput): Metrics {
       cleanedByRetry: perIssue.filter((issue) => issue.staging?.cleanedByRetry === true).length,
     },
     testTimes: groupTimes(runs),
+    noticed: tallyNoticed(
+      runs.map((run) => input.noticed?.get(run.runId) ?? noticedWithoutRecord(run)),
+    ),
     perIssue,
     perPullRequest,
   };
@@ -899,6 +915,8 @@ export function formatMetricsTable(m: Metrics): string {
   }
   const times = formatTestTimesTable(m.testTimes);
   if (times.length > 0) lines.push("", ...times);
+  const noticed = formatNoticedTable(m.noticed);
+  if (noticed.length > 0) lines.push("", ...noticed);
   if (m.perIssue.length > 0) {
     lines.push(
       "",
@@ -924,7 +942,7 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
 実行記録（git の共通ディレクトリの下の okloom/runs/）と置き場所（GitHub・GitLab）から、指標を出す：
 処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
 作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数、依存の脆弱性の対応（Dependabot alert から作った Issue）の
-結末と、何を何から何に上げたか、check と E2E の時間が前の実行より延びているか。
+結末と、何を何から何に上げたか、check と E2E の時間が前の実行より延びているか、評価役が気付いたこと（okloom noticed）の件数と当たった割合。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
 お試しモード（okloom run --local）の手元の PR は、ブランチが残っていれば判断待ち、ベースのブランチに取り込んで
@@ -1153,7 +1171,18 @@ export function metricsCommand(
       )
       .map((run) => run.runId),
   );
-  const metrics = computeMetrics({ runs, pullRequests, commits, period, now, stoppedStaging });
+  const noticed = new Map(
+    runs.map((run) => [run.runId, readRunNoticed(run, join(runsDir, run.runId))]),
+  );
+  const metrics = computeMetrics({
+    runs,
+    pullRequests,
+    commits,
+    period,
+    now,
+    stoppedStaging,
+    noticed,
+  });
   output.stdout(
     values.json === true
       ? `${JSON.stringify(metrics, null, 2)}\n`

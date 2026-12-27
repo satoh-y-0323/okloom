@@ -334,6 +334,8 @@ export function commandAccess(args: readonly string[]): Access {
     case "baseline":
     case "ready":
     case "metrics":
+    // 手元の実行記録を読み、印のファイルに書き足すだけ（#474）
+    case "noticed":
     case "failures":
     // 監査ログは手元のファイルに足すだけで、リポジトリと GitHub は書き換えない（M7 #228）
     case "audit":
