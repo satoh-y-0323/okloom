@@ -937,6 +937,12 @@ The body of a PR Okloom opens shows what was verified (the result of ①, ② an
 - `Okloom-Verified-By`: the verification that passed (`tests`, `e2e`, `evaluator`), or `none`
 - `Okloom-Modes`: the mode of each stage and hook
 
+The "テストの時間" (test times) section compares how long the check and E2E commands from the settings took with past runs under the same conditions (project, commands, machine, number of Issues processed at the same time, sandbox), next to the number of tests added and removed.
+
+- It looks back up to 50 runs and compares the median of the oldest 3 with the median of the newest 3. When the time grew to 1.5 times or more and by 10 seconds or more, it says "前より延びています" (longer than before). With fewer than 6 runs under the same conditions, it says "比べられない" (cannot compare)
+- It is only shown. A longer time does not change the verdict, the approval decision, the labels or the auto-merge. A busy machine is enough to make the time longer, so when it persists, look for tests that verify the same thing
+- After the time grew for a good reason, the message stays as long as the runs from before are among the last 50
+
 Every title, body and comment Okloom writes to Issues and PRs goes through the same processing:
 
 - Secret values become `[REDACTED]` or `[REDACTED:<environment variable name>]`
@@ -968,6 +974,8 @@ okloom metrics --launched-by alice     # only the runs alice started (3.9)
 ```
 
 Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. If there are staging deploys (3.8), it shows how many last stages passed and failed, how many cleanups are still pending and how many were cleaned up by `okloom clean --staging`, and per Issue the identity, cleanup, number of retries and number of attempts that failed at the stage. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+
+"テストの時間" (test times) shows how the check and E2E times have changed for each group of runs under the same conditions, compared in the same way as in the PR body (5.1). In the JSON it is `testTimes`. Runs with no recorded time, a failed stage or a retried E2E are left out of the comparison, and their number is shown.
 
 Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
 
