@@ -233,7 +233,11 @@
       "packages/cli/src/testing/run-e2e-fixture.ts",
       "packages/cli/src/testing/cli-run.ts",
       "packages/cli/src/testing/fake-claude.ts",
-      "packages/cli/src/testing/fake-gh.ts"
+      "packages/cli/src/testing/fake-gh.ts",
+      "packages/cli/src/liveness.ts",
+      "packages/cli/src/forge-writes.ts",
+      "packages/cli/src/windows-powershell.ts",
+      "packages/cli/src/evidence-files.ts"
     ]
   },
   "incident": {
