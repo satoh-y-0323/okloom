@@ -246,11 +246,12 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "install.mjs", "show-token.mjs"],
     issueLabels: ["okloom", "example:read-token"],
   },
-  // check に LLM の鍵が要り、その値を出力してしまうプロジェクト（#460）
+  // setup に読み取り専用のトークン、check に LLM の鍵が要り、その値を出力してしまうプロジェクト（#418・#460）
   "test-key": {
     ...config,
+    setup: ["node install.mjs"],
     check: { commands: ["node show-key.mjs"] },
-    protectedPaths: [...config.protectedPaths, "show-key.mjs"],
+    protectedPaths: [...config.protectedPaths, "install.mjs", "show-key.mjs"],
     issueLabels: ["okloom", "example:test-key"],
   },
   // コマンドの時間の上限（#410）を短くしたプロジェクト。check は値が hang なら終わらない。上限は、遅い実行環境でも
