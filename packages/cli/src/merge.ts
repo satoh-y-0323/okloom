@@ -99,6 +99,7 @@ import {
 import { createLockFile, logWriteErrorOf } from "./safe-write.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
+import { stageTimesOf } from "./test-times.ts";
 import { type AnswerRef, type IssueNow, readIssueNow } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 import { checkedCwd, runGit, WorktreeChangedError } from "./worktree-guard.ts";
@@ -569,6 +570,7 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
     kind: gate.failure?.kind ?? null,
     reason: gate.failure?.reason ?? null,
     durationMs: gate.durationMs,
+    stages: stageTimesOf(gate),
     ...(gate.rewrites.length === 0 ? {} : { rewrites: gate.rewrites }),
     e2eRetry:
       gate.e2eRetry === null
