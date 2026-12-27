@@ -272,6 +272,48 @@ test("古い版・版のない記録・形の崩れた記録は、理由を返�
   }
 });
 
+test("評価役が気付いたことの記録のファイル（noticed.file）は、ランナーが書く形だけを受け付ける（#474）", () => {
+  const record = runRecord("r1");
+  const [first] = record.attempts as [AttemptRecord];
+  const withFile = (file: string) => ({
+    ...record,
+    attempts: [
+      {
+        ...first,
+        evaluator: {
+          dir: "evaluator-1",
+          status: "pass",
+          reason: "",
+          durationMs: 1,
+          costUsd: null,
+          noticed: {
+            file,
+            status: "recorded",
+            counts: { vulnerability: 0, uncovered_bug: 0 },
+            skipped: 0,
+            omitted: 0,
+          },
+        },
+      },
+    ],
+  });
+  assert.ok(parseRunRecord(withFile("evaluator-12/noticed.json")).ok);
+  for (const file of [
+    "evaluator-1/noticed.json\u0000",
+    "evaluator-\u0000/noticed.json",
+    "../r2/evaluator-1/noticed.json",
+    "evaluator-0/noticed.json",
+    "evaluator-1/../../x/noticed.json",
+    "/evaluator-1/noticed.json",
+    "evaluator-1/other.json",
+    "evaluator-1/noticed.json\n",
+  ]) {
+    const parsed = parseRunRecord(withFile(file));
+    assert.ok(!parsed.ok, JSON.stringify(file));
+    assert.match(parsed.reason, /noticed\.file が/);
+  }
+});
+
 test("承認判定（approval）を足す前の版 3 の記録は、approval を null として読む", () => {
   const { approval: _, ...old } = runRecord("r");
   const parsed = parseRunRecord(old);

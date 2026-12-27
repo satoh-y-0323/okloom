@@ -14,6 +14,7 @@ import {
   NOTICED_GUIDE_VERSION,
   NOTICED_MARKS_FILE,
   NOTICED_MAX,
+  NOTICED_SCHEMA,
   type NoticedSummary,
   noticedField,
   noticedStep,
@@ -49,11 +50,20 @@ const item = {
 const NOW = new Date("2026-12-27T00:00:00.000Z");
 
 test("評価役に渡す観点の文を変えたら、観点の版を上げる", () => {
-  // 版ごとの文の SHA-256。文を変えたら NOTICED_GUIDE_VERSION を上げ、新しい版の行を足す（前の版の行は残す）
+  // 版ごとの文（プロンプト・JSON Schema・評価役の定義の noticed の行）の SHA-256。文を変えたら NOTICED_GUIDE_VERSION を上げ、新しい版の行を足す（前の版の行は残す）
   const hashes: Readonly<Record<number, string>> = {
-    1: "888553ddadbf9fcfbe07c9732635cebc9a6ffe89617548e220c4615cdeeec452",
+    1: "dbf0a89f181d32a05870a8cbb71eb94138e2f10c27f55e45388dcb60a68504a6",
   };
-  const text = `${noticedStep(5)}${noticedField(5)}`;
+  // 評価役の定義は、同じ話の行だけを見る
+  const agent = readFileSync(
+    new URL("../../../plugin/agents/evaluator.md", import.meta.url),
+    "utf8",
+  );
+  const lines = agent.split(/\r?\n/).filter((line) => line.includes("noticed"));
+  assert.equal(lines.length, 1);
+  const text = [noticedStep(5), noticedField(5), JSON.stringify(NOTICED_SCHEMA), ...lines].join(
+    "\n",
+  );
   assert.equal(
     createHash("sha256").update(text).digest("hex"),
     hashes[NOTICED_GUIDE_VERSION],
@@ -99,9 +109,14 @@ test("応答の noticed を読む：欄がない・配列でない・0 件を分
   ]);
   const many = read([...Array(NOTICED_MAX + 3).fill(item), ...Array(40).fill(null)]);
   assert.equal(many.items.length, NOTICED_MAX);
-  assert.equal(many.omitted, 3);
-  assert.equal(many.skipped, 40);
-  assert.equal(many.reasons.length, 10);
+  // 上限まで残した後のものは、読まずに数だけ数える
+  assert.equal(many.omitted, 43);
+  assert.equal(many.skipped, 0);
+  const unread = Object.defineProperty({}, "kind", { get: () => assert.fail("読んだ") });
+  assert.equal(read([...Array(NOTICED_MAX).fill(item), unread]).omitted, 1);
+  const broken = read(Array(40).fill(null));
+  assert.equal(broken.skipped, 40);
+  assert.equal(broken.reasons.length, 10);
 });
 
 test("中身は秘密を伏せてから切り、worktree より前のパスを残さない", () => {
@@ -132,18 +147,39 @@ test("判定に渡す応答と起動の記録から、中身を除く", () => {
   assert.deepEqual(withoutNoticed(verdict), { criteria: [], summary: "まとめ" });
   assert.equal(withoutNoticed("x"), "x");
   assert.equal(withoutNoticed(undefined), undefined);
-  const raw = { type: "result", total_cost_usd: 1, structured_output: verdict };
-  for (const result of [JSON.stringify(verdict), `判定です ${JSON.stringify(verdict)}`]) {
-    const text = JSON.stringify(withoutNoticedOutput({ ...raw, result }));
-    assert.doesNotMatch(text, /すべての行が返る|空の名前/);
-    assert.match(text, /まとめ/);
+  const keys = ["criteria", "summary"];
+  const meta = {
+    type: "result",
+    subtype: "success",
+    total_cost_usd: 1,
+    session_id: "0f8fad5b-d9cb-469f-a165-70867728950e",
+    modelUsage: { "claude-x-1[1m]": { inputTokens: 3 } },
+  };
+  // 除いた残りが判定の欄だけなら、判定は残す。応答の文は、形を問わず残さない
+  const kept = withoutNoticedOutput(
+    { ...meta, result: JSON.stringify(verdict), errors: ["空の名前"], structured_output: verdict },
+    keys,
+  ) as Record<string, unknown>;
+  assert.deepEqual(kept.structured_output, { criteria: [], summary: "まとめ" });
+  assert.deepEqual({ ...kept, ...meta }, kept);
+  assert.doesNotMatch(JSON.stringify(kept), /すべての行が返る|空の名前/);
+  const shapes: unknown[] = [
+    { verdict },
+    [verdict],
+    JSON.stringify(verdict),
+    { Noticed: [item] },
+    { criteria: [{ noticed: [item] }], summary: "" },
+    { criteria: [], summary: JSON.stringify(verdict) },
+  ];
+  for (const shape of shapes) {
+    const text = JSON.stringify(
+      withoutNoticedOutput({ ...meta, structured_output: shape, extra: item }, keys),
+    );
+    assert.doesNotMatch(text, /すべての行が返る|空の名前/, JSON.stringify(shape));
     assert.match(text, /total_cost_usd/);
   }
-  // 頼んだのに書かなかった応答と、結果のない応答は変えない
-  const plain = { type: "result", result: "判定しました", structured_output: { summary: "" } };
-  assert.deepEqual(withoutNoticedOutput(plain), plain);
-  assert.deepEqual(withoutNoticedOutput({ type: "result" }), { type: "result" });
-  assert.equal(withoutNoticedOutput(null), null);
+  assert.deepEqual(withoutNoticedOutput({ type: "result" }, keys), { type: "result" });
+  assert.equal(withoutNoticedOutput(null, keys), null);
   assert.deepEqual(modelsOf({ modelUsage: { b: {}, a: {} } }), ["a", "b"]);
   assert.deepEqual(modelsOf(null), []);
 });
@@ -227,7 +263,14 @@ test("指標：記録あり・記録なし・読めない・評価役なしを�
     ["recorded", "recorded", "none", "none", "unreadable", "not_evaluated"],
   );
   const metrics = tallyNoticed(runs);
-  assert.deepEqual(metrics.runs, { recorded: 2, none: 2, unreadable: 1, notEvaluated: 1 });
+  assert.deepEqual(metrics.runs, {
+    recorded: 2,
+    none: 2,
+    unreadable: 1,
+    notEvaluated: 1,
+    partlyUnreadable: 0,
+    marksUnreadable: 0,
+  });
   assert.deepEqual(metrics.groups, [
     {
       guideVersion: 1,
@@ -279,6 +322,18 @@ test("公開する節は、件数と読み方だけ。記録がなければ 0 �
     { ...base, status: "missing", counts: { vulnerability: 0, uncovered_bug: 0 } },
     "run-1",
   );
+  assert.match(text, /最後の評価の件数/);
+  assert.doesNotMatch(text, /ほかに/);
+  assert.match(
+    formatNoticedSection({ ...base, skipped: 1, omitted: 4 }, "run-1"),
+    /ほかに、形が崩れていて飛ばしたもの 1 件、上限を超えて残さなかったもの 4 件。/,
+  );
+  // 最後の評価に記録がなくても、前の試行にあれば読み方を案内する
+  assert.match(
+    formatNoticedSection(undefined, "run-1", true),
+    /前の試行の評価には記録があります。.*`okloom noticed run-1`/,
+  );
+  assert.doesNotMatch(missing, /前の試行/);
   assert.doesNotMatch(missing, /0 件/);
   assert.match(missing, /記録がない/);
   assert.equal(formatNoticedSection(undefined, "run-1"), "");
@@ -320,4 +375,46 @@ test("okloom noticed は、文の中の制御文字・改行・向きを変え�
     assert.match(result.stderr, reason);
   }
   assert.equal(existsSync(join(repo, NOTICED_MARKS_FILE)), false);
+  // 作業役と評価役の中では動かない
+  for (const name of ["OKLOOM_RUN_ID", "OKLOOM_EVALUATOR_RUN_ID"]) {
+    let stderr = "";
+    const output = {
+      stdout: () => assert.fail("出した"),
+      stderr: (text: string) => (stderr += text),
+    };
+    assert.equal(noticedCommand([], output, repo, NOW, { [name]: "r-1" }), 1);
+    assert.match(stderr, /作業役と評価役の中では読めません/);
+  }
+});
+
+test("指標：一部の試行だけ読めない実行は、記録のある実行に数えて別の数でも示し、印の壊れで記録を読めないことにしない", () => {
+  const partly = newDir();
+  const run = runOf(record(partly, 1, { noticed: [item] }), record(partly, 2, { noticed: [item] }));
+  writeFileSync(join(partly, "evaluator-2", NOTICED_FILE), "{");
+  const marked = newDir();
+  const markedRun = runOf(record(marked, 1, { noticed: [item] }));
+  writeFileSync(join(marked, NOTICED_MARKS_FILE), "壊れた行\n");
+  appendNoticedMarks(marked, [{ id: "1-1", mark: "hit" }], NOW);
+  const metrics = tallyNoticed([readRunNoticed(run, partly), readRunNoticed(markedRun, marked)]);
+  assert.deepEqual(metrics.runs, {
+    recorded: 2,
+    none: 0,
+    unreadable: 0,
+    notEvaluated: 0,
+    partlyUnreadable: 1,
+    marksUnreadable: 1,
+  });
+  assert.deepEqual(metrics.groups[0], {
+    guideVersion: NOTICED_GUIDE_VERSION,
+    kind: "vulnerability",
+    items: 2,
+    hit: 1,
+    miss: 0,
+    unmarked: 1,
+    hitRate: 1,
+  });
+  const table = formatNoticedTable(metrics).join("\n");
+  assert.match(table, /この版では読めない 0/);
+  assert.match(table, /記録のある実行のうち 1 は、読めない試行/);
+  assert.match(table, /読めない行がある実行 1/);
 });

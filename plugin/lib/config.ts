@@ -3819,6 +3819,69 @@ export function matchSecurityRecords(
   return null;
 }
 
+/** 評価役が気付いたことの記録に当たったときに返す説明（hook の記録の `secrets` の pattern） */
+export const NOTICED_RECORDS_PATTERN = "okloom/runs・okloom/evals の noticed.json";
+
+/**
+ * パス（絶対パス）が、評価役が気付いたことの記録（`<git の共通ディレクトリ>/okloom/runs/<実行 ID>/evaluator-<n>/noticed.json` と、
+ * 採点の `okloom/evals/<採点 ID>/runs/<実行 ID>/…`。docs/decisions.md「#474」）か、それを含むディレクトリに当たるか。直していない
+ * 弱点の中身なので、公開する文を書く作業役と評価役には読ませない。同じ実行記録のほかのもの（gate-<n>/・investigation/ など）には
+ * 当てない。共通ディレクトリそのものは、scope が tree（Grep のディレクトリ）のときだけ当てる。パスの形の違いとグロブの扱いは
+ * matchSecurityRecords と同じ
+ */
+export function matchNoticedRecords(
+  path: string,
+  commonDir: string,
+  scope: "file" | "tree",
+): string | null {
+  const could = (target: string, name: string): boolean =>
+    secretSegmentMatches(target, name) || /^[*?]+$/.test(target);
+  const isEvaluatorDir = (target: string): boolean =>
+    hasGlob(target)
+      ? Array.from({ length: 20 }, (_, i) => `evaluator-${i + 1}`).some((name) =>
+          could(target, name),
+        )
+      : /^evaluator-\d+$/.test(target);
+  /** 実行記録の置き場所（runs/）から下。空なら置き場所そのもの */
+  const inRuns = (rest: readonly string[]): boolean =>
+    rest.length <= 1 ||
+    (isEvaluatorDir(rest[1] as string) &&
+      (rest.length === 2 || (rest.length === 3 && could(rest[2] as string, "noticed.json"))));
+  const inOkloom = ([area, ...rest]: readonly string[]): boolean => {
+    if (area === undefined) return true;
+    if (could(area, "runs") && inRuns(rest)) return true;
+    if (!could(area, "evals")) return false;
+    return rest.length <= 1 || (could(rest[1] as string, "runs") && inRuns(rest.slice(2)));
+  };
+  let real = commonDir;
+  try {
+    real = realpathSync.native(commonDir);
+  } catch {
+    // まだなければ、渡された形だけで照らす
+  }
+  const targets = expandBraces(path).map(secretSegments);
+  for (const base of new Set([commonDir, real])) {
+    const segments = secretSegments(base);
+    const n = segments.length;
+    for (const target of targets) {
+      const inside =
+        target.length >= n &&
+        segments.every((part, k) => secretSegmentMatches(target[k] as string, part));
+      if (!inside) continue;
+      const [top, ...rest] = target.slice(n);
+      const hit =
+        top === undefined
+          ? scope === "tree"
+          : // `**` は区切りから除かれているので、名指ししたファイルは深さを問わない
+            target.at(-1) === "noticed.json" ||
+            (secretSegmentMatches(top, "okloom") && inOkloom(rest)) ||
+            (/^[*?]+$/.test(top) && rest.length > 0 && inOkloom(rest));
+      if (hit) return NOTICED_RECORDS_PATTERN;
+    }
+  }
+  return null;
+}
+
 /**
  * シェルのコマンドの 1 つの引数から、パスとして読みうる部分を取り出す。引数そのもの、`--opt=値` の値、
  * `-Path:値` や `HEAD:path`・`:path`（git show）の `:` の後、`@<ファイル>`・`=@<ファイル>`・`=<<ファイル>`（curl の -d・-F など。

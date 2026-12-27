@@ -293,3 +293,13 @@ test("Claude Code が打ち切った hook（outcome が cancelled）を、判定
   assert.equal(entry.decision, "cancelled");
   assert.equal(entry.event, "Stop");
 });
+
+test("最後の応答（StructuredOutput）の結果は、失敗しても文を残さず、長さと失敗したかだけを残す（#474）", () => {
+  const collector = new TraceCollector({});
+  collector.addLine(toolUse("t1", "StructuredOutput", { noticed: ["目印の中身"] }));
+  collector.addLine(toolResult("t1", "形が違います: 目印の中身", { isError: true }));
+  const trace = collector.finish();
+  const [entry] = trace.entries as TraceToolEntry[];
+  assert.deepEqual(entry?.result, { isError: true, refusedBy: null, chars: 13, text: null });
+  assert.doesNotMatch(formatTrace(trace), /目印の中身/);
+});

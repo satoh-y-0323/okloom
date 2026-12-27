@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { buildArgs, type ClaudeOptions, parseOutput, runClaude } from "./claude.ts";
 import { outdatedPluginReason } from "./plugin-interface.ts";
 import type { CommandWrapper } from "./sandbox.ts";
-import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
+import type { FakeCall, FakeRun, FakeScript } from "./testing/fake-claude.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 // 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
@@ -332,6 +332,13 @@ test("結果の前に終わったら、最後の行の中身を理由に写さ�
       text: "Segmentation fault",
       reason: /Segmentation fault/,
     },
+    // 種類の欄に文が入っていても写さない
+    {
+      line: JSON.stringify({ type: "目印の中身", subtype: "目印の中身" }),
+      type: null,
+      text: null,
+      reason: /最後の行の種類: 不明/,
+    },
   ];
   for (const { line, type, text, reason } of cases) {
     const { run } = setup({ runs: [{ rawStdout: `{"type":"system"}\n${line}`, exitCode: 3 }] });
@@ -344,19 +351,63 @@ test("結果の前に終わったら、最後の行の中身を理由に写さ�
     assert.equal(result.record.outputEnd?.text, text);
     assert.doesNotMatch(JSON.stringify(result.record), /目印の中身/);
   }
+  // 記録を残さない起動では、記録を案内しない
+  const { run } = setup({ runs: [{ rawStdout: system, exitCode: 3 }] });
+  const { recordFile: _, ...unrecorded } = run;
+  const result = await runClaude(unrecorded);
+  assert.ok(!result.ok);
+  assert.match(result.reason, /最後の行の種類: system\/api_retry）/);
+  assert.doesNotMatch(result.reason, /outputEnd/);
 });
 
-test("recordOutput を渡すと、記録と失敗の理由には変えた後の中身を使い、呼び出し側には元の応答を返す（#474）", async () => {
-  const hide = (raw: unknown): unknown => ({ ...(raw as object), result: "除いた" });
-  for (const exitCode of [0, 1]) {
-    const { run, recordFile } = setup({ runs: [{ result: "目印の中身", exitCode }] });
+test("recordOutput を渡した起動が失敗したら、応答がどんな形でも、理由に文を写さず決まった値だけを書く（#474）", async () => {
+  const hide = (raw: unknown): unknown => ({
+    ...(raw as object),
+    result: "除いた",
+    errors: "除いた",
+  });
+  const secret = "目印の中身";
+  const results = [
+    secret,
+    JSON.stringify({ noticed: [{ when: secret }] }),
+    JSON.stringify({ verdict: { noticed: [{ when: secret }] } }),
+    JSON.stringify([{ when: secret }]),
+    JSON.stringify(JSON.stringify({ noticed: [{ when: secret }] })),
+    JSON.stringify({ Noticed: [{ when: secret }] }),
+  ];
+  const runs: FakeRun[] = [
+    ...results.flatMap((result): FakeRun[] => [
+      { result, exitCode: 1 },
+      { result, subtype: "error_during_execution", errors: [result] },
+    ]),
+    { result: "", structuredOutput: JSON.stringify({ noticed: secret }), exitCode: 1 },
+    { subtype: secret, errors: [] },
+    // 結果の行がない起動の、JSON ではない最後の行
+    { rawStdout: `${secret}\n`, exitCode: 1 },
+    { rawStdout: `${secret}\n`, exitCode: 0 },
+  ];
+  for (const fake of runs) {
+    const { run } = setup({ runs: [fake] });
     const result = await runClaude({ ...run, recordOutput: hide });
-    assert.equal(result.output?.result, "目印の中身");
-    assert.match(readFileSync(recordFile, "utf8"), /除いた/);
-    assert.doesNotMatch(readFileSync(recordFile, "utf8"), /目印の中身/);
-    if (!result.ok) assert.match(result.reason, /除いた/);
-    assert.equal(result.ok, exitCode === 0);
+    const label = JSON.stringify(fake);
+    assert.ok(!result.ok, label);
+    assert.ok(!result.reason.includes(secret), `${label}: ${result.reason}`);
+    assert.match(result.reason, /終了コード|結果の JSON として読み取れません/, label);
   }
+  // 応答に決まった値があれば書く。渡さない起動は、いままでどおり文を書く
+  const failed = { subtype: "error_during_execution", errors: [secret], apiErrorStatus: 429 };
+  const limited = await runClaude({ ...setup({ runs: [failed] }).run, recordOutput: hide });
+  assert.ok(!limited.ok);
+  assert.equal(limited.kind, "error");
+  assert.match(limited.reason, /error_during_execution、終了コード \d+）: 状態コード 429$/);
+  const shown = await runClaude(setup({ runs: [failed] }).run);
+  assert.ok(!shown.ok && shown.reason.includes(secret));
+  // 成功した起動でも、記録には変えた後の中身を残し、呼び出し側には元の応答を返す
+  const { run, recordFile } = setup({ runs: [{ result: secret }] });
+  const ok = await runClaude({ ...run, recordOutput: hide });
+  assert.ok(ok.ok);
+  assert.equal(ok.output.result, secret);
+  assert.doesNotMatch(readFileSync(recordFile, "utf8"), new RegExp(secret));
 });
 
 test("終了コード 0 でも結果の JSON が壊れていれば止まる", async () => {

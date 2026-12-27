@@ -41,8 +41,10 @@ import {
   type Mode,
   matchesGlobSegment,
   matchInvestigationFile,
+  matchNoticedRecords,
   matchSecretPath,
   matchSecurityRecords,
+  NOTICED_RECORDS_PATTERN,
   type OkloomConfig,
   outerStackFiles,
   REPO_PROTECTED_PATHS,
@@ -502,11 +504,13 @@ function findSecretReads(
       }
     }
     if (pattern === null) {
-      // セキュリティ事案の記録（M6 #219・#440）。共通ディレクトリは読む場所があるときだけ git に聞く
+      // セキュリティ事案の記録（M6 #219・#440）と、評価役が気付いたことの記録（#474）。共通ディレクトリは読む場所があるときだけ git に聞く
       commonDir ??= commonDirOf(projectRoot);
       if (commonDir !== "") {
         for (const form of new Set([lexical, realAbsolute(lexical)])) {
-          pattern = matchSecurityRecords(form, commonDir, read.scope, own);
+          pattern =
+            matchSecurityRecords(form, commonDir, read.scope, own) ??
+            matchNoticedRecords(form, commonDir, read.scope);
           if (pattern !== null) break;
         }
       }
@@ -825,11 +829,20 @@ const SECURITY_GUIDANCE =
 /** セキュリティ事案の記録に当たったか（matchSecurityRecords の返す形） */
 const isSecurityHit = (secret: SecretRead): boolean => secret.pattern === SECURITY_RECORDS_PATTERN;
 
+const NOTICED_GUIDANCE =
+  "評価役が気付いたことの記録（git の共通ディレクトリの下の okloom/ の noticed.json）は、直していない弱点の中身なので、作業役も評価役も読めません。人だけが読みます。実行記録のほかのファイルは、そのファイルか、その下のディレクトリを名指しすれば読めます。";
+
+/** 評価役が気付いたことの記録に当たったか（matchNoticedRecords の返す形） */
+const isNoticedHit = (secret: SecretRead): boolean => secret.pattern === NOTICED_RECORDS_PATTERN;
+
 function secretReason(secrets: readonly SecretRead[]): string[] {
   if (secrets.length === 0) return [];
   const investigation = secrets.some(isInvestigationHit);
   const security = secrets.some(isSecurityHit);
-  const plain = secrets.some((s) => !isInvestigationHit(s) && !isSecurityHit(s));
+  const noticed = secrets.some(isNoticedHit);
+  const plain = secrets.some(
+    (s) => !isInvestigationHit(s) && !isSecurityHit(s) && !isNoticedHit(s),
+  );
   return [
     "Okloom：秘密らしいファイルを読もうとしたので止めました。",
     ...secrets.map((s) =>
@@ -837,11 +850,14 @@ function secretReason(secrets: readonly SecretRead[]): string[] {
         ? `- \`${s.path}\`（${s.source}）→ 調査キットの情報源の元のファイル（${s.pattern}）`
         : isSecurityHit(s)
           ? `- \`${s.path}\`（${s.source}）→ セキュリティ事案の記録（${s.pattern}）`
-          : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
+          : isNoticedHit(s)
+            ? `- \`${s.path}\`（${s.source}）→ 評価役が気付いたことの記録`
+            : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
     ),
     "",
     ...(investigation ? [INVESTIGATION_GUIDANCE] : []),
     ...(security ? [SECURITY_GUIDANCE] : []),
+    ...(noticed ? [NOTICED_GUIDANCE] : []),
     ...(plain ? [SECRET_GUIDANCE] : []),
   ];
 }

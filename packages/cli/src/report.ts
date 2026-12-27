@@ -301,7 +301,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     ...baselineUpdateSection(input.baselineUpdate),
   ];
   const tail = [
-    ...withBlank(formatNoticedSection(evaluation?.noticed, input.runId)),
+    ...withBlank(formatNoticedSection(evaluation?.noticed, input.runId, hasNoticed(attempts))),
     "",
     "### 各回の結果",
     "",
@@ -348,6 +348,10 @@ function stageLine(mode: string, passed: boolean, what: string, after: string): 
   return `${what}落ちましたが、observe なので止めませんでした${after}`;
 }
 
+/** 評価役が気付いたこと（noticed.ts）の記録のある試行があるか */
+const hasNoticed = (attempts: readonly AttemptRecord[]): boolean =>
+  attempts.some((attempt) => attempt.evaluator?.noticed?.status === "recorded");
+
 export type HandOffInput = {
   readonly runId: string;
   readonly branch: string;
@@ -375,7 +379,11 @@ export function formatHandOffComment(input: HandOffInput): string {
   const reports = formatAttemptReports(input.attempts);
   if (reports !== "") lines.push(reports, "");
   const evaluated = input.attempts.findLast((attempt) => attempt.evaluator !== null);
-  const noticed = formatNoticedSection(evaluated?.evaluator?.noticed, input.runId);
+  const noticed = formatNoticedSection(
+    evaluated?.evaluator?.noticed,
+    input.runId,
+    hasNoticed(input.attempts),
+  );
   if (noticed !== "") lines.push(noticed, "");
   for (const a of input.attempts) {
     if (a.feedback === null) continue;

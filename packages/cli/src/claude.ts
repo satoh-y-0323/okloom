@@ -92,8 +92,9 @@ export type ClaudeOptions = {
   /** 実行記録を書くファイル。省略時は書かない */
   readonly recordFile?: string;
   /**
-   * 記録に残す前に、claude が返した JSON を変える（評価役の気付いたことを、別の記録にだけ残すため。noticed.ts）。失敗の理由の
-   * 文にも、変えた後のものを使う。呼び出し側に返す output は変えない。省略時はそのまま残す
+   * 記録に残す前に、claude が返した JSON を変える（評価役の気付いたことを、別の記録にだけ残すため。noticed.ts）。渡すと、
+   * 失敗の理由と outputEnd に応答の文を写さず、種類・終了コードなどの決まった値だけにする。呼び出し側に返す output は変えない。
+   * 省略時はそのまま残す
    */
   readonly recordOutput?: (raw: unknown) => unknown;
   /** トレース（trace.ts）を書くファイル。省略時はトレースを組み立てない */
@@ -414,25 +415,42 @@ function lastLine(text: string): string {
 
 const looksLikeJson = (line: string): boolean => line.trimStart().startsWith("{");
 
-/** 結果の前に終わったときの最後の行を、中身を残さずに記録の形にする */
-function outputEndOf(line: string): OutputEnd {
+/** 種類や名前として決まった形の文字だけなら、そのまま返す。ほかは null（応答の文を、種類の欄から写さない） */
+const codeOf = (value: unknown): string | null =>
+  typeof value === "string" && /^[A-Za-z][\w.:-]{0,99}$/.test(value) ? value : null;
+
+/** 最後の行の種類（type と subtype）。読めなければ「不明」 */
+function lineKind(line: string): string {
+  try {
+    const event: unknown = JSON.parse(line);
+    if (!isRecord(event)) return "不明";
+    return [event.type, event.subtype].flatMap((value) => codeOf(value) ?? []).join("/") || "不明";
+  } catch {
+    return "不明";
+  }
+}
+
+/** 結果の前に終わったときの最後の行を、中身を残さずに記録の形にする。hidden なら、JSON ではない行の文も残さない */
+function outputEndOf(line: string, hidden: boolean): OutputEnd {
   const text = (): string => clipText(redactBeforeCut(line.trim()), STDOUT_TAIL_CHARS);
-  if (!looksLikeJson(line)) return { chars: line.length, type: null, blocks: [], text: text() };
+  if (!looksLikeJson(line)) {
+    return { chars: line.length, type: null, blocks: [], text: hidden ? null : text() };
+  }
   let event: unknown;
   try {
     event = JSON.parse(line);
   } catch {
     event = null;
   }
-  const type = isRecord(event) && typeof event.type === "string" ? event.type : null;
+  const type = isRecord(event) ? codeOf(event.type) : null;
   const message = isRecord(event) ? event.message : undefined;
   const content = isRecord(message) && Array.isArray(message.content) ? message.content : [];
   return {
     chars: line.length,
     type,
     blocks: content.filter(isRecord).map((block) => ({
-      type: typeof block.type === "string" ? block.type : "",
-      name: typeof block.name === "string" ? block.name : null,
+      type: codeOf(block.type) ?? "",
+      name: codeOf(block.name),
       chars: JSON.stringify(block).length,
     })),
     text: type === "system" ? text() : null,
@@ -807,18 +825,18 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   wrapped?.finish();
   const trace = writeTrace(options.traceFile, collector);
   const parsed = exit.resultLine === undefined ? undefined : parseOutput(exit.resultLine);
+  const hidden = options.recordOutput !== undefined;
   const kept =
     parsed === undefined || options.recordOutput === undefined
       ? parsed?.raw
       : options.recordOutput(parsed.raw);
-  /** 失敗の理由に使う、記録に残すのと同じ中身 */
-  const shown = kept === parsed?.raw ? parsed : parseOutput(JSON.stringify(kept));
   const base = {
     claudeVersion: version.version,
     exitCode: exit.exitCode,
     signal: exit.signal,
     output: kept ?? null,
-    outputEnd: parsed !== undefined || exit.lastOut === "" ? null : outputEndOf(exit.lastOut),
+    outputEnd:
+      parsed !== undefined || exit.lastOut === "" ? null : outputEndOf(exit.lastOut, hidden),
     stderrTail: tail(exit.stderr),
     leftoverProcesses,
   };
@@ -846,8 +864,8 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     // stream-json の行には応答の中身が入るので、公開される理由には写さない（docs/decisions.md「#474」）
     const detail =
       lastLine(exit.stderr) ||
-      (looksLikeJson(exit.lastOut)
-        ? "結果を返す前に出力が終わりました（最後の行の種類は、起動の記録の outputEnd にあります）"
+      (exit.lastOut !== "" && (hidden || looksLikeJson(exit.lastOut))
+        ? `結果を返す前に出力が終わりました（最後の行の種類: ${lineKind(exit.lastOut)}${options.recordFile === undefined ? "" : "。起動の記録の outputEnd にも残しました"}）`
         : lastLine(exit.stdoutTail)) ||
       "出力なし";
     if (exit.exitCode !== 0) {
@@ -858,19 +876,24 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     return fail("invalid_output", `claude の出力を結果の JSON として読み取れません: ${detail}`);
   }
   const { output } = parsed;
+  /** 応答の文を写さない起動で、代わりに理由に書く決まった値 */
+  const codes = [
+    ...(output.apiError === undefined ? [] : [`API のエラー ${codeOf(output.apiError) ?? "不明"}`]),
+    ...(output.apiErrorStatus === undefined ? [] : [`状態コード ${output.apiErrorStatus}`]),
+  ].join("、");
   if (isNotLoggedIn(output)) {
     return fail(
       "not_logged_in",
-      `claude にログインしていないか、認証に失敗しました（${shown?.output.result || output.apiError}）。${options.loginRefreshed === true ? "サンドボックスの中ではログインの更新を保存できないので、実行の途中で期限が切れたのかもしれません。もう一度動かせば、起動の前に外で更新します。それでも同じなら、" : ""}ターミナルで claude を起動して /login でログインしてください`,
+      `claude にログインしていないか、認証に失敗しました（${hidden ? codes : output.result || output.apiError}）。${options.loginRefreshed === true ? "サンドボックスの中ではログインの更新を保存できないので、実行の途中で期限が切れたのかもしれません。もう一度動かせば、起動の前に外で更新します。それでも同じなら、" : ""}ターミナルで claude を起動して /login でログインしてください`,
     );
   }
   if (output.isError || exit.exitCode !== 0) {
-    const detail = [shown?.output.result ?? "", ...(shown?.output.errors ?? [])]
-      .filter((text) => text !== "")
-      .join(" / ");
+    const detail = hidden
+      ? codes
+      : [output.result, ...output.errors].filter((text) => text !== "").join(" / ");
     return fail(
       "error",
-      `claude が失敗を返しました（${output.subtype}、終了コード ${exit.exitCode}）: ${detail || "理由の記載なし"}`,
+      `claude が失敗を返しました（${hidden ? (codeOf(output.subtype) ?? "不明") : output.subtype}、終了コード ${exit.exitCode}）: ${detail || "理由の記載なし"}`,
     );
   }
   return {

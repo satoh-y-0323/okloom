@@ -73,7 +73,7 @@ export type NoticedSummary = {
   readonly counts: Readonly<Record<NoticedKind, number>>;
   /** 形が崩れていて飛ばした数 */
   readonly skipped: number;
-  /** 件数の上限を超えて残さなかった数 */
+  /** 上限まで残した後にあった数。形は確かめていない */
   readonly omitted: number;
 };
 
@@ -201,12 +201,16 @@ export function parseNoticed(value: unknown, worktree: string): ParsedNoticed {
   let skipped = 0;
   let omitted = 0;
   for (const [i, item] of (list as unknown[]).entries()) {
+    if (items.length >= NOTICED_MAX) {
+      // 残さないものは読まずに数えるだけにする（伏せる処理は、何万件もあると止まって見えるほどかかる）
+      omitted += list.length - i;
+      break;
+    }
     const read = readItem(item, items.length + 1, worktree);
     if (typeof read === "string") {
       skipped += 1;
       if (reasons.length < REASONS_MAX) reasons.push(`${i + 1} 件目: ${read}`);
-    } else if (items.length >= NOTICED_MAX) omitted += 1;
-    else items.push(read);
+    } else items.push(read);
   }
   return { status: "recorded", items, skipped, reasons, omitted };
 }
@@ -221,32 +225,42 @@ export function modelsOf(raw: unknown): string[] {
   return isRecord(raw) && isRecord(raw.modelUsage) ? Object.keys(raw.modelUsage).sort() : [];
 }
 
-/** claude の起動の記録に残す代わりの文 */
-const MOVED = `（${NOTICED_FILE} に、秘密を伏せて残しました）`;
+/** claude の起動の記録に、応答の文の代わりに残す文 */
+const HIDDEN = `（応答の文は残しません。気付いたことは ${NOTICED_FILE} に、秘密を伏せて残します）`;
+
+/** 数・真偽値と、ID・種類・時刻・モデルの名前のような空白のない短い文字だけでできているか（応答の文は入らない） */
+function isPlainData(value: unknown): boolean {
+  if (typeof value === "string") return /^[\w.:@/+[\]-]{0,200}$/.test(value);
+  if (Array.isArray(value)) return value.every(isPlainData);
+  if (isRecord(value)) {
+    return Object.entries(value).every(([key, item]) => isPlainData(key) && isPlainData(item));
+  }
+  return true;
+}
 
 /**
- * claude の結果の JSON から、`noticed` の中身を除く。中身は structured_output のほかに、最後の応答の文（result）にも同じ JSON で入る。
- * JSON として読めない文に欄の名前があれば、文ごと置き換える
+ * claude の結果の JSON を、`noticed` の中身が残らない形にして起動の記録に使う。中身は structured_output のほかに、最後の応答の文
+ * （result）や errors にも、いろいろな形で入りうる。そこで、残してよいと分かるものだけを残す：応答の文が入らない項目
+ * （isPlainData）と、`noticed` を除いた残りが判定の欄だけ（verdictKeys）で、どこにも欄の名前が残らない structured_output
  */
-export function withoutNoticedOutput(raw: unknown): unknown {
-  if (!isRecord(raw)) return raw;
-  const strip = (value: unknown): unknown =>
-    isRecord(value) && Object.hasOwn(value, "noticed") ? { ...value, noticed: MOVED } : value;
-  let { result } = raw;
-  if (typeof result === "string" && result.includes("noticed")) {
-    try {
-      result = JSON.stringify(strip(JSON.parse(result)));
-    } catch {
-      result = MOVED;
-    }
-  }
-  return {
-    ...raw,
-    ...(raw.result === undefined ? {} : { result }),
-    ...(raw.structured_output === undefined
-      ? {}
-      : { structured_output: strip(raw.structured_output) }),
+export function withoutNoticedOutput(raw: unknown, verdictKeys: readonly string[]): unknown {
+  if (!isRecord(raw)) return raw === null ? null : HIDDEN;
+  const verdictOf = (value: unknown): unknown => {
+    const rest = withoutNoticed(value);
+    return isRecord(rest) &&
+      Object.keys(rest).every((key) => verdictKeys.includes(key)) &&
+      !/noticed/i.test(JSON.stringify(rest))
+      ? rest
+      : HIDDEN;
   };
+  return Object.fromEntries(
+    Object.entries(raw).flatMap(([key, value]) => {
+      if (key === "structured_output") return [[key, verdictOf(value)]];
+      if (key === "result" || key === "errors") return [[key, HIDDEN]];
+      if (!isPlainData(key)) return [];
+      return [[key, isPlainData(value) ? value : HIDDEN]];
+    }),
+  );
 }
 
 /**
@@ -445,13 +459,17 @@ export function readNoticedAttempts(run: NoticedRun, runDir: string): NoticedAtt
 }
 
 /**
- * recorded：記録がある（0 件を含む）。none：評価役は動いたが、記録がない（この項目より前の版か、応答に欄がないか崩れていた）。
- * unreadable：記録の一部でも、この版では読めない。not_evaluated：評価役が動いていない
+ * recorded：読めた記録がある（0 件を含む）。none：評価役は動いたが、記録がない（この項目より前の版か、応答に欄がないか崩れていた）。
+ * unreadable：記録はあるが、この版では 1 つも読めない。not_evaluated：評価役が動いていない
  */
 export type NoticedRunState = "recorded" | "none" | "unreadable" | "not_evaluated";
 
 export type RunNoticed = {
   readonly state: NoticedRunState;
+  /** 読めた記録のほかに、読めない試行の記録もある */
+  readonly partlyUnreadable: boolean;
+  /** 読めない印がある。読めた印は使う */
+  readonly marksUnreadable: boolean;
   /** 記録のある評価で使った観点の版（重複なし） */
   readonly guideVersions: readonly number[];
   readonly items: readonly {
@@ -464,7 +482,13 @@ export type RunNoticed = {
 /** 記録を読まずに分かる状態 */
 export function noticedWithoutRecord(run: NoticedRun): RunNoticed {
   const evaluated = run.attempts.some((attempt) => attempt.evaluator !== null);
-  return { state: evaluated ? "none" : "not_evaluated", guideVersions: [], items: [] };
+  return {
+    state: evaluated ? "none" : "not_evaluated",
+    partlyUnreadable: false,
+    marksUnreadable: false,
+    guideVersions: [],
+    items: [],
+  };
 }
 
 /** 指標（okloom metrics）のために、1 回の実行の記録と印を読む */
@@ -474,18 +498,16 @@ export function readRunNoticed(run: NoticedRun, runDir: string): RunNoticed {
     read.ok && read.file.status === "recorded" ? [{ attempt, file: read.file }] : [],
   );
   const { marks, unreadable } = readNoticedMarks(runDir);
-  if (attempts.some(({ read }) => !read.ok) || unreadable > 0) {
-    return { ...noticedOf(files, marks), state: "unreadable" };
+  const broken = attempts.some(({ read }) => !read.ok);
+  const marksUnreadable = unreadable > 0;
+  if (files.length === 0) {
+    const none = { ...noticedWithoutRecord(run), marksUnreadable };
+    return broken ? { ...none, state: "unreadable" } : none;
   }
-  return files.length === 0 ? noticedWithoutRecord(run) : noticedOf(files, marks);
-}
-
-function noticedOf(
-  files: readonly { readonly attempt: number; readonly file: NoticedFile }[],
-  marks: ReadonlyMap<string, Exclude<NoticedMark, "clear">>,
-): RunNoticed {
   return {
     state: "recorded",
+    partlyUnreadable: broken,
+    marksUnreadable,
     guideVersions: [...new Set(files.map(({ file }) => file.guideVersion))].sort((a, b) => a - b),
     items: files.flatMap(({ attempt, file }) =>
       file.items.map((item) => ({
@@ -517,6 +539,10 @@ export type NoticedMetrics = {
     readonly none: number;
     readonly unreadable: number;
     readonly notEvaluated: number;
+    /** recorded のうち、読めない試行の記録もある実行 */
+    readonly partlyUnreadable: number;
+    /** 読めない印がある実行。上のどれかにも数える */
+    readonly marksUnreadable: number;
   };
   /** 観点の版と観点ごと。やり直した試行の分も数える */
   readonly groups: readonly NoticedGroup[];
@@ -533,6 +559,8 @@ export function tallyNoticed(runs: readonly RunNoticed[]): NoticedMetrics {
       none: count("none"),
       unreadable: count("unreadable"),
       notEvaluated: count("not_evaluated"),
+      partlyUnreadable: runs.filter((run) => run.partlyUnreadable).length,
+      marksUnreadable: runs.filter((run) => run.marksUnreadable).length,
     },
     groups: versions.flatMap((guideVersion) =>
       NOTICED_KINDS.map((kind) => {
@@ -560,6 +588,18 @@ export function formatNoticedTable({ runs, groups }: NoticedMetrics): string[] {
     "## 評価役が気付いたこと（合否には使わない）",
     "",
     `記録のある実行 ${runs.recorded}、記録なし ${runs.none}（前の版の実行か、応答に欄がないか崩れていた）、この版では読めない ${runs.unreadable}、評価役が動いていない ${runs.notEvaluated}`,
+    ...(runs.partlyUnreadable === 0
+      ? []
+      : [
+          "",
+          `記録のある実行のうち ${runs.partlyUnreadable} は、読めない試行の記録もあります。下の件数は、読めた試行の分だけです。`,
+        ]),
+    ...(runs.marksUnreadable === 0
+      ? []
+      : [
+          "",
+          `印のファイルに読めない行がある実行 ${runs.marksUnreadable}。読めた印だけを使っています。`,
+        ]),
   ];
   if (groups.length === 0) return lines;
   lines.push(
@@ -587,13 +627,27 @@ export function formatNoticedLine(summary: NoticedSummary | undefined, runId: st
 const countsText = ({ counts }: NoticedSummary): string =>
   NOTICED_KINDS.map((kind) => `${NOTICED_KIND_LABELS[kind]} ${counts[kind]} 件`).join("、");
 
-/** PR の本文と人に回すコメントの節。件数と読み方だけで、中身は受け取らない。頼んでいなければ空文字 */
-export function formatNoticedSection(summary: NoticedSummary | undefined, runId: string): string {
-  if (summary === undefined) return "";
+/**
+ * PR の本文と人に回すコメントの節。件数と読み方だけで、中身は受け取らない。summary は最後の評価のもの、earlier はそれより前の
+ * 試行に記録があるか。どちらもなければ空文字
+ */
+export function formatNoticedSection(
+  summary: NoticedSummary | undefined,
+  runId: string,
+  earlier = false,
+): string {
+  if (summary === undefined && !earlier) return "";
+  const rest =
+    summary === undefined
+      ? []
+      : [
+          ...(summary.skipped === 0 ? [] : [`形が崩れていて飛ばしたもの ${summary.skipped} 件`]),
+          ...(summary.omitted === 0 ? [] : [`上限を超えて残さなかったもの ${summary.omitted} 件`]),
+        ];
   const counts =
-    summary.status === "recorded"
-      ? `${countsText(summary)}。`
-      : "記録がないので、件数はわかりません。";
+    summary?.status === "recorded"
+      ? `最後の評価の件数：${countsText(summary)}。${rest.length === 0 ? "" : `ほかに、${rest.join("、")}。`}`
+      : `最後の評価の記録がないので、件数はわかりません。${earlier ? "前の試行の評価には記録があります。" : ""}`;
   return [
     "### 評価役が気付いたこと",
     "",

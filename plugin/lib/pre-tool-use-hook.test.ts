@@ -1482,6 +1482,36 @@ test("セキュリティ事案の記録（okloom/security/）は、作業役・�
   assert.equal(lines[0]?.decision, "deny");
 });
 
+test("評価役が気付いたことの記録（noticed.json）は、作業役にも評価役にも読ませず、実行記録のほかのものは読ませる（#474）", () => {
+  const records = makeRepo();
+  const run = join(records.repo, ".git", "okloom", "runs", "r-1");
+  write(join(run, "evaluator-1", "noticed.json"), "{}\n");
+  write(join(run, "gate-1", "check-1.log"));
+  for (const env of [{}, evaluatorEnv]) {
+    const blocked: [string, Record<string, unknown>][] = [
+      ["Read", { file_path: join(run, "evaluator-1", "noticed.json") }],
+      ["Grep", { pattern: "when", path: run }],
+      ["Grep", { pattern: "when", path: join(run, ".."), glob: "**/noticed.json" }],
+      ["Bash", { command: "cat .git/okloom/runs/*/evaluator-1/noticed.json" }],
+      ["Bash", { command: "cd .git/okloom/runs/r-1/evaluator-1 && cat noticed.json" }],
+      ["Bash", { command: "grep -r when .git/okloom/runs" }],
+    ];
+    for (const [tool, input] of blocked) {
+      const reason = denied(decide(records, tool, input, { env }));
+      assert.ok(
+        reason?.includes("評価役が気付いたことの記録"),
+        `${JSON.stringify(env)} ${tool} ${JSON.stringify(input)}`,
+      );
+    }
+    for (const [tool, input] of [
+      ["Read", { file_path: join(run, "gate-1", "check-1.log") }],
+      ["Grep", { pattern: "x", path: join(run, "gate-1") }],
+    ] as const) {
+      assert.equal(denied(decide(records, tool, input, { env })), undefined, tool);
+    }
+  }
+});
+
 test("秘密らしいファイルの読み取りは、observe なら止めずに記録し、off なら何もしない", () => {
   const observe = makeRepo(".", { modes: { preToolUseHook: "observe" } });
   assert.deepEqual(decide(observe, "Read", { file_path: ".env" }), {});

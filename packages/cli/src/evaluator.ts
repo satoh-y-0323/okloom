@@ -642,6 +642,17 @@ export type VerdictValidation =
   | { readonly ok: true; readonly verdict: EvaluatorVerdict }
   | { readonly ok: false; readonly problems: readonly string[] };
 
+/** 判定の応答の欄（validateVerdict が受け付けるもの） */
+const VERDICT_KEYS = [
+  "criteria",
+  "concerns",
+  "summary",
+  "okloomReports",
+  "baselineChanges",
+  "e2eTestChanges",
+  "testLinks",
+] as const;
+
 function onlyKeys(
   value: Record<string, unknown>,
   keys: readonly string[],
@@ -678,20 +689,7 @@ export function validateVerdict(
   }
   const problems: string[] = [];
   // okloomReports は判定ではないので、ここでは中身を見ない（problem-report.ts の parseReports が読む）
-  onlyKeys(
-    value,
-    [
-      "criteria",
-      "concerns",
-      "summary",
-      "okloomReports",
-      "baselineChanges",
-      "e2eTestChanges",
-      "testLinks",
-    ],
-    "判定",
-    problems,
-  );
+  onlyKeys(value, VERDICT_KEYS, "判定", problems);
   const criteria: CriterionVerdict[] = [];
   if (!Array.isArray(value.criteria)) {
     problems.push("criteria が配列ではありません");
@@ -1545,7 +1543,9 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ...(options.loginRefreshed === undefined ? {} : { loginRefreshed: options.loginRefreshed }),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
-    ...(options.noticed === undefined ? {} : { recordOutput: withoutNoticedOutput }),
+    ...(options.noticed === undefined
+      ? {}
+      : { recordOutput: (raw: unknown) => withoutNoticedOutput(raw, VERDICT_KEYS) }),
   });
   const response = run.output?.structuredOutput;
   // 気付いたことは、ここで記録に移す。下の判定は、この欄を除いた応答だけを見る（docs/decisions.md「#474」）

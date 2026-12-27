@@ -394,7 +394,9 @@ export class TraceCollector {
     const isError = block.is_error === true;
     const raw = resultText(block.content);
     let text: string | null;
-    if (isError || refusedBy !== null) text = head(this.#redact(raw), MAX_RESULT_TEXT);
+    // 応答の形が違うと、結果に応答の中身が入る（docs/decisions.md「#474」）
+    if (entry.tool === "StructuredOutput") text = null;
+    else if (isError || refusedBy !== null) text = head(this.#redact(raw), MAX_RESULT_TEXT);
     else if (CONTENT_TOOLS.has(entry.tool)) text = null;
     else if (SHELL_TOOLS.has(entry.tool)) text = tail(this.#redact(raw), MAX_RESULT_TEXT);
     else text = head(this.#redact(raw), MAX_OTHER_INPUT);

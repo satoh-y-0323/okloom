@@ -1151,8 +1151,13 @@ function conditionsAt(value: unknown, path: string): RunConditions {
 function noticedOf(value: unknown, path: string): NoticedSummary {
   const n = objectAt(value, path);
   const counts = objectAt(n.counts, `${path}.counts`);
+  const file = stringAt(n, "file", path);
+  // 実行記録の中のパスとして開くので、ランナーが書く形だけを受け付ける
+  if (!/^evaluator-[1-9]\d{0,5}\/noticed\.json$/.test(file)) {
+    throw new ShapeError(`${path}.file が「evaluator-<番号>/noticed.json」の形ではありません`);
+  }
   return {
-    file: stringAt(n, "file", path),
+    file,
     status: oneOf(n, "status", path, NOTICED_STATUSES),
     counts: {
       vulnerability: integerAt(counts, "vulnerability", `${path}.counts`, 0),

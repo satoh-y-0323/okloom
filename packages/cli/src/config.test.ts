@@ -24,8 +24,10 @@ import {
   isTestPath,
   matchesGlobSegment,
   matchInvestigationFile,
+  matchNoticedRecords,
   matchSecretPath,
   matchSecurityRecords,
+  NOTICED_RECORDS_PATTERN,
   parseConfig,
   projectCommandEnv,
   readConfigAtRef,
@@ -1446,6 +1448,55 @@ test("matchSecurityRecords：セキュリティ事案の記録のすべてに当
   assert.ok(!allowed(join(security, id, "r-2", "task.md")));
   assert.ok(!allowed(join(security, id, "r-*", "task.md")));
   assert.ok(!allowed(join(security, id, "r-1", "..", "evidence", "c-1", "app.txt")));
+});
+
+test("matchNoticedRecords：評価役が気付いたことの記録とそれを含むディレクトリに当たり、実行記録のほかのものには当てない（#474）", () => {
+  const root = mkdtempSync(join(tmpdir(), "okloom-noticed-path-"));
+  const common = join(root, "repo", ".git");
+  const okloom = join(common, "okloom");
+  const run = join(okloom, "runs", "r-1");
+  const graded = join(okloom, "evals", "e-1", "runs", "r-1");
+  const hits: [string, "file" | "tree"][] = [
+    ...[run, graded].flatMap((dir): [string, "file" | "tree"][] => [
+      [join(dir, "evaluator-1", "noticed.json"), "file"],
+      [join(dir, "evaluator-1", "noticed.json").toUpperCase(), "file"],
+      [join(dir, "gate-1", "..", "evaluator-12", "noticed.json"), "file"],
+      [join(dir, "evaluator-*", "*.json"), "file"],
+      [join(dir, "evaluator-[23]", "*"), "file"],
+      [join(dir, "*", "n*.json"), "file"],
+      [join(dir, "evaluator-1"), "tree"],
+      [dir, "tree"],
+      [dir, "file"],
+      [join(dir, ".."), "tree"],
+    ]),
+    [join(okloom, "*", "*", "evaluator-1", "noticed.json"), "file"],
+    [join(okloom, "evals", "e-1"), "tree"],
+    [join(okloom, "**", "noticed.json"), "file"],
+    [join(common, "**", "noticed.json"), "file"],
+    [okloom, "file"],
+    [common, "tree"],
+  ];
+  for (const [path, scope] of hits) {
+    assert.equal(matchNoticedRecords(path, common, scope), NOTICED_RECORDS_PATTERN, path);
+  }
+  const misses: [string, "file" | "tree"][] = [
+    [join(run, "run.json"), "file"],
+    [join(run, "gate-1", "check-1.log"), "file"],
+    [join(run, "gate-1", "*"), "file"],
+    [join(run, "gate-1"), "tree"],
+    [join(run, "investigation"), "tree"],
+    [join(run, "evaluator-1", "evaluation.json"), "file"],
+    [join(okloom, "evals", "e-1", "result.json"), "file"],
+    [join(okloom, "worktrees", "w-1", "src"), "tree"],
+    [join(common, "HEAD"), "file"],
+    [common, "file"],
+    [join(root, "repo"), "tree"],
+    [join(root, "repo", "*", "*"), "file"],
+    [join(root, "repo", "src", "noticed.json"), "file"],
+  ];
+  for (const [path, scope] of misses) {
+    assert.equal(matchNoticedRecords(path, common, scope), null, path);
+  }
 });
 
 test("スマホの E2E の OS ごとのコマンド（e2e.platforms）を読む。あれば e2e.commands は書かなくてよい（M7 #235）", () => {

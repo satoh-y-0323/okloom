@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import type { TeamDashboard } from "./dashboard.ts";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
 import type { Metrics } from "./metrics.ts";
+import { noticedCommand } from "./noticed-command.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
 import { STOP_EXIT_CODE } from "./stop.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
@@ -390,13 +391,20 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
   assert.match(marked.stdout, /飛ばしたもの 1 件（3 件目: kind が決めた値でない）/, marked.detail);
   assert.ok(!marked.stdout.includes("\u001b"), "端末を操る文字を出さない");
   assert.equal(readFileSync(runJson, "utf8"), before, "終わった記録は書き換えない");
-  const wrong = noticed(runId, "--hit", "1-1,1-3");
+  const wrong = noticed(runId, "--hit", "1-3", "--hit", "1-1");
   assert.equal(wrong.status, 1, wrong.detail);
   assert.match(wrong.stderr, /この実行にない番号です: 1-3/, wrong.detail);
   const counted = metricsJson();
   assert.deepEqual(
     counted.metrics.noticed.runs,
-    { recorded: 1, none: 1, unreadable: 0, notEvaluated: 1 },
+    {
+      recorded: 1,
+      none: 1,
+      unreadable: 0,
+      notEvaluated: 1,
+      partlyUnreadable: 0,
+      marksUnreadable: 0,
+    },
     counted.run.detail,
   );
   assert.deepEqual(
@@ -407,6 +415,39 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
     ],
     counted.run.detail,
   );
+
+  // 印を書けないときは例外にせず、読めない記録があれば数を知らせる（同じプロセスで動かす）
+  const inProcess = (...args: string[]) => {
+    const out = { stdout: "", stderr: "" };
+    const output = {
+      stdout: (text: string) => {
+        out.stdout += text;
+      },
+      stderr: (text: string) => {
+        out.stderr += text;
+      },
+    };
+    return { code: noticedCommand(args, output, repo, new Date(), {}), ...out };
+  };
+  const marks = join(runsDirOf(repo), runId, "noticed-marks.jsonl");
+  const broken = join(runsDirOf(repo), "broken");
+  const savedMarks = readFileSync(marks);
+  rmSync(marks);
+  mkdirSync(marks);
+  mkdirSync(broken);
+  const unwritable = inProcess(runId, "--hit", "1-1");
+  const listed = inProcess();
+  const unread = inProcess("broken");
+  rmSync(marks, { recursive: true });
+  rmSync(broken, { recursive: true });
+  writeFileSync(marks, savedMarks);
+  assert.equal(unwritable.code, 1);
+  assert.match(unwritable.stderr, /^okloom noticed: 印を書けません: [^\n]+\n$/);
+  assert.equal(listed.code, 0);
+  assert.match(listed.stderr, /記録を読めない実行が 1 件あり/);
+  assert.match(listed.stderr, /印のファイルに読めない行がある実行が 1 件/);
+  assert.equal(unread.code, 1);
+  assert.match(unread.stderr, /実行記録を読めません/);
 
   // ダッシュボード（#349）も gh を呼ばずに手元の置き場所を読む。URL は手元のパスなので出さない
   const dashboard = runCli(["dashboard"], {

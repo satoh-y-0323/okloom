@@ -25,8 +25,9 @@ PR とコメントには件数だけを書くので、中身はこのコマン�
 
 読んで確かめたら、当たっていたか外れていたかの印を付ける。okloom metrics が、当たった割合を観点ごとに出す。
 番号は「試行-何件目」（例: 1-2）で、カンマで区切って並べられる。付け直すと、最後に付けたものが有効になる。
-印は実行記録の noticed-marks.jsonl に書き足し、終わった記録は書き換えない。
+--hit・--miss・--clear は繰り返して渡してもよい。印は実行記録の noticed-marks.jsonl に書き足し、終わった記録は書き換えない。
 採点（okloom eval・okloom compare）の実行 ID も渡せるが、読むだけで、印は付けられない。
+作業役と評価役の中では動かない（中身を、公開する文に書かせないため）。
 
 終了コード: 0 = 出した・付けた、1 = 出せなかった・付けられなかった
 
@@ -73,7 +74,7 @@ function findRun(cwd: string, runId: string): Found | { readonly reason: string 
     const { runs, skipped } = readRunRecords(dir, [runId]);
     const [found] = runs;
     if (found !== undefined) return { run: found.run, dir: found.dir, graded };
-    return { reason: `実行記録を読めません: ${skipped[0]?.reason ?? "不明"}` };
+    return { reason: `実行記録を読めません: ${oneLine(skipped[0]?.reason ?? "不明")}` };
   }
   return {
     reason: "この実行 ID の記録がありません（記録は、Okloom を動かしたマシンにだけあります）",
@@ -162,22 +163,23 @@ export function noticedCommand(
   output: Output,
   cwd: string = process.cwd(),
   now: Date = new Date(),
+  env: NodeJS.ProcessEnv = process.env,
 ): number {
   const fail = (reason: string): number => {
     output.stderr(`okloom noticed: ${reason}\n`);
     return 1;
   };
   let parsed: {
-    values: { hit?: string; miss?: string; clear?: string; json?: boolean; help?: boolean };
+    values: { hit?: string[]; miss?: string[]; clear?: string[]; json?: boolean; help?: boolean };
     positionals: string[];
   };
   try {
     parsed = parseArgs({
       args: [...args],
       options: {
-        hit: { type: "string" },
-        miss: { type: "string" },
-        clear: { type: "string" },
+        hit: { type: "string", multiple: true },
+        miss: { type: "string", multiple: true },
+        clear: { type: "string", multiple: true },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -192,11 +194,14 @@ export function noticedCommand(
     output.stdout(NOTICED_HELP);
     return 0;
   }
+  if ([env.OKLOOM_RUN_ID, env.OKLOOM_EVALUATOR_RUN_ID].some((id) => (id ?? "") !== "")) {
+    return fail(
+      "作業役と評価役の中では読めません。Okloom を動かした人が、自分の端末で動かしてください",
+    );
+  }
   if (positionals.length > 1) return fail(`実行 ID は 1 つだけ渡してください\n\n${NOTICED_HELP}`);
   const entries = (["hit", "miss", "clear"] as const).flatMap((mark: NoticedMark) =>
-    values[mark] === undefined
-      ? []
-      : values[mark].split(",").map((id) => ({ id: id.trim(), mark })),
+    (values[mark] ?? []).flatMap((list) => list.split(",").map((id) => ({ id: id.trim(), mark }))),
   );
   const [runId] = positionals;
 
@@ -208,18 +213,30 @@ export function noticedCommand(
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     }
-    const waiting = readRunRecords(runsDir)
-      .runs.map(({ run, dir }) => {
-        const items = itemsOf(viewOf({ run, dir, graded: false }));
+    const { runs, skipped } = readRunRecords(runsDir);
+    let unreadable = skipped.length;
+    let marksUnreadable = 0;
+    const waiting = runs
+      .map(({ run, dir }) => {
+        const view = viewOf({ run, dir, graded: false });
+        if (view.attempts.some((attempt) => !attempt.readable)) unreadable += 1;
+        if (view.marksUnreadable > 0) marksUnreadable += 1;
+        const items = itemsOf(view);
         return {
           runId: run.runId,
           issue: run.issue.number,
-          startedAt: run.startedAt,
+          startedAt: oneLine(run.startedAt),
           items: items.length,
           unmarked: items.filter((item) => item.mark === null).length,
         };
       })
       .filter((run) => run.unmarked > 0);
+    if (unreadable > 0) {
+      output.stderr(`記録を読めない実行が ${unreadable} 件あり、その分は出していません\n`);
+    }
+    if (marksUnreadable > 0) {
+      output.stderr(`印のファイルに読めない行がある実行が ${marksUnreadable} 件あります\n`);
+    }
     if (values.json === true) output.stdout(`${safeJson(waiting)}\n`);
     else if (waiting.length === 0) output.stdout("印を付けていないものはありません。\n");
     else {
@@ -248,7 +265,13 @@ export function noticedCommand(
     if (new Set(entries.map(({ id }) => id)).size !== entries.length) {
       return fail("同じ番号に 2 つの印は付けられません");
     }
-    appendNoticedMarks(found.dir, entries, now);
+    try {
+      appendNoticedMarks(found.dir, entries, now);
+    } catch (error) {
+      return fail(
+        `印を書けません: ${oneLine(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
   }
   const view = viewOf(found);
   output.stdout(values.json === true ? `${safeJson(view)}\n` : formatView(view, found.graded));
