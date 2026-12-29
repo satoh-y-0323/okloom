@@ -284,6 +284,7 @@ Write an Issue with the three headings below, in Japanese exactly as shown (Oklo
 ```
 
 - The evaluator judges each completion condition. Write "clearing the box shows all rows" rather than "make it easier to use". Each bullet is one condition, and text before the first bullet is judged as one condition too. HTML comments (`<!-- -->`) are not counted as conditions
+- You can add three more headings when needed: 「この Issue の中で決めること」 (choices left to the worker), 「前提」 (what must already be done, and rules for reading the completion conditions) and 「参考」 (background material). Every section you write goes to both the worker and the evaluator. Only the completion conditions are judged one by one. 「前提」 only makes them more precise and cannot cancel them; if the two cannot both hold, the Issue is handed to a person. Put rules that affect the verdict, such as exceptions, scope and the meaning of words, in the completion conditions rather than in 「前提」
 - Decide design questions before writing the Issue. If the evaluator judges that a person must decide something, the Issue is handed to a person
 - Report incidents with the incident Issue form (`.github/ISSUE_TEMPLATE/incident.yml`) that `okloom init --project-layer --run` adds. Okloom asks for missing fields in a comment
 
@@ -341,6 +342,7 @@ Okloom always comments the reason on the Issue or the PR. Read that comment firs
 
 - **Failed verification too often** (`maxFailures` in the settings, default 3): read the last failure reason in the comment. If the Issue is the cause (vague or too large completion conditions), fix the Issue; if the tests or commands are, fix them. Then remove `okloom:needs-human` and run again
 - **Cannot be decided from the Issue**: the evaluator judged that a person must decide something. Add the decision to the Issue and remove the label
+- **The worker reported that the verdict disagrees with the Issue**: after the evaluator failed the change, the worker added no commits and reported that the verdict is wrong. Okloom does not decide which is right and does not pass the change; it hands the Issue to a person without running the evaluator again. Compare the evaluator's reason and the worker's report in the comment, add the correct reading to the completion conditions, then remove the label
 - **A cost or time limit was reached**: see 3.5, then split the Issue or review the limits
 - **The check did not pass on the base commit**: after setup and before starting the worker, Okloom runs the `check` commands from the settings once on the base commit (not the E2E). If one fails, it hands the Issue to a person without starting the worker (cost 0) and comments the failed command, its exit code and where the log is (`base-check/check-<n>.log` in the run record). Make the check pass on the base, then remove the label. If the Issue itself is about fixing a check that fails on the base, have someone with write access add `okloom:base-failing-ok` before removing the label; Okloom then skips the base check and starts the worker (the skip is kept in the run record and the PR body). Trial mode (`--local`) has no such marker and always checks. For an eval case, put `base-failing-ok` in `tags` in `case.json`. With `modes.check` off in the settings it does not check; with observe it records a failure but does not stop
 - **Written or edited by someone without write access**: check the content, and have someone with write access write it as a new Issue
@@ -1176,7 +1178,7 @@ okloom failures --json
 | `budget` | The cost (`budget.cost`) or time (`budget.time`) limit | The size of the Issue and `budget` in the settings (3.5) |
 | `worker` | The worker made no commit or did not finish | How the Issue is written |
 | `gate` | The verification gate failed (`gate.check`, `gate.e2e`, `gate.evidence`, `gate.protected`, `gate.reproduce` and so on) | The gate output in the run record |
-| `evaluator` | The evaluator failed it, judged that a person must decide, or broke its verdict | The evaluator's reason and the Issue's completion conditions |
+| `evaluator` | The evaluator failed it, judged that a person must decide, or broke its verdict, or the worker reported that the verdict disagrees with the Issue | The evaluator's reason and the Issue's completion conditions |
 | `publish` | Stopped after passing, at push or opening the PR | The state and permissions of gh |
 | `merge` | Auto-merge stopped (conflict, CI, timeout, verification after the merge; when that verification could not run, it is `environment`) | The PR comment and CI |
 

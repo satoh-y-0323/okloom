@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readConfigAtRef } from "./config.ts";
 import type * as Gate from "./gate.ts";
 import type * as OutputEncoding from "./output-encoding.ts";
 import type * as Sandbox from "./sandbox.ts";
@@ -29,9 +30,8 @@ const built = join(packageDir, "dist", "gate.js");
 const workDir = mkdtempSync(join(tmpdir(), "okloom-gate-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
-const { runGate, formatGateFeedback, formatGateReport }: typeof Gate = await import(
-  pathToFileURL(built).href
-);
+const { runGate, formatGateFeedback, formatGateReport, isWorktreeCommitted }: typeof Gate =
+  await import(pathToFileURL(built).href);
 const { systemFallbackEncoding }: typeof OutputEncoding = await import(
   pathToFileURL(join(packageDir, "dist", "output-encoding.js")).href
 );
@@ -694,12 +694,22 @@ test("保護されたパスの大文字小文字を変えた書き方と、リ�
 
 test("コミットされていない変更があれば不合格", async () => {
   const { repo, base } = worked("dirty", "ok");
+  // 評価役の判定への異議を受け取る前の確かめも、同じ見分け方を使う（#479）
+  const committed = (): boolean =>
+    isWorktreeCommitted({
+      worktreeDir: repo,
+      projectDir: "app",
+      config: readConfigAtRef({ repoDir: repo, ref: base, projectDir: "app" }),
+      headCommit: git(["rev-parse", "HEAD"], repo).trim(),
+    });
+  assert.equal(committed(), true);
   write(repo, { "app/src/value.txt": "bad-check\n", "app/src/new.txt": "new\n" });
   const result = await gate(repo, base);
 
   assert.equal(result.failure?.stage, "worktree");
   assert.equal(result.failure?.kind, "uncommitted_changes");
   assert.deepEqual(result.failure?.paths, ["app/src/value.txt", "app/src/new.txt"]);
+  assert.equal(committed(), false);
 });
 
 test("証拠の置き場所が .gitignore になくても、そこに残った管理外のファイルは未コミットに数えず、コマンドの前に消す（M3 #105）", async () => {

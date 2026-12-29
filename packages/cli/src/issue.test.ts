@@ -107,6 +107,27 @@ test("プロンプトに Issue のデータ・保護されたパス・検証の�
   assert.match(text, /- okloomReports: okloomReports には、Okloom 自身の問題に気づいたときだけ/);
 });
 
+test("直前の不合格が評価役のときだけ、判定が Issue と食い違うなら変えずに報告する道を示す（#479）", () => {
+  const retry = (stages: readonly ("gate" | "evaluator")[]): string =>
+    buildWorkerPrompt({
+      issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },
+      sections,
+      projectDir: ".",
+      baseCommit: "0123456789abcdef0123456789abcdef01234567",
+      branch: "okloom/issue-7-x",
+      checkCommands: [],
+      e2eCommands: [],
+      evidencePaths: [],
+      protectedPaths: [],
+      previousFailures: stages.map((stage, i) => ({ attempt: i + 1, stage, feedback: "理由" })),
+    });
+  const way =
+    /コミットを増やさずに、okloomReports に target "evaluator" で[^\n]*合格にはなりません/;
+  assert.match(retry(["gate", "evaluator"]), way);
+  assert.doesNotMatch(retry(["evaluator", "gate"]), way);
+  assert.doesNotMatch(retry([]), way);
+});
+
 test("サンドボックスの中では動かないものの注意は、渡したときだけ書く（#407）", () => {
   const input = {
     issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },

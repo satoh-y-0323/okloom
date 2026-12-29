@@ -8,6 +8,7 @@ import type { GateResult } from "./gate.ts";
 import type { AttemptRecord } from "./records.ts";
 import {
   formatAttemptsTable,
+  formatDisputeFeedback,
   formatHandOffComment,
   formatMergedIssueCloseReason,
   formatMergedIssueComment,
@@ -428,6 +429,40 @@ test("評価役が人が決めるべきと判定した回は、その理由と�
   assert.match(comment, /作業役にやり直させずに人に回しました。作業役の変更はマージしていません/);
   assert.match(comment, /手元のブランチ `okloom\/issue-12-r1`/);
   assert.match(comment, /`okloom:needs-human` ラベルを外す/);
+});
+
+test("評価役の判定への異議で人に回したコメントに、評価役の理由と作業役の報告を 1 回ずつ載せる（#479）", () => {
+  const reports = [
+    { role: "worker", target: "evaluator", detail: "前提の 1 行目に例外がある" },
+    { role: "worker", target: "gate", detail: "別の報告" },
+  ] as const;
+  const base = attempts[0] as AttemptRecord;
+  const comment = formatHandOffComment({
+    runId: "r1",
+    branch: "okloom/issue-12-r1",
+    attempts: [
+      { ...base, attempt: 1, outcome: "evaluator_failed", feedback: "例外は Issue にない" },
+      {
+        ...base,
+        attempt: 2,
+        outcome: "evaluator_disputed",
+        reports,
+        feedback: formatDisputeFeedback(reports),
+      },
+    ],
+    headline: "人に回します。",
+    pushed: false,
+  });
+  assert.match(comment, /### 1 回目：不合格（③）[\s\S]*例外は Issue にない/);
+  assert.match(
+    comment,
+    /### 2 回目：人に回す（作業役が、③[^\n]*[\s\S]*- 前提の 1 行目に例外がある/,
+  );
+  assert.equal(comment.split("前提の 1 行目に例外がある").length, 2);
+  // ほかの報告は、いつもの節に載る
+  assert.match(comment, /### Okloom への報告[\s\S]*別の報告/);
+  assert.match(comment, /評価役の理由は上の「1 回目」に、作業役の報告は「2 回目」/);
+  assert.match(comment, /作業役の変更は合格にしておらず、マージしていません/);
 });
 
 test("各回の結果の表に、E2E を同じコミットでやり直したことを書く。#149 より前の記録（e2eRetry がない）はそのまま（M4 #149）", () => {

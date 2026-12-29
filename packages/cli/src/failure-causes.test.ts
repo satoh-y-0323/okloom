@@ -450,6 +450,25 @@ test("評価役：人が決めるべきと判定して人に回した実行は e
   assert.equal(exhausted.cause.id, "evaluator.fail");
 });
 
+test("評価役の判定への異議で人に回した実行は evaluator.disputed にする（#479）", () => {
+  const item = classify(
+    loaded({
+      status: "needs_human",
+      attempts: [
+        attemptOf({
+          outcome: "evaluator_disputed",
+          gate: null,
+          evaluator: null,
+          feedback: "- 前提に例外がある",
+        }),
+      ],
+    }),
+  );
+  assert.equal(item.cause.id, "evaluator.disputed");
+  assert.match(item.cause.detail, /前提に例外がある/);
+  assert.match(causeLabel(item.cause.id), /Issue と食い違う/);
+});
+
 test("自動マージ：衝突・マージ後の不合格は失敗、承認判定で人に回した巡と人が止めたものは失敗に数えない", () => {
   const merge = (
     status: NonNullable<RunRecord["merge"]>["status"],

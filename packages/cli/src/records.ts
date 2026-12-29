@@ -174,6 +174,11 @@ export const ATTEMPT_OUTCOMES = [
    * （#440 で足した値。版は上げない）
    */
   "commit_message_failed",
+  /**
+   * ③ で落ちた次の回に、作業役がコミットを増やさず、評価役の判定が Issue と食い違うと報告した。①②③ を起動せずに
+   * 人に回す（#479 で足した値。版は上げない）
+   */
+  "evaluator_disputed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 

@@ -140,6 +140,7 @@ import {
   type GateOptions,
   type GateResult,
   isJudged,
+  isWorktreeCommitted,
   type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
@@ -207,7 +208,12 @@ import {
   perfWrappers,
 } from "./perf.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
+import {
+  disputesEvaluation,
+  type ProblemReport,
+  parseWorkerOutput,
+  WORKER_OUTPUT_SCHEMA,
+} from "./problem-report.ts";
 import { projectHooksNotice } from "./project-hooks.ts";
 import {
   CACHE_FAILURE_KIND,
@@ -257,6 +263,7 @@ import {
 import { localRemote, originRemote, type RepoRemote } from "./repo-remote.ts";
 import {
   clip,
+  formatDisputeFeedback,
   formatHandOffComment,
   formatMergedIssueCloseReason,
   formatMergedIssueComment,
@@ -3101,6 +3108,34 @@ async function runAttempts(
 
     // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
     assertRefsExpected(worktree, headCommit);
+
+    // ③ の不合格の後に、作業役が何も変えずに、判定が Issue と食い違うと報告したら、同じコミットをもう一度評価させずに
+    // 人に回す。合格にはしない。コミットを増やしたか、コミットしていない変更が残っていれば、いつもどおり検証する（decisions.md「#479」）
+    if (
+      disputesEvaluation({
+        lastFailure: failures.at(-1)?.stage ?? null,
+        committed: headCommit !== headBeforeWorker,
+        reports: workerOutput.reports,
+      }) &&
+      isWorktreeCommitted({ worktreeDir: worktree, projectDir, config, headCommit })
+    ) {
+      addAttempt({
+        attempt,
+        ...timing(),
+        worker,
+        headCommit,
+        gate: null,
+        evaluator: null,
+        outcome: "evaluator_disputed",
+        feedback: formatDisputeFeedback(workerOutput.reports),
+      });
+      output.stdout(
+        `${attempt} 回目：作業役が、評価役の判定は Issue と食い違うと報告し、コミットを増やさなかったので、評価役をもう一度起動しません\n`,
+      );
+      return handOff(
+        "Okloom の評価役が不合格にした後、作業役がコミットを増やさずに、その判定は Issue と食い違うと報告しました。どちらが正しいかを Okloom は決められないので、検証をくり返さずに人に回します。",
+      );
+    }
 
     // コミットのメッセージはそのまま push されるので、置いてはいけないものがあれば作業役に直させる（decisions.md「#440」）
     const { messages, resetTo } = unsafeCommitMessagesAt({
