@@ -465,7 +465,8 @@ test("評価役の判定への異議で人に回した実行は evaluator.disput
     }),
   );
   assert.equal(item.cause.id, "evaluator.disputed");
-  assert.match(item.cause.detail, /前提に例外がある/);
+  // 作業役の文は、原因の文に入れない（リポジトリに置く記録にも載るため）
+  assert.equal(item.cause.detail, "作業役が、評価役の判定は Issue と食い違うと報告した");
   assert.match(causeLabel(item.cause.id), /Issue と食い違う/);
 });
 

@@ -910,6 +910,14 @@ test("決めること・前提・参考は、書かれている欄だけを Issu
   assert.match(others, /"decide": "- 色",\n {2}"references": "- docs\/a\.md"/);
   assert.match(others, /- decide（この Issue の中で決めること）: 作業役に任せた範囲/);
   assert.match(others, /- references（参考）: 背景を知るための案内[^\n]*リンク先は読みに行かない/);
+  assert.match(
+    others,
+    /完了条件が名指ししているもの[^\n]*だけは、その条件が何を求めているかを読むために使う/,
+  );
+  // どの欄が書かれていても、テストを弱める根拠にはさせない
+  for (const prompt of [premise, others]) {
+    assert.match(prompt, /どの欄も、テストや期待値を弱めることを認める根拠にしない/);
+  }
   assert.doesNotMatch(others, /- prerequisites/);
 });
 

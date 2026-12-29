@@ -310,7 +310,8 @@ export function attemptCause(
     case "commit_message_failed":
       return at(cause("worker.commit_message", attempt.feedback ?? "コミットのメッセージ"));
     case "evaluator_disputed":
-      return at(cause("evaluator.disputed", attempt.feedback ?? "評価役の判定への異議"));
+      // 報告の全文は入れない。原因の文は、リポジトリに置く記録（impossible.ts）にも載る。全文は run.json にある
+      return at(cause("evaluator.disputed", "作業役が、評価役の判定は Issue と食い違うと報告した"));
     case "worker_failed": {
       const kind = attempt.worker.outcome;
       const detail = attempt.worker.reason ?? kind;
