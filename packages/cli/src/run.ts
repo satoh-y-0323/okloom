@@ -1819,6 +1819,12 @@ async function runIssue(
                 headline,
                 pushed,
                 noCommits,
+                issueKind:
+                  log.record.incident !== null
+                    ? "incident"
+                    : (log.record.vulnerability ?? null) !== null
+                      ? "deps"
+                      : "task",
               }),
         labels: { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] },
         notice: { runId, kind: "hand-off" },
@@ -2577,6 +2583,8 @@ async function runAttempts(
   /** setup・check・E2E と同じ、設定のコマンド 1 回の上限（decisions.md「#410」） */
   const commandTimeoutMs = config.commandTimeoutSeconds * 1000;
   const failures: PreviousFailure[] = [];
+  /** 評価役 ③ が最後に不合格にした回とコミット（作業役の異議の見分け。#479） */
+  let rejected: { readonly attempt: number; readonly commit: string } | null = null;
   const investigation = context.investigation ?? null;
   const security = context.security === true;
   const poc = context.poc ?? null;
@@ -2863,6 +2871,7 @@ async function runAttempts(
         reproductionTests: reproduction ? reproductionTestPaths(config, e2eJudged) : null,
         reproductionKind: security ? "security" : "incident",
         previousFailures: failures,
+        ...(rejected?.commit === headBeforeWorker ? { rejectedAttempt: rejected.attempt } : {}),
         budget: formatBudgetSection(workerBudget, workerLimits, config.commandTimeoutSeconds),
         stackNotes: context.stackNotes,
         investigation: investigationSection("worker"),
@@ -3109,12 +3118,12 @@ async function runAttempts(
     // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
     assertRefsExpected(worktree, headCommit);
 
-    // ③ の不合格の後に、作業役が何も変えずに、判定が Issue と食い違うと報告したら、同じコミットをもう一度評価させずに
-    // 人に回す。合格にはしない。コミットを増やしたか、コミットしていない変更が残っていれば、いつもどおり検証する（decisions.md「#479」）
+    // ③ が不合格にしたコミットのまま、作業役が、判定は Issue と食い違うと報告したら、同じコミットをもう一度評価させずに
+    // 人に回す。合格にはしない。コミットが違うか、コミットしていない変更が残っていれば、いつもどおり検証する（decisions.md「#479」）
     if (
       disputesEvaluation({
-        lastFailure: failures.at(-1)?.stage ?? null,
-        committed: headCommit !== headBeforeWorker,
+        rejectedCommit: rejected?.commit ?? null,
+        headCommit,
         reports: workerOutput.reports,
       }) &&
       isWorktreeCommitted({ worktreeDir: worktree, projectDir, config, headCommit })
@@ -3130,10 +3139,10 @@ async function runAttempts(
         feedback: formatDisputeFeedback(workerOutput.reports),
       });
       output.stdout(
-        `${attempt} 回目：作業役が、評価役の判定は Issue と食い違うと報告し、コミットを増やさなかったので、評価役をもう一度起動しません\n`,
+        `${attempt} 回目：作業役が、評価役の判定は Issue と食い違うと報告し、コミットは評価役が不合格にしたもののままなので、評価役をもう一度起動しません\n`,
       );
       return handOff(
-        "Okloom の評価役が不合格にした後、作業役がコミットを増やさずに、その判定は Issue と食い違うと報告しました。どちらが正しいかを Okloom は決められないので、検証をくり返さずに人に回します。",
+        "Okloom の評価役が不合格にしたコミットのまま、作業役が、その判定は Issue と食い違うと報告しました。どちらが正しいかを Okloom は決められないので、検証をくり返さずに人に回します。",
       );
     }
 
@@ -3904,6 +3913,7 @@ async function runAttempts(
         );
       }
       failures.push({ attempt, stage: "evaluator", feedback });
+      rejected = { attempt, commit: headCommit };
     }
 
     if (failures.length >= config.maxFailures) {

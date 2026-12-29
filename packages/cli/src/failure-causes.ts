@@ -149,7 +149,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "evaluator.fail": "評価役 ③：完了条件を満たさないと判定した",
   "evaluator.needs_human": "評価役 ③：Issue のままでは決められない（人が決めるべき）と判定した",
   "evaluator.disputed":
-    "評価役 ③：不合格の判定が Issue と食い違うと、作業役がコミットを増やさずに報告した",
+    "評価役 ③：不合格の判定が Issue と食い違うと、作業役がコミットを変えずに報告した",
   "evaluator.invalid_verdict": "評価役 ③：判定の形が崩れた",
   "evaluator.worktree_modified": "評価役 ③：worktree か ①② の出力を変えた",
   "evaluator.claude_failed": "評価役 ③：claude が最後まで動かなかった",

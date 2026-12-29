@@ -139,6 +139,8 @@ export type WorkerPromptInput = {
    * 作業役は前の回の会話を引き継がず、worktree のコミットとこの理由から続ける
    */
   readonly previousFailures?: readonly PreviousFailure[];
+  /** いまのコミットが、評価役 ③ が最後に不合格にしたものなら、その回（#479） */
+  readonly rejectedAttempt?: number;
   /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。省略時は書かない */
   readonly budget?: string;
   /**
@@ -284,18 +286,22 @@ const STAGE_LABELS: Readonly<Record<PreviousFailure["stage"], string>> = {
   commitMessage: "コミットのメッセージ",
 };
 
-function retrySection(baseCommit: string, failures: readonly PreviousFailure[]): string {
+function retrySection(
+  baseCommit: string,
+  failures: readonly PreviousFailure[],
+  rejectedAttempt: number | undefined,
+): string {
   const attempt = (failures.at(-1)?.attempt ?? 0) + 1;
   const data = failures.map((f) => ({
     attempt: f.attempt,
     check: STAGE_LABELS[f.stage],
     feedback: f.feedback,
   }));
-  // 直前が評価役の不合格のときだけ、直さずに人に回す道を示す（decisions.md「#479」）
+  // いまのコミットが評価役の不合格にしたもののときだけ、直さずに人に回す道を示す（decisions.md「#479」）
   const dispute =
-    failures.at(-1)?.stage === "evaluator"
+    rejectedAttempt !== undefined
       ? `
-直前の不合格は、評価役の判定です。指摘が正しければ直してください。指摘が Issue のデータに書いてあることと食い違い、指摘のとおりに直すと Issue に反するときは、コミットを増やさずに、okloomReports に target "evaluator" で、判定のどこが Issue のどの欄のどの文と食い違うかを書いて終えてください。Okloom は検証をくり返さずに、評価役の理由とあなたの報告を並べて人に回します（報告しても合格にはなりません）。直すのが難しいことや、直し方に迷うことは、食い違いではありません。
+いまのコミットは、${rejectedAttempt} 回目の検証で評価役が不合格にしたものです。指摘が正しければ直してください。指摘が Issue のデータに書いてあることと食い違い、指摘のとおりに直すと Issue に反するときは、コミットを増やさず、コミットしていない変更も残さずに、okloomReports に target "evaluator" で、判定のどこが Issue のどの欄のどの文と食い違うかを書いて終えてください。Okloom は検証をくり返さずに、評価役の理由とあなたの報告を並べて人に回します（報告しても合格にはなりません）。直すのが難しいことや、直し方に迷うことは、食い違いではありません。
 `
       : "";
   return `
@@ -368,7 +374,7 @@ ${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? [])
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${input.poc === undefined ? "" : `\n${input.poc}\n`}${input.scaffold === undefined ? "" : `\n${input.scaffold}\n`}${input.firstE2e === undefined ? "" : `\n${input.firstE2e}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
+${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${input.poc === undefined ? "" : `\n${input.poc}\n`}${input.scaffold === undefined ? "" : `\n${input.scaffold}\n`}${input.firstE2e === undefined ? "" : `\n${input.firstE2e}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures, input.rejectedAttempt)}${input.budget === undefined ? "" : `\n${input.budget}`}
 最後の応答は、決まった形の JSON で返してください。
 - summary: 何を変えたかと、完了条件をどう確かめたか（短く）
 - okloomReports: ${REPORT_INSTRUCTIONS}

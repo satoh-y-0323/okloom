@@ -95,10 +95,13 @@ export function formatNoChangesFeedback(workerSummary: string): string {
   ].join("\n");
 }
 
-/** 作業役がコミットを増やさず、評価役の判定が Issue と食い違うと報告した回の、人に向けた文章（decisions.md「#479」） */
+/**
+ * 評価役が不合格にしたコミットのまま、作業役が、判定は Issue と食い違うと報告した回の、人に向けた文章（decisions.md「#479」）。
+ * 報告の件数と長さは、読むとき（parseReports）に上限で切ってある
+ */
 export function formatDisputeFeedback(reports: readonly ProblemReport[]): string {
   return [
-    "作業役はコミットを増やさず、前の回の評価役の判定が Issue と食い違うと報告したので、検証ゲートと評価役を起動しませんでした。",
+    "コミットは評価役が不合格にしたもののままで、作業役が、その判定は Issue と食い違うと報告したので、検証ゲートと評価役を起動しませんでした。",
     "",
     "作業役の報告（合格の根拠には使っていない申告）:",
     ...reports.filter(isEvaluatorDispute).map((r) => `- ${r.detail.replaceAll("\n", "\n  ")}`),
@@ -376,6 +379,18 @@ export type HandOffInput = {
   readonly pushed: boolean;
   /** 作業役のコミットがなく、ブランチも片付けた。残っているとは書かない */
   readonly noCommits?: boolean;
+  /** Issue の種類。省略時は task。評価役の判定への異議の後の直し方を書き分ける（#479） */
+  readonly issueKind?: "task" | "incident" | "deps";
+};
+
+/** 評価役の判定への異議で人に回したときの、Issue の直し方。次の実行に効くものを、Issue の種類ごとに示す（#479） */
+const DISPUTE_NEXT_STEPS: Readonly<Record<NonNullable<HandOffInput["issueKind"]>, string>> = {
+  task: "どちらの読み方が正しいかを Issue の完了条件に書き足してからラベルを外すと、次の実行では作業役も評価役もその条件で進めます。",
+  // 完了条件は Okloom の決まった文で、報告の項目だけが作業役と評価役に渡る（incident.ts）
+  incident:
+    "どちらの読み方が正しいかを、Issue の報告の項目（期待した動きなど）に書き足してからラベルを外すと、次の実行では作業役も評価役もその項目を読んで進めます。障害の Issue の完了条件は Okloom が決めた文なので、完了条件の見出しを足しても使いません。",
+  // ゴール・理由・完了条件は、取り込むたびにアラートから組む（vulnerability.ts）
+  deps: "この Issue の完了条件は、取り込むたびにアラートから組み直すので、Issue に書き足しても次の実行には渡りません。評価役の理由と作業役の変更を読み比べ、人が更新を取り込むか直すかを決めてください。",
 };
 
 /** 人に回すときの Issue のコメント。各回の落ちた理由を並べる */
@@ -395,7 +410,12 @@ export function formatHandOffComment(input: HandOffInput): string {
     lines.push(
       `### ${a.attempt} 回目：${OUTCOME_LABELS[a.outcome]}`,
       "",
-      fence(clip(a.feedback, FEEDBACK_MAX_CHARS)),
+      // 異議の報告は、ほかのどこにも載せないので切らない（件数と長さは、読むときの上限まで）
+      fence(
+        a.outcome === "evaluator_disputed"
+          ? redactBeforeCut(a.feedback)
+          : clip(a.feedback, FEEDBACK_MAX_CHARS),
+      ),
       "",
     );
   }
@@ -418,10 +438,11 @@ export function formatHandOffComment(input: HandOffInput): string {
   const last = input.attempts.at(-1);
   if (last?.outcome === "evaluator_disputed") {
     // 評価役と作業役のどちらが正しいかは人が決める（decisions.md「#479」）
+    const rejected = input.attempts.findLast((a) => a.outcome === "evaluator_failed");
     lines.push(
-      `評価役の理由は上の「${last.attempt - 1} 回目」に、作業役の報告は「${last.attempt} 回目」にあります。Okloom はどちらが正しいかを決めていません。作業役の変更は合格にしておらず、マージしていません。`,
+      `評価役の理由は上の「${rejected?.attempt} 回目」に、作業役の報告は「${last.attempt} 回目」にあります。Okloom はどちらが正しいかを決めていません。作業役の変更は合格にしておらず、マージしていません。`,
       "",
-      "どちらの読み方が正しいかを Issue の完了条件に書き足してからラベルを外すと、次の実行では作業役も評価役もその条件で進めます。",
+      DISPUTE_NEXT_STEPS[input.issueKind ?? "task"],
       "",
     );
   }

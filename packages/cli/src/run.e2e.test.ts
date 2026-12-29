@@ -595,7 +595,11 @@ test("評価役の不合格の後、作業役が何も変えずに判定が Issu
   );
 });
 
-test("評価役の判定への異議を報告しても、コミットしていない変更が残っていれば、人に回さずに検証ゲートで直させる（#479）", () => {
+test("評価役の判定への異議を報告しても、コミットしていない変更が残っていれば、検証ゲートで直させ、片付けて同じコミットのまま報告したら人に回す（#479）", () => {
+  const dispute = {
+    summary: "見た目は変えていない",
+    okloomReports: [{ target: "evaluator", detail: "見た目は前提のとおり" }],
+  };
   const s = scenario(
     "evaluator-disputed-uncommitted",
     [issueOf(480, "value を ok にする（途中で終える）")],
@@ -605,13 +609,14 @@ test("評価役の判定への異議を報告しても、コミットしてい�
       {
         ...worker("half", ["見た目が仕様と違う"]),
         commands: [],
-        structuredOutput: {
-          summary: "途中まで直した",
-          okloomReports: [{ target: "evaluator", detail: "見た目は前提のとおり" }],
-        },
+        structuredOutput: dispute,
       },
-      // 合格させると自動マージで main が進み、ほかのテストのベースが変わるので、不合格で終える
-      worker("broken", ["コミットされていない変更"]),
+      // 間に ①② の不合格が挟まっても、評価役が不合格にしたコミットのままなら異議
+      {
+        ...worker("ok", ["コミットされていない変更", "1 回目の検証で評価役が不合格にしたもの"]),
+        commands: [],
+        structuredOutput: dispute,
+      },
     ],
   );
   const result = s.run();
@@ -619,7 +624,14 @@ test("評価役の判定への異議を報告しても、コミットしてい�
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stderr), "run.json"), "utf8"));
   assert.deepEqual(
     summary.attempts.map((a: { outcome: string }) => a.outcome),
-    ["evaluator_failed", "gate_failed", "gate_failed"],
+    ["evaluator_failed", "gate_failed", "evaluator_disputed"],
+    result.detail,
+  );
+  // 評価役は 1 回しか動かさない
+  assert.equal(s.calls().length, 4, result.detail);
+  assert.match(
+    s.issue(480)?.comments?.[0] ?? "",
+    /評価役の理由は上の「1 回目」に、作業役の報告は「3 回目」/,
     result.detail,
   );
 });

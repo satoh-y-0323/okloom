@@ -99,13 +99,12 @@ test("報告の節：なければ空、あれば回と役と対象を書き、�
   assert.match(text, / {2}````text\n {2}```\n {2}## 見出し\n {2}````/);
 });
 
-test("評価役の判定への異議は、直前の不合格が評価役で、コミットを増やさず、作業役が target evaluator を報告したときだけ（#479）", () => {
+test("評価役の判定への異議は、評価役が最後に不合格にしたコミットのまま、作業役が target evaluator を報告したときだけ（#479）", () => {
   const report = { role: "worker", target: "evaluator", detail: "前提と食い違う" } as const;
-  const input = { lastFailure: "evaluator", committed: false, reports: [report] };
+  const input = { rejectedCommit: "aaa", headCommit: "aaa", reports: [report] };
   assert.equal(disputesEvaluation(input), true);
-  assert.equal(disputesEvaluation({ ...input, committed: true }), false);
-  assert.equal(disputesEvaluation({ ...input, lastFailure: "gate" }), false);
-  assert.equal(disputesEvaluation({ ...input, lastFailure: null }), false);
+  assert.equal(disputesEvaluation({ ...input, headCommit: "bbb" }), false);
+  assert.equal(disputesEvaluation({ ...input, rejectedCommit: null }), false);
   assert.equal(disputesEvaluation({ ...input, reports: [] }), false);
   assert.equal(disputesEvaluation({ ...input, reports: [{ ...report, target: "gate" }] }), false);
   assert.equal(
