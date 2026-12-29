@@ -890,6 +890,55 @@ function removeEvidence(
   return null;
 }
 
+/** コミットされていない変更。hidden は、git status に出ないもの（index の印など）があるか */
+type UncommittedChanges =
+  | { readonly ok: true; readonly paths: readonly string[]; readonly hidden: boolean }
+  | { readonly ok: false; readonly error: string };
+
+type UncommittedInput = {
+  readonly worktreeDir: string;
+  readonly projectDir: string;
+  readonly config: OkloomConfig;
+  readonly headCommit: string;
+};
+
+/** コミットされていない変更を集める。ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない */
+function uncommittedChanges(input: UncommittedInput): UncommittedChanges {
+  const { worktreeDir, projectDir, config, headCommit } = input;
+  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
+  if (!status.ok) return { ok: false, error: status.error };
+  let compared: string[];
+  try {
+    compared = worktreeContentStatus(worktreeDir, headCommit);
+  } catch (error) {
+    if (error instanceof WorktreeChangedError) throw error;
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  // 中身がコミットと同じなら、git status が時刻だけを見て違いと出したもの
+  const differing = new Set(compared.map((line) => line.slice(3)));
+  const visible = nulList(status.stdout).filter(
+    (line) => !line.startsWith(" M ") || differing.has(line.slice(3)),
+  );
+  const shown = new Set(visible.map((line) => line.slice(3)));
+  const hidden = compared.filter((line) => !shown.has(line.slice(3)));
+  const paths = [...visible, ...hidden]
+    .filter(
+      (line) => !(line.startsWith("?? ") && isEvidencePath(config, projectDir, line.slice(3))),
+    )
+    .map((line) => line.slice(3));
+  return { ok: true, paths, hidden: hidden.length > 0 };
+}
+
+/** すべてコミットしてあるか。確かめられなければ false（理由は、続けて動かす検証ゲートが出す） */
+export function isWorktreeCommitted(input: UncommittedInput): boolean {
+  try {
+    const changes = uncommittedChanges(input);
+    return changes.ok && changes.paths.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く。サンドボックスで包むときは、setup・check・E2E が
  * 1 回のゲートの中だけで依存のキャッシュを分け合う（作業役が書いたものも、前のゲートのものも使わない。decisions.md「#407」）
@@ -1068,8 +1117,6 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   };
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
-  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
-  if (!status.ok) return fail("worktree", "git_error", status.error);
   // 判定するコミットの中身を ID と照らし、作業ツリーのすべてのファイルを、index の控えに頼らずにコミットと比べる（#438）
   // 名前（HEAD）はコマンドが動かせるので、ここで決めた ID だけを使う（#446）
   const judgedCommits = commitIdsOf(worktreeDir, [
@@ -1080,32 +1127,20 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   if (options.headCommit !== undefined) assertHeadAt(worktreeDir, headCommit);
   setupState = cleanState(headCommit);
   verifyCommits(worktreeDir, ...judgedCommits);
-  let compared: string[];
-  try {
-    compared = worktreeContentStatus(worktreeDir, headCommit);
-  } catch (error) {
-    if (error instanceof WorktreeChangedError) throw error;
-    return fail("worktree", "git_error", error instanceof Error ? error.message : String(error));
-  }
-  // 中身がコミットと同じなら、git status が時刻だけを見て違いと出したもの
-  const differing = new Set(compared.map((line) => line.slice(3)));
-  const visible = nulList(status.stdout).filter(
-    (line) => !line.startsWith(" M ") || differing.has(line.slice(3)),
-  );
-  const shown = new Set(visible.map((line) => line.slice(3)));
-  const hidden = compared.filter((line) => !shown.has(line.slice(3)));
-  const dirty = [...visible, ...hidden]
-    .filter(
-      (line) =>
-        !(line.startsWith("?? ") && isEvidencePath(config, options.projectDir, line.slice(3))),
-    )
-    .map((line) => line.slice(3));
+  const uncommitted = uncommittedChanges({
+    worktreeDir,
+    projectDir: options.projectDir,
+    config,
+    headCommit,
+  });
+  if (!uncommitted.ok) return fail("worktree", "git_error", uncommitted.error);
+  const { paths: dirty, hidden } = uncommitted;
   if (dirty.length > 0) {
     return fail(
       "worktree",
       "uncommitted_changes",
       `コミットされていない変更があります。判定するのはコミットした内容なので、すべてコミットしてください${
-        hidden.length === 0
+        !hidden
           ? ""
           : "。git status に出ないものがあります（git update-index の assume-unchanged か skip-worktree の印など）。git update-index --no-assume-unchanged --no-skip-worktree <パス> で印を外してください"
       }`,

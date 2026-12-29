@@ -140,6 +140,7 @@ import {
   type GateOptions,
   type GateResult,
   isJudged,
+  isWorktreeCommitted,
   type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
@@ -207,7 +208,12 @@ import {
   perfWrappers,
 } from "./perf.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
+import {
+  disputesEvaluation,
+  type ProblemReport,
+  parseWorkerOutput,
+  WORKER_OUTPUT_SCHEMA,
+} from "./problem-report.ts";
 import { projectHooksNotice } from "./project-hooks.ts";
 import {
   CACHE_FAILURE_KIND,
@@ -257,6 +263,7 @@ import {
 import { localRemote, originRemote, type RepoRemote } from "./repo-remote.ts";
 import {
   clip,
+  formatDisputeFeedback,
   formatHandOffComment,
   formatMergedIssueCloseReason,
   formatMergedIssueComment,
@@ -1812,6 +1819,12 @@ async function runIssue(
                 headline,
                 pushed,
                 noCommits,
+                issueKind:
+                  log.record.incident !== null
+                    ? "incident"
+                    : (log.record.vulnerability ?? null) !== null
+                      ? "deps"
+                      : "task",
               }),
         labels: { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] },
         notice: { runId, kind: "hand-off" },
@@ -2570,6 +2583,8 @@ async function runAttempts(
   /** setup・check・E2E と同じ、設定のコマンド 1 回の上限（decisions.md「#410」） */
   const commandTimeoutMs = config.commandTimeoutSeconds * 1000;
   const failures: PreviousFailure[] = [];
+  /** 評価役 ③ が最後に不合格にした回とコミット（作業役の異議の見分け。#479） */
+  let rejected: { readonly attempt: number; readonly commit: string } | null = null;
   const investigation = context.investigation ?? null;
   const security = context.security === true;
   const poc = context.poc ?? null;
@@ -2856,6 +2871,7 @@ async function runAttempts(
         reproductionTests: reproduction ? reproductionTestPaths(config, e2eJudged) : null,
         reproductionKind: security ? "security" : "incident",
         previousFailures: failures,
+        ...(rejected?.commit === headBeforeWorker ? { rejectedAttempt: rejected.attempt } : {}),
         budget: formatBudgetSection(workerBudget, workerLimits, config.commandTimeoutSeconds),
         stackNotes: context.stackNotes,
         investigation: investigationSection("worker"),
@@ -3101,6 +3117,34 @@ async function runAttempts(
 
     // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
     assertRefsExpected(worktree, headCommit);
+
+    // ③ が不合格にしたコミットのまま、作業役が、判定は Issue と食い違うと報告したら、同じコミットをもう一度評価させずに
+    // 人に回す。合格にはしない。コミットが違うか、コミットしていない変更が残っていれば、いつもどおり検証する（decisions.md「#479」）
+    if (
+      disputesEvaluation({
+        rejectedCommit: rejected?.commit ?? null,
+        headCommit,
+        reports: workerOutput.reports,
+      }) &&
+      isWorktreeCommitted({ worktreeDir: worktree, projectDir, config, headCommit })
+    ) {
+      addAttempt({
+        attempt,
+        ...timing(),
+        worker,
+        headCommit,
+        gate: null,
+        evaluator: null,
+        outcome: "evaluator_disputed",
+        feedback: formatDisputeFeedback(workerOutput.reports),
+      });
+      output.stdout(
+        `${attempt} 回目：作業役が、評価役の判定は Issue と食い違うと報告し、コミットは評価役が不合格にしたもののままなので、評価役をもう一度起動しません\n`,
+      );
+      return handOff(
+        "Okloom の評価役が不合格にしたコミットのまま、作業役が、その判定は Issue と食い違うと報告しました。どちらが正しいかを Okloom は決められないので、検証をくり返さずに人に回します。",
+      );
+    }
 
     // コミットのメッセージはそのまま push されるので、置いてはいけないものがあれば作業役に直させる（decisions.md「#440」）
     const { messages, resetTo } = unsafeCommitMessagesAt({
@@ -3869,6 +3913,7 @@ async function runAttempts(
         );
       }
       failures.push({ attempt, stage: "evaluator", feedback });
+      rejected = { attempt, commit: headCommit };
     }
 
     if (failures.length >= config.maxFailures) {

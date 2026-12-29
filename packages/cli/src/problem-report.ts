@@ -5,7 +5,8 @@
  * どちらの役も、最後の応答を `--json-schema` で決まった形にし、その `okloomReports` に 1 件ずつ書く。
  * 作業役の形は `WORKER_OUTPUT_SCHEMA`（何を変えたかの `summary` と報告）、評価役は判定の形
  * （evaluator.ts の VERDICT_SCHEMA）に同じ項目を足す。ランナーは形を検証し直し、崩れた報告は
- * 読み飛ばす（報告は作業の合否に使わない）。読めた報告は run.json の試行の `reports` に残し、
+ * 読み飛ばす（報告は作業の合否に使わない。ただし、評価役が不合格にしたコミットのまま作業役が target
+ * "evaluator" を報告したら、やり直しを続けずに人に回す。decisions.md「#479」）。読めた報告は run.json の試行の `reports` に残し、
  * PR の本文と人に回すコメントに載せる。
  */
 import { redactBeforeCut } from "./redact.ts";
@@ -99,6 +100,24 @@ export function parseReports(value: unknown, role: ReportRole): ProblemReport[] 
     });
   }
   return reports;
+}
+
+/** 作業役による、評価役の判定への異議か（decisions.md「#479」） */
+export function isEvaluatorDispute(report: ProblemReport): boolean {
+  return report.role === "worker" && report.target === "evaluator";
+}
+
+/**
+ * 作業役が終えたときのコミットが、評価役 ③ が最後に不合格にしたものと同じで、その判定への異議を報告したか。
+ * 間に別の不合格が挟まっていてもよい。中身の文は読まない。コミットは、どちらもランナーが作業役の直後に決めた ID
+ */
+export function disputesEvaluation(input: {
+  /** 評価役 ③ が最後に不合格にしたコミット。まだなければ null */
+  readonly rejectedCommit: string | null;
+  readonly headCommit: string;
+  readonly reports: readonly ProblemReport[];
+}): boolean {
+  return input.rejectedCommit === input.headCommit && input.reports.some(isEvaluatorDispute);
 }
 
 /** 作業役の最後の応答。決まった形でなければ、応答の文章をそのまま summary にし、報告はなし */

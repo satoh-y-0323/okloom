@@ -107,6 +107,30 @@ test("プロンプトに Issue のデータ・保護されたパス・検証の�
   assert.match(text, /- okloomReports: okloomReports には、Okloom 自身の問題に気づいたときだけ/);
 });
 
+test("いまのコミットが評価役の不合格にしたもののときだけ、判定が Issue と食い違うなら変えずに報告する道を示す（#479）", () => {
+  const retry = (stages: readonly ("gate" | "evaluator")[], rejectedAttempt?: number): string =>
+    buildWorkerPrompt({
+      issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },
+      sections,
+      projectDir: ".",
+      baseCommit: "0123456789abcdef0123456789abcdef01234567",
+      branch: "okloom/issue-7-x",
+      checkCommands: [],
+      e2eCommands: [],
+      evidencePaths: [],
+      protectedPaths: [],
+      previousFailures: stages.map((stage, i) => ({ attempt: i + 1, stage, feedback: "理由" })),
+      ...(rejectedAttempt === undefined ? {} : { rejectedAttempt }),
+    });
+  const way =
+    /1 回目の検証で評価役が不合格にしたものです[^\n]*コミットを増やさず、コミットしていない変更も残さずに、okloomReports に target "evaluator" で[^\n]*合格にはなりません/;
+  assert.match(retry(["evaluator"], 1), way);
+  // 間に別の不合格が挟まっても、コミットが同じなら示す
+  assert.match(retry(["evaluator", "gate"], 1), way);
+  assert.doesNotMatch(retry(["evaluator", "gate"]), way);
+  assert.doesNotMatch(retry([]), way);
+});
+
 test("サンドボックスの中では動かないものの注意は、渡したときだけ書く（#407）", () => {
   const input = {
     issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },

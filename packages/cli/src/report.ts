@@ -23,7 +23,7 @@ import {
 import { formatSeverity } from "./incident.ts";
 import type { LoginRefreshRecord } from "./login-refresh.ts";
 import { formatPerfSection, type PerfRecord } from "./perf.ts";
-import { formatReportsSection } from "./problem-report.ts";
+import { formatReportsSection, isEvaluatorDispute, type ProblemReport } from "./problem-report.ts";
 import { verdictLabel } from "./readiness.ts";
 import {
   type AttemptOutcome,
@@ -78,6 +78,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   test_quality_failed: "不合格（テストの品質）",
   first_e2e_failed: "不合格（最初の E2E の確かめ）",
   commit_message_failed: "不合格（コミットのメッセージ）",
+  evaluator_disputed: "人に回す（作業役が、③ の判定は Issue と食い違うと報告）",
 };
 
 /**
@@ -91,6 +92,19 @@ export function formatNoChangesFeedback(workerSummary: string): string {
     "",
     "作業役の最後の応答（判定には使っていない申告）:",
     summary === "" ? "（応答はありませんでした）" : clip(summary, WORKER_SUMMARY_MAX_CHARS),
+  ].join("\n");
+}
+
+/**
+ * 評価役が不合格にしたコミットのまま、作業役が、判定は Issue と食い違うと報告した回の、人に向けた文章（decisions.md「#479」）。
+ * 報告の件数と長さは、読むとき（parseReports）に上限で切ってある
+ */
+export function formatDisputeFeedback(reports: readonly ProblemReport[]): string {
+  return [
+    "コミットは評価役が不合格にしたもののままで、作業役が、その判定は Issue と食い違うと報告したので、検証ゲートと評価役を起動しませんでした。",
+    "",
+    "作業役の報告（合格の根拠には使っていない申告）:",
+    ...reports.filter(isEvaluatorDispute).map((r) => `- ${r.detail.replaceAll("\n", "\n  ")}`),
   ].join("\n");
 }
 
@@ -137,10 +151,17 @@ export function formatAttemptsTable(attempts: readonly AttemptRecord[]): string 
   return lines.join("\n");
 }
 
-/** 各回の Okloom への報告の節（problem-report.ts）。なければ空文字 */
+/**
+ * 各回の Okloom への報告の節（problem-report.ts）。なければ空文字。評価役の判定への異議で人に回した回の異議は、
+ * その回の理由（formatDisputeFeedback）に載せるので除く
+ */
 export function formatAttemptReports(attempts: readonly AttemptRecord[]): string {
   return formatReportsSection(
-    attempts.flatMap((a) => a.reports.map((report) => ({ ...report, attempt: a.attempt }))),
+    attempts.flatMap((a) =>
+      a.reports
+        .filter((report) => a.outcome !== "evaluator_disputed" || !isEvaluatorDispute(report))
+        .map((report) => ({ ...report, attempt: a.attempt })),
+    ),
   );
 }
 
@@ -358,6 +379,18 @@ export type HandOffInput = {
   readonly pushed: boolean;
   /** 作業役のコミットがなく、ブランチも片付けた。残っているとは書かない */
   readonly noCommits?: boolean;
+  /** Issue の種類。省略時は task。評価役の判定への異議の後の直し方を書き分ける（#479） */
+  readonly issueKind?: "task" | "incident" | "deps";
+};
+
+/** 評価役の判定への異議で人に回したときの、Issue の直し方。次の実行に効くものを、Issue の種類ごとに示す（#479） */
+const DISPUTE_NEXT_STEPS: Readonly<Record<NonNullable<HandOffInput["issueKind"]>, string>> = {
+  task: "どちらの読み方が正しいかを Issue の完了条件に書き足してからラベルを外すと、次の実行では作業役も評価役もその条件で進めます。",
+  // 完了条件は Okloom の決まった文で、報告の項目だけが作業役と評価役に渡る（incident.ts）
+  incident:
+    "どちらの読み方が正しいかを、Issue の報告の項目（期待した動きなど）に書き足してからラベルを外すと、次の実行では作業役も評価役もその項目を読んで進めます。障害の Issue の完了条件は Okloom が決めた文なので、完了条件の見出しを足しても使いません。",
+  // ゴール・理由・完了条件は、取り込むたびにアラートから組む（vulnerability.ts）
+  deps: "この Issue の完了条件は、取り込むたびにアラートから組み直すので、Issue に書き足しても次の実行には渡りません。評価役の理由と作業役の変更を読み比べ、人が更新を取り込むか直すかを決めてください。",
 };
 
 /** 人に回すときの Issue のコメント。各回の落ちた理由を並べる */
@@ -377,7 +410,12 @@ export function formatHandOffComment(input: HandOffInput): string {
     lines.push(
       `### ${a.attempt} 回目：${OUTCOME_LABELS[a.outcome]}`,
       "",
-      fence(clip(a.feedback, FEEDBACK_MAX_CHARS)),
+      // 異議の報告は、ほかのどこにも載せないので切らない（件数と長さは、読むときの上限まで）
+      fence(
+        a.outcome === "evaluator_disputed"
+          ? redactBeforeCut(a.feedback)
+          : clip(a.feedback, FEEDBACK_MAX_CHARS),
+      ),
       "",
     );
   }
@@ -394,6 +432,17 @@ export function formatHandOffComment(input: HandOffInput): string {
     // 評価役が人が決めるべきと判定した。作業役にはやり直させていない（decisions.md「M5 #188」）
     lines.push(
       "評価役は、この Issue のままでは決められないこと（上の「人が決めること」）があると判定したので、作業役にやり直させずに人に回しました。作業役の変更はマージしていません。",
+      "",
+    );
+  }
+  const last = input.attempts.at(-1);
+  if (last?.outcome === "evaluator_disputed") {
+    // 評価役と作業役のどちらが正しいかは人が決める（decisions.md「#479」）
+    const rejected = input.attempts.findLast((a) => a.outcome === "evaluator_failed");
+    lines.push(
+      `評価役の理由は上の「${rejected?.attempt} 回目」に、作業役の報告は「${last.attempt} 回目」にあります。Okloom はどちらが正しいかを決めていません。作業役の変更は合格にしておらず、マージしていません。`,
+      "",
+      DISPUTE_NEXT_STEPS[input.issueKind ?? "task"],
       "",
     );
   }

@@ -407,11 +407,18 @@ test("3 回不合格：①・③・② の理由を順に渡し、上限で Issu
       worker("broken"),
       worker("ok", ["## やり直し（2 回目）", "check: value is broken"]),
       evaluator(false),
-      worker("e2e-broken", [
-        "## やり直し（3 回目）",
-        "check: value is broken",
-        "見た目が仕様と違う",
-      ]),
+      {
+        ...worker("e2e-broken", [
+          "## やり直し（3 回目）",
+          "check: value is broken",
+          "見た目が仕様と違う",
+        ]),
+        // 評価役の判定への異議を報告しても、コミットを増やしていれば、いつもどおり検証する（#479）
+        structuredOutput: {
+          summary: "一部を直した",
+          okloomReports: [{ target: "evaluator", detail: "見た目は前提のとおり" }],
+        },
+      },
     ],
   );
   const result = s.run();
@@ -511,6 +518,122 @@ test("評価役が人が決めるべきと判定したら、やり直しに回�
   );
   assert.equal(evaluation.status, "needs_human");
   assert.equal(evaluation.passed, false);
+});
+
+test("評価役の不合格の後、作業役が何も変えずに判定が Issue と食い違うと報告したら、評価役をもう一度動かさずに人に回す（#479）", () => {
+  const issue = issueOf(479, "value を ok にする（前提に例外がある）");
+  const s = scenario(
+    "evaluator-disputed",
+    [
+      {
+        ...issue,
+        body: `${issue.body.replace("_No response_", "- docs/look.md")}\n\n### この Issue の中で決めること\n\n- 色\n\n### 前提\n\n- 見た目は変えない`,
+      },
+    ],
+    [
+      worker("ok"),
+      {
+        ...evaluator(false),
+        // 作業役と同じ欄が、評価役にも届く
+        expect: {
+          agent: "okloom:evaluator",
+          promptIncludes: [
+            '"decide": "- 色"',
+            '"prerequisites": "- 見た目は変えない"',
+            '"references": "- docs/look.md"',
+          ],
+        },
+      },
+      {
+        expect: {
+          agent: "okloom:worker",
+          promptIncludes: ["見た目が仕様と違う", 'okloomReports に target "evaluator"'],
+        },
+        structuredOutput: {
+          summary: "変えなかった",
+          okloomReports: [
+            {
+              target: "evaluator",
+              detail: `前提の「見た目は変えない」と食い違う（${join(user, "app", "look.md")}）`,
+            },
+          ],
+        },
+        result: "変えなかった",
+        costUsd: 0.5,
+      },
+    ],
+  );
+  const result = s.run();
+  assert.equal(result.status, 1, result.detail);
+  assert.match(
+    result.stdout,
+    /2 回目：作業役が、評価役の判定は Issue と食い違うと報告し/,
+    result.detail,
+  );
+  // 評価役も作業役も、もう一度は起動しない
+  assert.equal(s.calls().length, 3, result.detail);
+
+  const after = s.issue(479);
+  assert.deepEqual(after?.labels, ["okloom", "example:app", "okloom:needs-human"], result.detail);
+  const comment = after?.comments?.[0] ?? "";
+  assert.match(comment, /### 1 回目：不合格（③）[\s\S]*見た目が仕様と違う/);
+  assert.match(
+    comment,
+    /### 2 回目：人に回す（作業役が[\s\S]*前提の「見た目は変えない」と食い違う/,
+  );
+  assert.match(comment, /push していません/);
+  // 作業役の文も、外に出す文の入り口を通る（手元のパスが残らない）
+  assert.equal(comment.includes(user), false, comment);
+  assert.match(comment, /look\.md/);
+  // 作業役の報告だけでは合格にならない
+  assert.equal(s.state().pullRequests, undefined);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stderr), "run.json"), "utf8"));
+  assert.equal(summary.status, "needs_human");
+  assert.deepEqual(
+    summary.attempts.map((a: { outcome: string }) => a.outcome),
+    ["evaluator_failed", "evaluator_disputed"],
+  );
+});
+
+test("評価役の判定への異議を報告しても、コミットしていない変更が残っていれば、検証ゲートで直させ、片付けて同じコミットのまま報告したら人に回す（#479）", () => {
+  const dispute = {
+    summary: "見た目は変えていない",
+    okloomReports: [{ target: "evaluator", detail: "見た目は前提のとおり" }],
+  };
+  const s = scenario(
+    "evaluator-disputed-uncommitted",
+    [issueOf(480, "value を ok にする（途中で終える）")],
+    [
+      worker("ok"),
+      evaluator(false),
+      {
+        ...worker("half", ["見た目が仕様と違う"]),
+        commands: [],
+        structuredOutput: dispute,
+      },
+      // 間に ①② の不合格が挟まっても、評価役が不合格にしたコミットのままなら異議
+      {
+        ...worker("ok", ["コミットされていない変更", "1 回目の検証で評価役が不合格にしたもの"]),
+        commands: [],
+        structuredOutput: dispute,
+      },
+    ],
+  );
+  const result = s.run();
+  assert.equal(result.status, 1, result.detail);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stderr), "run.json"), "utf8"));
+  assert.deepEqual(
+    summary.attempts.map((a: { outcome: string }) => a.outcome),
+    ["evaluator_failed", "gate_failed", "evaluator_disputed"],
+    result.detail,
+  );
+  // 評価役は 1 回しか動かさない
+  assert.equal(s.calls().length, 4, result.detail);
+  assert.match(
+    s.issue(480)?.comments?.[0] ?? "",
+    /評価役の理由は上の「1 回目」に、作業役の報告は「3 回目」/,
+    result.detail,
+  );
 });
 
 test("取り込める Issue がなければ、作業役を起動せずに終わる", () => {

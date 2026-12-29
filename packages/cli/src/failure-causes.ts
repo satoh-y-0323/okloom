@@ -148,6 +148,8 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
     "テストの品質の硬いルール：複雑さが閾値を超えた（modes.testQuality が enforce）",
   "evaluator.fail": "評価役 ③：完了条件を満たさないと判定した",
   "evaluator.needs_human": "評価役 ③：Issue のままでは決められない（人が決めるべき）と判定した",
+  "evaluator.disputed":
+    "評価役 ③：不合格の判定が Issue と食い違うと、作業役がコミットを変えずに報告した",
   "evaluator.invalid_verdict": "評価役 ③：判定の形が崩れた",
   "evaluator.worktree_modified": "評価役 ③：worktree か ①② の出力を変えた",
   "evaluator.claude_failed": "評価役 ③：claude が最後まで動かなかった",
@@ -307,6 +309,9 @@ export function attemptCause(
       return at(cause("worker.no_changes", attempt.worker.reason ?? "ベースからコミットが 0 件"));
     case "commit_message_failed":
       return at(cause("worker.commit_message", attempt.feedback ?? "コミットのメッセージ"));
+    case "evaluator_disputed":
+      // 報告の全文は入れない。原因の文は、リポジトリに置く記録（impossible.ts）にも載る。全文は run.json にある
+      return at(cause("evaluator.disputed", "作業役が、評価役の判定は Issue と食い違うと報告した"));
     case "worker_failed": {
       const kind = attempt.worker.outcome;
       const detail = attempt.worker.reason ?? kind;
