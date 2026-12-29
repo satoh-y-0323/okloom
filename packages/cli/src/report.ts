@@ -101,7 +101,7 @@ export function formatDisputeFeedback(reports: readonly ProblemReport[]): string
     "作業役はコミットを増やさず、前の回の評価役の判定が Issue と食い違うと報告したので、検証ゲートと評価役を起動しませんでした。",
     "",
     "作業役の報告（合格の根拠には使っていない申告）:",
-    ...reports.filter(isEvaluatorDispute).map((r) => `- ${r.detail}`),
+    ...reports.filter(isEvaluatorDispute).map((r) => `- ${r.detail.replaceAll("\n", "\n  ")}`),
   ].join("\n");
 }
 

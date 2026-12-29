@@ -433,7 +433,11 @@ test("評価役が人が決めるべきと判定した回は、その理由と�
 
 test("評価役の判定への異議で人に回したコメントに、評価役の理由と作業役の報告を 1 回ずつ載せる（#479）", () => {
   const reports = [
-    { role: "worker", target: "evaluator", detail: "前提の 1 行目に例外がある" },
+    {
+      role: "worker",
+      target: "evaluator",
+      detail: "前提の 1 行目に例外がある\n完了条件 1 は満たす",
+    },
     { role: "worker", target: "gate", detail: "別の報告" },
   ] as const;
   const base = attempts[0] as AttemptRecord;
@@ -456,7 +460,7 @@ test("評価役の判定への異議で人に回したコメントに、評価�
   assert.match(comment, /### 1 回目：不合格（③）[\s\S]*例外は Issue にない/);
   assert.match(
     comment,
-    /### 2 回目：人に回す（作業役が、③[^\n]*[\s\S]*- 前提の 1 行目に例外がある/,
+    /### 2 回目：人に回す（作業役が、③[^\n]*[\s\S]*- 前提の 1 行目に例外がある\n {2}完了条件 1 は満たす/,
   );
   assert.equal(comment.split("前提の 1 行目に例外がある").length, 2);
   // ほかの報告は、いつもの節に載る

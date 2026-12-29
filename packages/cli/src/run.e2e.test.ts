@@ -595,6 +595,35 @@ test("評価役の不合格の後、作業役が何も変えずに判定が Issu
   );
 });
 
+test("評価役の判定への異議を報告しても、コミットしていない変更が残っていれば、人に回さずに検証ゲートで直させる（#479）", () => {
+  const s = scenario(
+    "evaluator-disputed-uncommitted",
+    [issueOf(480, "value を ok にする（途中で終える）")],
+    [
+      worker("ok"),
+      evaluator(false),
+      {
+        ...worker("half", ["見た目が仕様と違う"]),
+        commands: [],
+        structuredOutput: {
+          summary: "途中まで直した",
+          okloomReports: [{ target: "evaluator", detail: "見た目は前提のとおり" }],
+        },
+      },
+      worker("ok\n", ["コミットされていない変更"]),
+      evaluator(true),
+    ],
+  );
+  const result = s.run();
+  assert.equal(result.status, 0, result.detail);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  assert.deepEqual(
+    summary.attempts.map((a: { outcome: string }) => a.outcome),
+    ["evaluator_failed", "gate_failed", "passed"],
+    result.detail,
+  );
+});
+
 test("取り込める Issue がなければ、作業役を起動せずに終わる", () => {
   const s = scenario(
     "nothing",
