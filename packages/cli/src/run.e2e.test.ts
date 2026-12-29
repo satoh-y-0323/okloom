@@ -610,16 +610,16 @@ test("評価役の判定への異議を報告しても、コミットしてい�
           okloomReports: [{ target: "evaluator", detail: "見た目は前提のとおり" }],
         },
       },
-      worker("ok\n", ["コミットされていない変更"]),
-      evaluator(true),
+      // 合格させると自動マージで main が進み、ほかのテストのベースが変わるので、不合格で終える
+      worker("broken", ["コミットされていない変更"]),
     ],
   );
   const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  assert.equal(result.status, 1, result.detail);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stderr), "run.json"), "utf8"));
   assert.deepEqual(
     summary.attempts.map((a: { outcome: string }) => a.outcome),
-    ["evaluator_failed", "gate_failed", "passed"],
+    ["evaluator_failed", "gate_failed", "gate_failed"],
     result.detail,
   );
 });
