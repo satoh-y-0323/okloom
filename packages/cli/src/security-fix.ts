@@ -28,6 +28,8 @@ import type { Output } from "./cli.ts";
 import { assertReadyToPush } from "./commit-view.ts";
 import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { GitHub, GitHubError, type RepositoryInfo } from "./github.ts";
+import type { HiddenChanges } from "./hidden-changes.ts";
+import { hiddenInIncoming } from "./hidden-characters.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { passOutgoing } from "./outgoing.ts";
@@ -99,6 +101,11 @@ export function renderFixPullRequestBody(input: {
   readonly methods: readonly string[];
   readonly reproductionConfirmed: boolean;
   readonly evaluator: "pass" | "off";
+  /**
+   * 見えない文字の確かめの結果（#481）。場所とファイルの名前は書かない。作業役のコミットのメッセージは push しないので、
+   * そこにあるだけなら知らせない
+   */
+  readonly hidden: Pick<HiddenChanges, "findings" | "skipped"> | undefined;
 }): string {
   return [
     "Okloom の作業役が、この一時的な非公開フォークの中で直した変更です。",
@@ -109,6 +116,16 @@ export function renderFixPullRequestBody(input: {
     `- 再現テスト：${input.reproductionConfirmed ? "直す前のコードで落ち、直した後で通ることを確かめた" : "確かめていない"}`,
     `- 評価役：${input.evaluator === "pass" ? "合格" : "off（起動していない）"}`,
     `- 実行 ID：${input.runId}`,
+    ...((input.hidden?.findings.length ?? 0) > 0
+      ? [
+          "- 見えない文字：**あり**。差分に、画面に表示されない文字の並びか、文字の向きを変える文字が足されています。場所は手元の `run.json` の `hiddenCharacters` にあります。マージの前に確かめてください",
+        ]
+      : []),
+    ...((input.hidden?.skipped.length ?? 0) > 0
+      ? [
+          `- 見えない文字があるかを、すべては確かめられなかったファイル：${input.hidden?.skipped.length} 件。名前は手元の \`run.json\` の \`hiddenCharacters\` にあります`,
+        ]
+      : []),
     "",
     "詳しい記録（ゲートの出力・評価役の判定・トレース）は、`okloom security` を動かした手元の置き場所にあります。",
     "",
@@ -308,6 +325,13 @@ export async function securityFixCommand(
     taskBody = readFileSync(options.taskFile, "utf8");
   } catch (error) {
     say(`ゴールと完了条件のファイルを読めません: ${messageOf(error)}`);
+    return 1;
+  }
+  const hidden = hiddenInIncoming([{ where: "ゴールと完了条件のファイル", text: taskBody }]);
+  if (hidden.length > 0) {
+    say(
+      `ゴールと完了条件のファイルに、画面に表示されない文字の並びか、文字の向きを変える文字があります。その文字を消してから動かしてください:\n${hidden.map((line) => `- ${line}`).join("\n")}`,
+    );
     return 1;
   }
   const parsedTask = parseIssueBody(taskBody);
@@ -518,6 +542,7 @@ export async function securityFixCommand(
       methods: judged.verification.methods,
       reproductionConfirmed: result.gate.reproduction?.confirmed === true,
       evaluator: result.evaluation === null ? "off" : "pass",
+      hidden: log.record.hiddenCharacters,
     });
     const leaks = deliveryLeaks(
       { branch, commitMessage: FIX_COMMIT_MESSAGE, title: FIX_PR_TITLE, body },

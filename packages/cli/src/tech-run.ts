@@ -29,6 +29,7 @@ import {
   fieldGiveUpComment,
   fieldQuestionComment,
   formatMissingField,
+  hiddenInAnswers,
   type MissingField,
 } from "./field-questions.ts";
 import {
@@ -46,6 +47,7 @@ import {
   LABEL_TECH_PROPOSED,
   LABEL_WAITING_INFO,
 } from "./forge.ts";
+import { hiddenInIncoming, hiddenIssueComment } from "./hidden-characters.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
 import { readPackStacksAtRef } from "./pack.ts";
@@ -339,6 +341,14 @@ async function processIssue(shared: Shared, listed: Issue): Promise<number> {
   if (!trust.accepted) {
     return handOffIssue(shared, listed, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
   }
+  // 見えない文字に指示を隠した文を、claude に渡さない（decisions.md「#481」）
+  const hidden = hiddenInIncoming([
+    { where: "題名", text: content.title },
+    { where: "本文", text: content.body },
+  ]);
+  if (hidden.length > 0) {
+    return handOffIssue(shared, listed, hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN));
+  }
   const issue: Issue = { ...listed, title: content.title, body: content.body, labels };
   if (labels.includes(LABEL_TECH_PROPOSED)) return land(shared, issue, permissions);
   const fields = gatherPremises(shared, issue, permissions);
@@ -375,12 +385,18 @@ function gatherPremises(
   const missing = (list: readonly MissingField<TechFieldId>[]): string =>
     list.map(formatMissingField).join("、");
   switch (decision.kind) {
-    case "ready":
+    case "ready": {
+      const hidden = hiddenInAnswers(comments, decision.answers);
+      if (hidden.length > 0) {
+        handOffIssue(shared, issue, hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN));
+        return "handed_off";
+      }
       if (waiting) forge.editLabels(issue.number, { remove: [LABEL_WAITING_INFO] });
       output.stdout(
         `Issue #${issue.number} は質問への答えで前提がそろいました（答えに使ったコメント ${decision.answers.length} 件）\n`,
       );
       return decision.fields;
+    }
     case "ask":
       forge.comment(
         issue.number,
@@ -539,7 +555,12 @@ function readProposal(
 export function readPocChoice(
   forge: Forge,
   pocIssue: number,
-): { readonly choice: PocChoice; readonly comparison: ComparisonData } | null {
+): {
+  readonly choice: PocChoice;
+  readonly comparison: ComparisonData;
+  /** 選んだコメントの本文 */
+  readonly text: string;
+} | null {
   const { comments } = forge.issueComments(pocIssue);
   const permissions = readPermissions(forge, comments.flatMap(commentWriters));
   const trusted = (index: number): boolean =>
@@ -563,7 +584,7 @@ export function readPocChoice(
       data.results.map((r) => r.option),
     );
     if (parsed === null || !parsed.ok || !trusted(index)) continue;
-    return { choice: parsed.choice, comparison: data };
+    return { choice: parsed.choice, comparison: data, text: comment.body };
   }
   return null;
 }
@@ -602,6 +623,12 @@ function land(shared: Shared, issue: Issue, permissions: Map<string, Permission>
     );
   }
   const { choice, comparison } = picked;
+  const hidden = hiddenInIncoming([
+    { where: `PoC の Issue #${data.pocIssue} の案を選ぶコメント`, text: picked.text },
+  ]);
+  if (hidden.length > 0) {
+    return handOffIssue(shared, issue, hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN));
+  }
   if (choice.option === null) {
     return handOffIssue(
       shared,

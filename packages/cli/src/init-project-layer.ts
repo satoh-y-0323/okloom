@@ -20,8 +20,10 @@ import { BASELINE_FILE, detectTarget, readBaselineFile } from "./baseline.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { REWRITES_REASON } from "./command-discovery.ts";
+import { commitIdOf } from "./commit-view.ts";
 import { CONFIG_FILE, type OkloomConfig, parseConfig } from "./config.ts";
 import { LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { withHiddenSection } from "./hidden-changes.ts";
 import {
   DEFAULT_INCIDENT_LABEL,
   INCIDENT_TEMPLATE_FILE,
@@ -622,6 +624,20 @@ export async function projectLayerCommand(
       ["commit", "--quiet", "-m", "Okloom のプロジェクト層と設定（okloom init --project-layer）"],
       worktree,
     );
+    // push した後に組み立てで落ちて、PR のないブランチが残らないようにする
+    const body = withHiddenSection(
+      formatLayerPullRequestBody({
+        materials,
+        files,
+        configProblems,
+        base: { branch: base, commit: baseCommit },
+        claudeCostUsd: run.output.costUsd,
+        checks,
+      }),
+      worktree,
+      baseCommit,
+      commitIdOf(worktree, "HEAD"),
+    );
     const pushResult = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
     if (!pushResult.ok) {
       output.stderr(
@@ -638,14 +654,7 @@ export async function projectLayerCommand(
         base,
         head: branch,
         title: "Okloom の立ち上げ：プロジェクト層と設定",
-        body: formatLayerPullRequestBody({
-          materials,
-          files,
-          configProblems,
-          base: { branch: base, commit: baseCommit },
-          claudeCostUsd: run.output.costUsd,
-          checks,
-        }),
+        body,
         labels: [LABEL_NEEDS_REVIEW],
       });
     } catch (error) {

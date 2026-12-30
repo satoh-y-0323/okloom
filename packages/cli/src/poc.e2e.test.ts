@@ -270,6 +270,7 @@ node smoke.mjs
       body: "## ゴール\n何かを決める\n\n## 案\n### A：ひとつだけ\n",
       labels: [LABEL_POC],
     },
+    { number: 40, title: "見えない\u202e題名", body: POC_BODY, labels: [LABEL_POC] },
   ],
 };
 writeFileSync(ghState, JSON.stringify(initial));
@@ -443,6 +444,32 @@ test("案を選ぶコメントを読めなければ、書き直しの案内を 1
     assert.match(result.stdout, /案を選ぶコメントを読めませんでした/, result.detail);
     assert.equal(notices(), 1, result.detail);
   }
+});
+
+test("案を選ぶコメントに見えない文字があれば、使わずに人に回し、直し方を案内する（#481）", () => {
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.replies = [
+      { body: "## 選んだ案\nA\n\n## 理由\nよい\u202e", createdAt: "2099-01-01T00:00:00Z" },
+    ];
+  });
+  const result = poc("--issue", "7");
+  assert.equal(result.status, 1, result.detail);
+  const comment = (issueOf(7).comments ?? []).at(-1) ?? "";
+  assert.match(
+    comment,
+    /案を選ぶコメントの 5 行目：文字の向きを変える文字（U\+202E）/,
+    result.detail,
+  );
+  assert.match(comment, /元のコメントを編集するか消して/, result.detail);
+  assert.ok(issueOf(7).labels.includes(LABEL_NEEDS_HUMAN), result.detail);
+  // 人が確かめて、ラベルを外した後
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.labels = issue.labels.filter((label) => label !== LABEL_NEEDS_HUMAN);
+  });
 });
 
 test("書き込み権限のある人が選んだ案から ADR の PR を作り、選ばれなかった試作を片付ける", () => {
@@ -758,7 +785,7 @@ test("okloom poc smoke は、ベースのコミットの設定の production.den
   assert.match(missing.stderr, /--base/);
 });
 
-test("見出しの足りない PoC の Issue は、作業役を起動せずに足りないものをコメントして人に回す", () => {
+test("見出しの足りない PoC の Issue と、見えない文字のある Issue（#481）は、作業役を起動せずに理由をコメントして人に回す", () => {
   const before = existsSync(`${script}.calls.jsonl`)
     ? readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length
     : 0;
@@ -770,6 +797,14 @@ test("見出しの足りない PoC の Issue は、作業役を起動せずに�
   assert.match(comment, /見出し「理由」がないか/);
   assert.match(comment, /捨てる日/);
   assert.match(comment, /案を 2〜4 個/);
+  const hidden = poc("--issue", "40");
+  assert.equal(hidden.status, 1, hidden.detail);
+  assert.ok(issueOf(40).labels.includes(LABEL_NEEDS_HUMAN), hidden.detail);
+  assert.match(
+    (issueOf(40).comments ?? []).at(-1) ?? "",
+    /題名の 1 行目：文字の向きを変える文字（U\+202E）/,
+    hidden.detail,
+  );
   const after = readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length;
   assert.equal(after, before);
 });

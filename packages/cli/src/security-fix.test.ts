@@ -43,12 +43,31 @@ test("ブランチ名・コミットのメッセージ・PR の題名と本文�
   const branch = fixBranchName(runId);
   assert.equal(branch, "okloom/security-fix-20261214T010203Z-abcdef");
   const body = renderFixPullRequestBody({
+    // コミットのメッセージにだけあった（メッセージは push しない）
+    hidden: { findings: [], skipped: [] },
     runId,
     methods: ["check", "e2e", "evaluator"],
     reproductionConfirmed: true,
     evaluator: "pass",
   });
   assert.match(body, /マージしません/);
+  assert.doesNotMatch(body, /見えない文字/);
+  const warned = renderFixPullRequestBody({
+    hidden: {
+      findings: [{ path: "src/a.js", line: 3, kinds: ["タグ文字"], codes: ["U+E0041"], count: 1 }],
+      skipped: [
+        { path: "src/b.bin", reason: "binary" },
+        { path: "src/c.bin", reason: "binary" },
+      ],
+    },
+    runId,
+    methods: [],
+    reproductionConfirmed: true,
+    evaluator: "pass",
+  });
+  assert.match(warned, /見えない文字：\*\*あり\*\*/);
+  assert.match(warned, /確かめられなかったファイル：2 件/);
+  assert.doesNotMatch(warned, /src\//);
   const fragments = leakFragments(ADVISORY.value, [
     "export の応答から PAYMENT_API_TOKEN を消し、再現テストを足す",
   ]);

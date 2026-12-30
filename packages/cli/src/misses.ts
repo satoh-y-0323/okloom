@@ -18,7 +18,9 @@ import { parseArgs } from "node:util";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
+import { commitIdOf } from "./commit-view.ts";
 import { type Forge, ForgeError, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { withHiddenSection } from "./hidden-changes.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { type BaseCommit, findRevert, readBaseCommits } from "./metrics.ts";
 import {
@@ -592,6 +594,19 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
       ["commit", "--quiet", "-m", "Okloom の見落としからのルールの案（okloom misses --run）"],
       worktree,
     );
+    // push した後に組み立てで落ちて、PR のないブランチが残らないようにする
+    const body = withHiddenSection(
+      formatMissesPullRequestBody({
+        projectPath: info.rootInRepo,
+        base: { branch: base, commit: baseCommit },
+        candidates,
+        outcomes,
+        costUsd,
+      }),
+      worktree,
+      baseCommit,
+      commitIdOf(worktree, "HEAD"),
+    );
     const pushResult = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
     if (!pushResult.ok) {
       output.stderr(
@@ -607,13 +622,7 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
         base,
         head: branch,
         title: `Okloom の見落としからのルールの案（${survivors.length} 件）`,
-        body: formatMissesPullRequestBody({
-          projectPath: info.rootInRepo,
-          base: { branch: base, commit: baseCommit },
-          candidates,
-          outcomes,
-          costUsd,
-        }),
+        body,
         labels: [LABEL_NEEDS_REVIEW],
       });
     } catch (error) {

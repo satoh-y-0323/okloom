@@ -330,7 +330,7 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
   assert.match(pr?.body ?? "", /答えに使ったコメント（1 件が書き換えられたか消された）/);
 });
 
-test("障害の Issue：返事を待つ期間か質問の回数の上限を超えたら、残りの項目を書いて人に回す（M6 #201）", () => {
+test("障害の Issue：返事を待つ期間か質問の回数の上限を超えたら、残りの項目を書いて人に回す（M6 #201）。答えのコメントに見えない文字があれば、答えに使わずに人に回す（#481）", () => {
   const labels = ["okloom", "example:incident", "incident", "okloom:waiting-info"];
   const body = incidentBody({
     起きたこと: "value が base のまま表示される",
@@ -370,6 +370,18 @@ test("障害の Issue：返事を待つ期間か質問の回数の上限を超�
         commentedAt: [daysAgo(5), daysAgo(4), daysAgo(3)],
         replies: [{ author: "maintainer", body: "まだわかりません", createdAt: daysAgo(1) }],
       },
+      // 答えはそろったが、見えない文字がある
+      {
+        number: 70,
+        title: "見えない文字の答え",
+        body,
+        labels,
+        comments: [ask(1)],
+        commentedAt: [daysAgo(5)],
+        replies: [
+          { author: "maintainer", body: "### 環境\n本番\u202e の 1.2", createdAt: daysAgo(1) },
+        ],
+      },
       // 外の人が質問の印を真似ても、質問に数えない（1 回目の質問をする）
       {
         number: 69,
@@ -396,6 +408,13 @@ test("障害の Issue：返事を待つ期間か質問の回数の上限を超�
   }
   assert.match(s.issue(67)?.comments?.at(-1) ?? "", /最後の質問から 14 日たっても/);
   assert.match(s.issue(68)?.comments?.at(-1) ?? "", /質問が上限の 3 回に達しても/);
+  const hidden = s.issue(70);
+  assert.deepEqual(hidden?.labels, [...labels.slice(0, 3), "okloom:needs-human"], result.detail);
+  assert.match(
+    hidden?.comments?.at(-1) ?? "",
+    /- 答えのコメント（[^）]+）の 2 行目：文字の向きを変える文字（U\+202E）が 1 個/,
+    result.detail,
+  );
   assert.match(result.stdout, /Issue #69 [^\n]*質問 1 回目: 環境（中身が空）/, result.detail);
   assert.deepEqual(s.issue(69)?.labels, [...labels.slice(0, 3), "okloom:waiting-info"]);
 });

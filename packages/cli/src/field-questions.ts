@@ -17,6 +17,7 @@
  *
  * どれも入力だけから決める純粋な関数で、置き場所を読み書きするのは呼ぶ側。
  */
+import { hiddenInIncoming } from "./hidden-characters.ts";
 import { hiddenMark } from "./hidden-marks.ts";
 import { NO_RESPONSE, splitSections } from "./issue.ts";
 import {
@@ -288,6 +289,20 @@ export function decideAnswers<Id extends string>(input: AnswerInput<Id>): Answer
   }
   return { kind: "wait", missing: remaining, deadline: new Date(deadline).toISOString() };
 }
+
+/** 答えに使ったコメント（answers）にある、見えない文字（docs/decisions.md「#481」）。なければ空 */
+export const hiddenInAnswers = (
+  comments: readonly IssueComment[],
+  answers: readonly AnswerRef[],
+): string[] =>
+  hiddenInIncoming(
+    comments
+      .filter((comment) => answers.some((answer) => answer.id === comment.id))
+      .map((comment) => ({
+        where: `答えのコメント（${comment.createdAt}）`,
+        text: comment.body,
+      })),
+  );
 
 /**
  * 足りない項目だけを聞くコメント。答えの書き方として、項目の見出しの雛形を入れる。Issue の中身は引用しない

@@ -310,14 +310,35 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(s.state().pullRequests?.length, 1);
 });
 
-test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる。okloom:no-auto-merge などのラベルがあれば、effort を上げて並列せず、自動マージせずに人に回す（#288）", () => {
+test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる。okloom:no-auto-merge などのラベルがあれば、effort を上げて並列せず、自動マージせずに人に回す（#288）。差分に見えない文字を足せば、場所と番号を載せて人に回す（#481）", () => {
   const labels = ["okloom", "example:app", "security", "okloom:no-auto-merge"];
+  const retried = worker("ok", [
+    "## やり直し（2 回目）",
+    "command_failed",
+    "check: value is broken",
+  ]);
   const s = scenario(
     "second-pass",
     [issueOf(7, "value を直す", labels)],
     [
       worker("broken"),
-      worker("ok", ["## やり直し（2 回目）", "command_failed", "check: value is broken"]),
+      {
+        ...retried,
+        writeFiles: {
+          ...retried.writeFiles,
+          "src/note.txt": "1 行目\nあ\ufe01\u{e0101}\n",
+        },
+        commands: [
+          // UTF-8 として正しくない中身（PNG の先頭）。writeFiles では文字しか書けない
+          [
+            process.execPath,
+            "-e",
+            'require("node:fs").writeFileSync("src/data.bin", Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"))',
+          ],
+          ...(retried.commands ?? []),
+        ],
+        result: "あ\ufe01\u{e0101} を足しました",
+      },
       evaluator(true),
     ],
   );
@@ -377,7 +398,7 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   // 本文と実行記録に残す。マージはしない
   assert.match(
     result.stdout,
-    /承認判定：人に回す（no_auto_merge_label、issue_label）/,
+    /承認判定：人に回す（hidden_characters、no_auto_merge_label、issue_label）/,
     result.detail,
   );
   assert.deepEqual(pr.labels, ["okloom:needs-review"]);
@@ -388,7 +409,42 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   assert.equal(summary.approval.autoMerge, false);
   assert.deepEqual(
     summary.approval.hits.map((hit: { rule: string }) => hit.rule),
-    ["no_auto_merge_label", "issue_label"],
+    ["hidden_characters", "no_auto_merge_label", "issue_label"],
+  );
+  // 見えない文字：場所と番号と数を PR と実行記録に残し、文字そのものは出さない
+  assert.match(
+    pr.body,
+    /- `hidden_characters`：[^\n]*エスケープ[^\n]*\n {2}- `app\/src\/note\.txt の 2 行目：異体字セレクター（U\+FE01・U\+E0101）が 2 個`/,
+    result.detail,
+  );
+  assert.match(
+    pr.body,
+    /あ\[U\+FE01・U\+E0101 など、見えない文字 2 個\] を足しました/,
+    result.detail,
+  );
+  assert.match(
+    pr.body,
+    /確かめられなかったファイル：1 件。`app\/src\/data\.bin`（バイナリ）/,
+    result.detail,
+  );
+  assert.doesNotMatch(pr.body, /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u, result.detail);
+  assert.deepEqual(
+    summary.hiddenCharacters,
+    {
+      findings: [
+        {
+          path: "app/src/note.txt",
+          line: 2,
+          kinds: ["異体字セレクター"],
+          codes: ["U+FE01", "U+E0101"],
+          count: 2,
+        },
+      ],
+      messages: [],
+      more: false,
+      skipped: [{ path: "app/src/data.bin", reason: "binary" }],
+    },
+    result.detail,
   );
   // Okloom が使うラベルとして作る
   for (const name of ["okloom:needs-review", "okloom:no-auto-merge"]) {

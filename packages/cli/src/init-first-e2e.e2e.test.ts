@@ -94,7 +94,7 @@ test("計画は何も書かず、--run で作った E2E を、壊すと落ちる
   const cli = fixture.cli("pass", [
     worker({
       promptIncludes: ["### Electron", "アプリを初めて起動する前に"],
-      files: DEPENDENCY,
+      files: { ...DEPENDENCY, "first-e2e/notes.txt": "あ\ufe01\ufe02\n" },
       declaration: {
         setup: [SETUP],
         dependencies: [{ name: "memo-tool 1.0.0", reason: "E2E の道具" }],
@@ -125,6 +125,8 @@ test("計画は何も書かず、--run で作った E2E を、壊すと落ちる
   assert.deepEqual(pr.labels, [LABEL_NEEDS_REVIEW], pr.body);
   assert.doesNotMatch(pr.body, /## 未確認/);
   assert.match(pr.body, /そのままの状態で 3 回通りました/);
+  // 見えない文字の場所を並べる（#481）
+  assert.match(pr.body, /### 見えない文字\n[^#]*first-e2e\/notes\.txt の 1 行目：異体字セレクター/);
   assert.match(pr.body, /構文を壊す \| 判定に使えない（起動のテストが通らず/);
   assert.match(pr.body, /app\.mjs:11 \| 足したメモを保存しない \| 落ちた/);
 
@@ -143,7 +145,7 @@ test("計画は何も書かず、--run で作った E2E を、壊すと落ちる
     ".okloom/stack.json",
     "app.mjs",
     "check.mjs",
-    ...Object.keys(DEPENDENCY).sort(),
+    ...[...Object.keys(DEPENDENCY), "first-e2e/notes.txt"].sort(),
   ]);
   const stack = JSON.parse(git(["show", `${pr.head}:.okloom/stack.json`], remote));
   assert.deepEqual(stack.projects[0].commands, [

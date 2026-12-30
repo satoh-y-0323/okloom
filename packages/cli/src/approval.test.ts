@@ -538,3 +538,22 @@ test("ステージングの一時環境の片付けが落ちたら、規則に�
   assert.deepEqual(hit?.items, ["sam delete --no-prompts"]);
   assert.deepEqual(rulesOf({ ...clean, stagingCleanupFailed: null }), []);
 });
+
+test("見えない文字が足されていれば、設定の規則に関係なく人に回し、案内を添える。ほかの規則が挙げる名前にも残さない（#481）", () => {
+  const item = "src/a.ts の 3 行目：異体字セレクター（U+FE01）が 12 個";
+  const decision = judgeApproval({
+    ...clean,
+    rules: { ...baseRules, escalatePaths: ["src/"] },
+    changes: [change("src/a\u202eb.ts")],
+    hiddenCharacters: [item],
+  });
+  assert.deepEqual(
+    decision.hits.map((hit) => [hit.rule, hit.items]),
+    [
+      ["hidden_characters", [item]],
+      ["escalate_path", ["src/a[U+202E]b.ts"]],
+    ],
+  );
+  assert.match(decision.hits[0]?.detail ?? "", /`\\u202e` のようなエスケープで書けば/);
+  assert.deepEqual(rulesOf({ ...clean, hiddenCharacters: [] }), []);
+});

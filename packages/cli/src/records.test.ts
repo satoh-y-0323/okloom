@@ -442,6 +442,27 @@ test("ベースのコミットの check（baseCheck）を読む。足す前の�
   }
 });
 
+test("差分に足された見えない文字（hiddenCharacters）を読む。形が崩れていれば断る（#481）", () => {
+  const hiddenCharacters = {
+    findings: [
+      { path: "a.ts", line: 3, kinds: ["異体字セレクター"], codes: ["U+FE01"], count: 12 },
+      { path: "b.ts", line: null, kinds: ["タグ文字"], codes: ["U+E0041"], count: 1 },
+    ],
+    messages: [
+      { commit: "a".repeat(40), line: 1, kinds: ["タグ文字"], codes: ["U+E0041"], count: 1 },
+    ],
+    more: false,
+    skipped: [{ path: "x.png", reason: "binary" as const }],
+  };
+  const record = { ...runRecord("r1"), hiddenCharacters };
+  assert.deepEqual(parseRunRecord(JSON.parse(JSON.stringify(record))), { ok: true, value: record });
+  const broken = {
+    ...record,
+    hiddenCharacters: { ...hiddenCharacters, skipped: [{ path: "x", reason: "?" }] },
+  };
+  assert.equal(parseRunRecord(broken).ok, false);
+});
+
 test("サンドボックスで使おうとした srt の版（sandbox.srt）を読む。足す前の記録も読める（#382）", () => {
   const old: NonNullable<RunRecord["sandbox"]> = {
     mode: "enforce",

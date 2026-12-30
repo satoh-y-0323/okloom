@@ -52,6 +52,7 @@ import {
   outsideProcesses,
 } from "./first-e2e-check.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { withHiddenSection } from "./hidden-changes.ts";
 import { formatInitFiles } from "./init-format.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
@@ -903,21 +904,26 @@ async function build(input: {
       base: base.branch,
       head: branch,
       title: FIRST_E2E_PR_TITLE,
-      body: formatFirstE2ePullRequestBody({
-        projectPath: projectDir,
-        base,
-        declaration,
-        result: checked,
-        checks: probed.check,
-        dropped: probed.dropped,
-        checkConfigs,
-        unverified,
-        hasConfig: own !== null,
-        platform: e2ePlatformOf(process.platform) ?? process.platform,
-        summary: result.workerSummary,
-        evaluation: result.evaluation?.verdict?.summary ?? null,
-        costUsd: costs.length === 0 ? null : costs.reduce((sum, c) => sum + c, 0),
-      }),
+      body: withHiddenSection(
+        formatFirstE2ePullRequestBody({
+          projectPath: projectDir,
+          base,
+          declaration,
+          result: checked,
+          checks: probed.check,
+          dropped: probed.dropped,
+          checkConfigs,
+          unverified,
+          hasConfig: own !== null,
+          platform: e2ePlatformOf(process.platform) ?? process.platform,
+          summary: result.workerSummary,
+          evaluation: result.evaluation?.verdict?.summary ?? null,
+          costUsd: costs.length === 0 ? null : costs.reduce((sum, c) => sum + c, 0),
+        }),
+        worktree,
+        base.commit,
+        head,
+      ),
       labels:
         unverified.length === 0 && probed.dropped.length === 0 && checkConfigs.length === 0
           ? [LABEL_NEEDS_REVIEW]

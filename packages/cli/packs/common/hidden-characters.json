@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "description": "画面に表示されない文字と、文字の向きを変える文字の範囲（16 進数の番号。`-` は範囲）。差分と Issue の文に隠されていないかの見分け（src/hidden-characters.ts。docs/decisions.md「#481」）に使う。groups は種類ごとの範囲で、合わせると Unicode の Default_Ignorable_Code_Point のすべてになる。single は 1 つだけのときの扱い：always はどこにあっても止める、unattached は付く相手の文字がない所（行の先頭・空白・ASCII の文字のすぐ後）なら止める、allowed は止めない。どの種類も、2 つ以上続けば止める。spaced は、間に空白だけをはさむときの数え方：attached は、付く相手があれば数えないもの、marks と min は、空白の前後のふつうの使い方（右から左に書く文字や、空白で単語を分けない文字の文）を除くためのもの。exceptions は、公式の表にあるので止めない並び：attached は ASCII の文字に付けてよいもの、pairs は 2 つ続けてよいもの、flags は、タグ文字を使う旗の絵文字の公式の一覧。blanks は、空白の文字のほかに、何も描かれない文字",
+  "groups": [
+    {
+      "id": "variation_selector",
+      "name": "異体字セレクター",
+      "ranges": ["FE00-FE0F", "E0100-E01EF"],
+      "single": "unattached"
+    },
+    {
+      "id": "tag",
+      "name": "タグ文字",
+      "ranges": ["E0000-E007F"],
+      "single": "always"
+    },
+    {
+      "id": "bidi",
+      "name": "文字の向きを変える文字",
+      "ranges": ["202A-202E", "2066-2069"],
+      "single": "always"
+    },
+    {
+      "id": "zero_width",
+      "name": "幅のない文字",
+      "ranges": ["200B-200D", "2060-2064"],
+      "single": "allowed"
+    },
+    {
+      "id": "hangul_filler",
+      "name": "ハングルの埋め草の文字",
+      "ranges": ["115F-1160", "3164", "FFA0"],
+      "single": "unattached"
+    },
+    {
+      "id": "other_invisible",
+      "name": "そのほかの表示されない文字",
+      "ranges": [
+        "00AD",
+        "034F",
+        "061C",
+        "17B4-17B5",
+        "180B-180F",
+        "200E-200F",
+        "2065",
+        "206A-206F",
+        "FEFF",
+        "FFF0-FFF8",
+        "1BCA0-1BCA3",
+        "1D173-1D17A",
+        "E0080-E00FF",
+        "E01F0-E0FFF"
+      ],
+      "single": "allowed"
+    }
+  ],
+  "blanks": ["2800"],
+  "exceptions": {
+    "attached": [
+      { "bases": ["0023", "002A", "0030-0039"], "marks": ["FE0E-FE0F"] },
+      { "bases": ["0030"], "marks": ["FE00"] }
+    ],
+    "pairs": [
+      { "first": ["FE0F"], "second": ["200D"] },
+      { "first": ["180B-180D", "180F"], "second": ["180E"] }
+    ],
+    "flags": [
+      "1F3F4 E0067 E0062 E0065 E006E E0067 E007F",
+      "1F3F4 E0067 E0062 E0073 E0063 E0074 E007F",
+      "1F3F4 E0067 E0062 E0077 E006C E0073 E007F"
+    ],
+    "spaced": {
+      "attached": ["180B-180D", "180F", "FE00-FE0F", "E0100-E01EF"],
+      "marks": ["061C", "200B-200F"],
+      "min": 3
+    }
+  },
+  "sources": [
+    {
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt",
+      "title": "Unicode 17.0: Default_Ignorable_Code_Point（表示されない文字のすべて。groups の範囲）",
+      "retrievedAt": "2026-12-31"
+    },
+    {
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/PropList.txt",
+      "title": "Unicode 17.0: Bidi_Control・Variation_Selector（bidi と variation_selector の範囲と、exceptions.spaced の attached と、marks のうち向きの印 061C・200E-200F）",
+      "retrievedAt": "2026-12-31"
+    },
+    {
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-variation-sequences.txt",
+      "title": "Unicode 17.0: 数字・#・* に付く異体字セレクター（exceptions.attached）",
+      "retrievedAt": "2026-12-31"
+    },
+    {
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/StandardizedVariants.txt",
+      "title": "Unicode 17.0: 0 に付く異体字セレクター（exceptions.attached）と、モンゴル文字の異体字",
+      "retrievedAt": "2026-12-31"
+    },
+    {
+      "url": "https://www.unicode.org/Public/17.0.0/emoji/emoji-zwj-sequences.txt",
+      "title": "Unicode 17.0: 絵文字をつなぐ並び（exceptions.pairs の FE0F 200D）",
+      "retrievedAt": "2026-12-31"
+    },
+    {
+      "url": "https://www.unicode.org/Public/17.0.0/emoji/emoji-sequences.txt",
+      "title": "Unicode 17.0: RGI_Emoji_Tag_Sequence（タグ文字を使う旗のすべて。exceptions.flags）",
+      "retrievedAt": "2026-12-31"
+    }
+  ]
+}

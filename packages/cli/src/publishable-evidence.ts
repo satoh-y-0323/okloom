@@ -32,7 +32,7 @@ const isMedia = (content: Buffer): boolean => MEDIA.test(content.subarray(0, 16)
  * （https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md）
  */
 const LFS_MARK = /git-lfs|hawser|git-media/;
-const isLfsPointer = (text: string): boolean =>
+export const isLfsPointer = (text: string): boolean =>
   /^\s*version \S*(?:git-lfs|hawser|git-media)/.test(text) ||
   (text.length <= 1024 && LFS_MARK.test(text) && text.includes("oid sha256:"));
 

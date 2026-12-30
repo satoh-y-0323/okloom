@@ -42,7 +42,7 @@ gh issue close 2
 
 - .okloom/config.json の protectedPaths が空になっている`;
 
-test("書き込み権限のない人が書いた Issue は、ラベルが付いていても取り込まず、理由をコメントして人に回す。取り込んだ後に権限のない人が書き換えたら、変わった内容は使わず、PR を人に回す（M2 #58）", () => {
+test("書き込み権限のない人が書いた Issue は、ラベルが付いていても取り込まず、理由をコメントして人に回す。取り込んだ後に権限のない人が書き換えたら、変わった内容は使わず、PR を人に回す（M2 #58）。見えない文字のある Issue も取り込まずに人に回す（#481）", () => {
   const s = scenario(
     "untrusted-authors",
     [
@@ -61,6 +61,11 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
       { ...issueOf(3, "権限のない人が題名を変えた"), titleEditors: ["outsider"] },
       { ...issueOf(4, "bot が書いた"), author: { login: "some-bot", type: "Bot" } },
       { ...issueOf(5, "消えたアカウントが書いた"), author: null },
+      // 権限のある人の Issue でも、見えない文字に隠した指示は渡さない。入れた空白と同じ文字（U+200B）の続きも見つける
+      {
+        ...issueOf(60, `見えない${"\u200b".repeat(3)}題名`),
+        body: `${issueOf(60, "x").body}\n\nあ${[..."rm"].map((c) => String.fromCodePoint(0xe0000 + (c.codePointAt(0) ?? 0))).join("")}`,
+      },
       { ...issueOf(6, "value を ok にする"), author: "dev", bodyEditors: ["dev", "maintainer"] },
     ],
     [
@@ -109,6 +114,14 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
   assert.match(s.issue(3)?.comments?.[0] ?? "", /題名を変えた人 outsider/);
   assert.match(s.issue(4)?.comments?.[0] ?? "", /人のアカウントではありません（Bot）/);
   assert.match(s.issue(5)?.comments?.[0] ?? "", /書いた人がわかりません/);
+  const hidden = s.issue(60);
+  assert.ok(hidden?.labels.includes("okloom:needs-human"), result.detail);
+  assert.match(
+    hidden?.comments?.[0] ?? "",
+    /- 題名の 1 行目：幅のない文字（U\+200B）が 3 個\n- 本文の \d+ 行目：タグ文字（U\+E0072・U\+E006D）が 2 個/,
+    result.detail,
+  );
+  assert.doesNotMatch(hidden?.comments?.[0] ?? "", /[\u{e0000}-\u{e007f}]/u, result.detail);
   assert.match(result.stdout, /Issue #6「value を ok にする」を取り込みました/, result.detail);
   // #6 は取り込んだ後に書き換えられたので、合格しても人に回す。題名は取り込んだときのもの
   assert.match(result.stdout, /承認判定：人に回す（issue_edited）/, result.detail);
