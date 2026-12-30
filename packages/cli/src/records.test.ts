@@ -448,6 +448,9 @@ test("差分に足された見えない文字（hiddenCharacters）を読む。�
       { path: "a.ts", line: 3, kinds: ["異体字セレクター"], codes: ["U+FE01"], count: 12 },
       { path: "b.ts", line: null, kinds: ["タグ文字"], codes: ["U+E0041"], count: 1 },
     ],
+    messages: [
+      { commit: "a".repeat(40), line: 1, kinds: ["タグ文字"], codes: ["U+E0041"], count: 1 },
+    ],
     more: false,
     skipped: [{ path: "x.png", reason: "binary" as const }],
   };

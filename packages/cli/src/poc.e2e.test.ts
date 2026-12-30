@@ -446,6 +446,32 @@ test("案を選ぶコメントを読めなければ、書き直しの案内を 1
   }
 });
 
+test("案を選ぶコメントに見えない文字があれば、使わずに人に回し、直し方を案内する（#481）", () => {
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.replies = [
+      { body: "## 選んだ案\nA\n\n## 理由\nよい\u202e", createdAt: "2099-01-01T00:00:00Z" },
+    ];
+  });
+  const result = poc("--issue", "7");
+  assert.equal(result.status, 1, result.detail);
+  const comment = (issueOf(7).comments ?? []).at(-1) ?? "";
+  assert.match(
+    comment,
+    /案を選ぶコメントの 5 行目：文字の向きを変える文字（U\+202E）/,
+    result.detail,
+  );
+  assert.match(comment, /元のコメントを編集するか消して/, result.detail);
+  assert.ok(issueOf(7).labels.includes(LABEL_NEEDS_HUMAN), result.detail);
+  // 人が確かめて、ラベルを外した後
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.labels = issue.labels.filter((label) => label !== LABEL_NEEDS_HUMAN);
+  });
+});
+
 test("書き込み権限のある人が選んだ案から ADR の PR を作り、選ばれなかった試作を片付ける", () => {
   setState((value) => {
     const issue = value.issues.find((i) => i.number === 7);

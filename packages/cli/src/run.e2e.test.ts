@@ -327,8 +327,16 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
         writeFiles: {
           ...retried.writeFiles,
           "src/note.txt": "1 行目\nあ\ufe01\u{e0101}\n",
-          "src/data.bin": "\0\u0001\u0002\u0003",
         },
+        commands: [
+          // UTF-8 として正しくない中身（PNG の先頭）。writeFiles では文字しか書けない
+          [
+            process.execPath,
+            "-e",
+            'require("node:fs").writeFileSync("src/data.bin", Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"))',
+          ],
+          ...(retried.commands ?? []),
+        ],
         result: "あ\ufe01\u{e0101} を足しました",
       },
       evaluator(true),
@@ -414,6 +422,11 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
     /あ\[U\+FE01・U\+E0101 など、見えない文字 2 個\] を足しました/,
     result.detail,
   );
+  assert.match(
+    pr.body,
+    /確かめられなかったファイル：1 件。`app\/src\/data\.bin`（バイナリ）/,
+    result.detail,
+  );
   assert.doesNotMatch(pr.body, /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u, result.detail);
   assert.deepEqual(
     summary.hiddenCharacters,
@@ -427,6 +440,7 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
           count: 2,
         },
       ],
+      messages: [],
       more: false,
       skipped: [{ path: "app/src/data.bin", reason: "binary" }],
     },

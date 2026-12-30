@@ -194,6 +194,8 @@ export type ChangedContent = {
   readonly after: Buffer | null;
   /** head でサブモジュールか（中身はこのリポジトリにない） */
   readonly submodule: boolean;
+  /** パスのうち、base になかった部分（新しいディレクトリの名前から後ろ）。base に同じパスがあれば null */
+  readonly newName: string | null;
 };
 
 /** base から head までに変わったファイルの中身を、ハッシュを確かめて返す。base と head はコミットの ID */
@@ -201,8 +203,9 @@ export function changedContents(worktree: string, base: string, head: string): C
   const { changed, trees, baseTree } = verifyCommits(worktree, base, head);
   const found: ChangedContent[] = [];
   const headTree = treeOfCommit(changed.get(head) as GitObject);
-  const queue: { prefix: string; before: string | null; after: string | null }[] = [
-    { prefix: "", before: baseTree, after: headTree },
+  /** known は、prefix のうち base にもあるディレクトリの長さ */
+  const queue: { prefix: string; known: number; before: string | null; after: string | null }[] = [
+    { prefix: "", known: 0, before: baseTree, after: headTree },
   ];
   const entriesOf = (tree: string | null) =>
     new Map((tree === null ? [] : (trees.get(tree) ?? [])).map((entry) => [entry.name, entry]));
@@ -218,7 +221,8 @@ export function changedContents(worktree: string, base: string, head: string): C
       if (a?.oid === b?.oid && a?.mode === b?.mode) continue;
       const path = `${next.prefix}${Buffer.from(name, "latin1").toString("utf8")}`;
       if (treeOf(a) !== null || treeOf(b) !== null) {
-        queue.push({ prefix: `${path}/`, before: treeOf(a), after: treeOf(b) });
+        const known = a === undefined ? next.known : path.length + 1;
+        queue.push({ prefix: `${path}/`, known, before: treeOf(a), after: treeOf(b) });
       }
       const isFile = (entry: TreeEntry | undefined) => entry !== undefined && !isTreeEntry(entry);
       if (!isFile(a) && !isFile(b)) continue;
@@ -227,6 +231,7 @@ export function changedContents(worktree: string, base: string, head: string): C
         before: dataOf(a),
         after: dataOf(b),
         submodule: b?.mode === "160000",
+        newName: a === undefined ? path.slice(next.known) : null,
       });
     }
   }
@@ -627,13 +632,18 @@ export const changedPaths = (worktree: string, base: string, head: string): stri
   nulList(judgedNameStatus(worktree, base, head)).filter((_, i) => i % 2 === 1);
 
 /** NUL を除いた中身のほとんどが、文字として読めるか */
-export function looksLikeText(data: Buffer): boolean {
+export const looksLikeText = (data: Buffer): boolean => unreadableShare(data) <= 0.4;
+
+/** NUL を除いた中身のうち、文字として読めない所の割合。NUL だけなら 1 */
+export function unreadableShare(data: Buffer): number {
   const text = data.toString("utf8").replaceAll("\0", "");
-  if (text === "") return false;
-  // 文字にならない所と、改行・タブ・改頁のほかの制御文字
+  if (text === "") return 1;
+  // 文字にならない所と、改行・タブ・改頁のほかの制御文字。大きなファイルでも場所を取らないよう、1 つずつ数える
   // biome-ignore lint/suspicious/noControlCharactersInRegex: 制御文字を数える
-  const unreadable = text.match(/[\u0001-\u0008\u000b\u000e-\u001a\u001c-\u001f\u007f\ufffd]/g);
-  return (unreadable?.length ?? 0) / text.length <= 0.4;
+  const unreadable = /[\u0001-\u0008\u000b\u000e-\u001a\u001c-\u001f\u007f\ufffd]/g;
+  let count = 0;
+  while (unreadable.test(text)) count++;
+  return count / text.length;
 }
 
 type DiffGit = (

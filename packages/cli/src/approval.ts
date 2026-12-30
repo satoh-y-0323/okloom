@@ -329,7 +329,7 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
   if (hidden.length > 0) {
     hits.push({
       rule: "hidden_characters",
-      detail: `差分に、画面に表示されない文字の並びか、文字の向きを変える文字が足されています。${HIDDEN_CHARACTERS_ADVICE}`,
+      detail: `差分かコミットのメッセージに、画面に表示されない文字の並びか、文字の向きを変える文字が足されています。${HIDDEN_CHARACTERS_ADVICE}`,
       items: [...hidden],
     });
   }

@@ -3,11 +3,12 @@
  *
  * 範囲と例外は、出典付きのデータ `packages/cli/packs/common/hidden-characters.json` に置く。ここは、文の中の並びから止めるものを
  * 決めるだけで、ファイルの種類や言語では分けない。止めるもの（1 行の中で見る）：
- * - 表示されない文字が 2 つ以上続く。種類が混ざっても、間に空白だけがあっても、続いているとみなす
+ * - 表示されない文字が 2 つ以上続く。種類が混ざっても、間に空白だけがあっても、続いているとみなす。空白をはさむときの数え方は
+ *   データの exceptions.spaced
  * - 1 つだけでも、タグ文字・文字の向きを変える文字
  * - 1 つだけでも、行の先頭・空白・ASCII の文字のすぐ後にある、異体字セレクターとハングルの埋め草の文字
  *
- * 公式の表にある並び（絵文字・数字のキー・地域の旗など）と、ファイルの先頭の BOM は止めない
+ * 公式の表にある並び（絵文字・数字のキー・旗など）と、ファイルの先頭の BOM は止めない
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -38,12 +39,11 @@ export type HiddenCharacterData = {
       readonly first: readonly string[];
       readonly second: readonly string[];
     }[];
-    readonly flag: {
-      readonly base: string;
-      readonly tags: readonly string[];
+    readonly flags: readonly string[];
+    readonly spaced: {
+      readonly attached: readonly string[];
+      readonly marks: readonly string[];
       readonly min: number;
-      readonly max: number;
-      readonly end: string;
     };
   };
   readonly sources: readonly {
@@ -74,12 +74,16 @@ const PAIRS = exceptions.pairs.map(({ first, second }) => ({
   first: oneOf(first),
   second: oneOf(second),
 }));
-const { flag } = exceptions;
-/** 地域の旗の絵文字か、表示されない文字 1 つ */
-const TOKEN = new RegExp(
-  `\\u{${flag.base}}[${classOf(flag.tags)}]{${flag.min},${flag.max}}\\u{${flag.end}}|[${INVISIBLE}]`,
-  "gu",
+const SPACED = {
+  attached: oneOf(exceptions.spaced.attached),
+  marks: oneOf(exceptions.spaced.marks),
+  min: exceptions.spaced.min,
+};
+const FLAGS = exceptions.flags.map((codes) =>
+  codes.replace(/[0-9A-F]+ ?/g, (c) => `\\u{${c.trim()}}`),
 );
+/** 旗の絵文字か、表示されない文字 1 つ */
+const TOKEN = new RegExp([...FLAGS, `[${INVISIBLE}]`].join("|"), "gu");
 const HAS_INVISIBLE = new RegExp(`[${INVISIBLE}]`, "u");
 const ONLY_BLANK = new RegExp(`^[${BLANK}]*$`, "u");
 /** 表示されない文字が付く相手にならないもの：空白と ASCII の文字 */
@@ -108,6 +112,13 @@ type Run = {
   second: Token | null;
   end: number;
   count: number;
+  /** 間に何もはさまずに続く所があるか */
+  adjacent: boolean;
+  /** 1 つだけでも止めるものがあるか */
+  forced: boolean;
+  /** 空白をはさむ並びとして数えるもの（データの exceptions.spaced） */
+  spaced: number;
+  onlyMarks: boolean;
   readonly chars: Set<string>;
   readonly kinds: Set<string>;
 };
@@ -131,11 +142,12 @@ function unattached(line: string, { char, at }: Token): boolean {
 
 const groupOf = (char: string) => GROUPS.find((group) => group.has.test(char));
 
-/** 続いている並びを止めるか */
-function stops(line: string, { first, second, count, end }: Run): boolean {
-  const single = groupOf(first.char)?.single;
-  if (single === "always" || (single === "unattached" && unattached(line, first))) return true;
+/** 続いている並びを止めるか。runsOnly なら、1 つだけのものは止めない */
+function stops(line: string, run: Run, runsOnly: boolean): boolean {
+  const { first, second, count, end } = run;
+  if (run.forced && !runsOnly) return true;
   if (second === null) return false;
+  if (!run.adjacent) return run.spaced >= (run.onlyMarks ? SPACED.min : 2);
   // 公式の並びは、間に何もはさまず、後ろに見える文字がある
   return !(
     count === 2 &&
@@ -147,33 +159,53 @@ function stops(line: string, { first, second, count, end }: Run): boolean {
 }
 
 /** 1 行の中の、止める並び */
-function* runsIn(line: string): Generator<Run> {
+function* runsIn(line: string, runsOnly = false): Generator<Run> {
   if (!HAS_INVISIBLE.test(line)) return;
   let run: Run | null = null;
   for (const { 0: char, index: at } of line.matchAll(TOKEN)) {
     // 旗の絵文字は、見える文字
     const visible = char.length > 2;
     if (run !== null && (visible || !ONLY_BLANK.test(line.slice(run.end, at)))) {
-      if (stops(line, run)) yield run;
+      if (stops(line, run, runsOnly)) yield run;
       run = null;
     }
     if (visible) continue;
     const token = { char, at };
-    run ??= { first: token, second: null, end: at, count: 0, chars: new Set(), kinds: new Set() };
+    const adjacent = run !== null && run.end === at;
+    run ??= {
+      first: token,
+      second: null,
+      end: at,
+      count: 0,
+      adjacent: false,
+      forced: false,
+      spaced: 0,
+      onlyMarks: true,
+      chars: new Set(),
+      kinds: new Set(),
+    };
+    const group = groupOf(char);
+    const loose = !adjacent && unattached(line, token);
+    run.adjacent ||= adjacent;
+    run.forced ||= group?.single === "always" || (group?.single === "unattached" && loose);
+    if (adjacent || loose || !SPACED.attached.test(char)) {
+      run.spaced++;
+      run.onlyMarks &&= SPACED.marks.test(char);
+    }
     if (run.count === 1) run.second = token;
     run.count++;
     run.end = at + char.length;
     if (run.chars.size < MAX_CODES) run.chars.add(char);
-    run.kinds.add(groupOf(char)?.name ?? "");
+    run.kinds.add(group?.name ?? "");
   }
-  if (run !== null && stops(line, run)) yield run;
+  if (run !== null && stops(line, run, runsOnly)) yield run;
 }
 
-/** 1 行の中の、止めるもの。頭から max 個まで */
-export function hiddenInLine(line: string, max: number): HiddenRun[] {
+/** 1 行の中の、止めるもの。頭から max 個まで。runsOnly なら、続いている並びだけ */
+export function hiddenInLine(line: string, max: number, runsOnly = false): HiddenRun[] {
   const found: HiddenRun[] = [];
   if (max <= 0) return found;
-  for (const run of runsIn(line)) {
+  for (const run of runsIn(line, runsOnly)) {
     found.push({ kinds: [...run.kinds], codes: [...run.chars].map(codeOf), count: run.count });
     if (found.length >= max) break;
   }
@@ -249,5 +281,5 @@ export function hiddenIssueComment(found: readonly string[], label: string): str
 
 ${found.map((line) => `- ${line}`).join("\n")}
 
-ほかの文書から貼った文に混ざることもあります。何が入っているかを確かめ、その文字を消して書き直してから、\`${label}\` を外してください。文字のことを説明するときは、\`U+202E\` のように番号で書けば止まりません。`;
+ほかの文書から貼った文に混ざることもあります。何が入っているかを確かめ、その文字を消して書き直してから、\`${label}\` を外してください。コメントにあるなら、新しく書き足すだけでは進まないので、元のコメントを編集するか消してください。文字のことを説明するときは、\`U+202E\` のように番号で書けば止まりません。`;
 }

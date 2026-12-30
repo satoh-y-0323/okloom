@@ -4403,6 +4403,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     perf: log.record.perf ?? null,
     staging: log.record.staging ?? null,
     baseCheck: log.record.baseCheck ?? null,
+    hiddenCharacters: log.record.hiddenCharacters,
     testQuality: context.testQuality,
     testTimes: readTestTimes(log.record, dirname(runDir)),
     sandbox: log.record.sandbox ?? null,

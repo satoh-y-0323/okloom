@@ -20,8 +20,10 @@ import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { formatterCommands } from "./baseline-format.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
+import { commitIdOf } from "./commit-view.ts";
 import { CONFIG_FILE, ConfigError, e2eTestsJudged, parseConfig } from "./config.ts";
 import { LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { withHiddenSection } from "./hidden-changes.ts";
 import { openForge } from "./open-forge.ts";
 import { type Executor, inspectRepository, outcomeOf, shellExecutor } from "./readiness.ts";
 import { isPlainFileInside } from "./real-path.ts";
@@ -398,6 +400,22 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       return 0;
     }
     mustGit(["commit", "--quiet", "-m", "Okloom のルール変換（okloom rules --run）"], worktree);
+    // push した後に組み立てで落ちて、PR のないブランチが残らないようにする
+    const body = withHiddenSection(
+      formatRulesPullRequestBody({
+        projectPath: info.rootInRepo,
+        proposal,
+        files,
+        configChange: config.change,
+        existingViolations,
+        base: { branch: base, commit: baseCommit },
+        claudeCostUsd: run.output.costUsd,
+        formatNote,
+      }),
+      worktree,
+      baseCommit,
+      commitIdOf(worktree, "HEAD"),
+    );
     const pushResult = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
     if (!pushResult.ok) {
       output.stderr(
@@ -414,16 +432,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
         base,
         head: branch,
         title: "Okloom のルール変換：チェック・hook とスキルへの振り分け",
-        body: formatRulesPullRequestBody({
-          projectPath: info.rootInRepo,
-          proposal,
-          files,
-          configChange: config.change,
-          existingViolations,
-          base: { branch: base, commit: baseCommit },
-          claudeCostUsd: run.output.costUsd,
-          formatNote,
-        }),
+        body,
         labels: [LABEL_NEEDS_REVIEW],
       });
     } catch (error) {

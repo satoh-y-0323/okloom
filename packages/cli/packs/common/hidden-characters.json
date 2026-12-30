@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "画面に表示されない文字と、文字の向きを変える文字の範囲（16 進数の番号。`-` は範囲）。差分と Issue の文に隠されていないかの見分け（src/hidden-characters.ts。docs/decisions.md「#481」）に使う。groups は種類ごとの範囲で、合わせると Unicode の Default_Ignorable_Code_Point のすべてになる。single は 1 つだけのときの扱い：always はどこにあっても止める、unattached は付く相手の文字がない所（行の先頭・空白・ASCII の文字のすぐ後）なら止める、allowed は止めない。どの種類も、2 つ以上続けば止める。exceptions は、公式の表にあるので止めない並び：attached は ASCII の文字に付けてよいもの、pairs は 2 つ続けてよいもの、flag は旗の絵文字の中のタグ文字。blanks は、空白の文字のほかに、何も描かれない文字",
+  "description": "画面に表示されない文字と、文字の向きを変える文字の範囲（16 進数の番号。`-` は範囲）。差分と Issue の文に隠されていないかの見分け（src/hidden-characters.ts。docs/decisions.md「#481」）に使う。groups は種類ごとの範囲で、合わせると Unicode の Default_Ignorable_Code_Point のすべてになる。single は 1 つだけのときの扱い：always はどこにあっても止める、unattached は付く相手の文字がない所（行の先頭・空白・ASCII の文字のすぐ後）なら止める、allowed は止めない。どの種類も、2 つ以上続けば止める。spaced は、間に空白だけをはさむときの数え方：attached は、付く相手があれば数えないもの、marks と min は、空白の前後のふつうの使い方（右から左に書く文字や、空白で単語を分けない文字の文）を除くためのもの。exceptions は、公式の表にあるので止めない並び：attached は ASCII の文字に付けてよいもの、pairs は 2 つ続けてよいもの、flags は、タグ文字を使う旗の絵文字の公式の一覧。blanks は、空白の文字のほかに、何も描かれない文字",
   "groups": [
     {
       "id": "variation_selector",
@@ -64,12 +64,15 @@
       { "first": ["FE0F"], "second": ["200D"] },
       { "first": ["180B-180D", "180F"], "second": ["180E"] }
     ],
-    "flag": {
-      "base": "1F3F4",
-      "tags": ["E0030-E0039", "E0061-E007A"],
-      "min": 3,
-      "max": 7,
-      "end": "E007F"
+    "flags": [
+      "1F3F4 E0067 E0062 E0065 E006E E0067 E007F",
+      "1F3F4 E0067 E0062 E0073 E0063 E0074 E007F",
+      "1F3F4 E0067 E0062 E0077 E006C E0073 E007F"
+    ],
+    "spaced": {
+      "attached": ["180B-180D", "180F", "FE00-FE0F", "E0100-E01EF"],
+      "marks": ["061C", "200B-200F"],
+      "min": 3
     }
   },
   "sources": [
@@ -80,7 +83,7 @@
     },
     {
       "url": "https://www.unicode.org/Public/17.0.0/ucd/PropList.txt",
-      "title": "Unicode 17.0: Bidi_Control・Variation_Selector（bidi と variation_selector の範囲）",
+      "title": "Unicode 17.0: Bidi_Control・Variation_Selector（bidi と variation_selector の範囲と、exceptions.spaced の attached と、marks のうち向きの印 061C・200E-200F）",
       "retrievedAt": "2026-12-31"
     },
     {
@@ -99,8 +102,8 @@
       "retrievedAt": "2026-12-31"
     },
     {
-      "url": "https://www.unicode.org/reports/tr51/#valid-emoji-tag-sequences",
-      "title": "UTS #51: 地域の旗のタグの並び（exceptions.flag）",
+      "url": "https://www.unicode.org/Public/17.0.0/emoji/emoji-sequences.txt",
+      "title": "Unicode 17.0: RGI_Emoji_Tag_Sequence（タグ文字を使う旗のすべて。exceptions.flags）",
       "retrievedAt": "2026-12-31"
     }
   ]

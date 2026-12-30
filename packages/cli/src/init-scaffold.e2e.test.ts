@@ -124,7 +124,7 @@ function worker(withCheck: boolean): FakeRun {
     writeFiles: skeleton(withCheck),
     commands: [
       ["git", "add", "-A"],
-      ["git", "commit", "--quiet", "-m", withCheck ? "check の script を足す" : "骨組み"],
+      ["git", "commit", "--quiet", "-m", withCheck ? "check の script を足す\u202e" : "骨組み"],
     ],
     result: withCheck ? "check の script を足しました" : "骨組みを作りました",
     costUsd: 0.5,
@@ -186,6 +186,11 @@ test("骨組みを作り、差し戻しの後に合格したら、評価セッ�
   assert.match(pr.body, /squash しないで取り込んでください/);
   assert.match(pr.body, /npm audit --audit-level=low`: 通る/);
   assert.match(pr.body, /準備完了/);
+  // 見えない文字の場所を並べる（#481）
+  assert.match(
+    pr.body,
+    /### 見えない文字\n[^#]*コミット [0-9a-f]{7} のメッセージの 1 行目：文字の向きを変える文字（U\+202E）/,
+  );
   assert.match(pr.body, /docs\/adr\/7-poc\.md/);
 
   // ブランチ：作業役の 2 つのコミット → 評価セット → 設定と報告
@@ -193,7 +198,7 @@ test("骨組みを作り、差し戻しの後に合格したら、評価セッ�
   assert.deepEqual(log, [
     "okloom Okloom の設定と準備の報告（okloom init --commands --run）",
     "okloom 初期の評価セット（Okloom に同梱した共通の評価セット）",
-    "okloom-test check の script を足す",
+    "okloom-test check の script を足す\u202e",
     "okloom-test 骨組み",
   ]);
   const skeletonCommit = git(["rev-parse", `${pr.head}~2`], remote);

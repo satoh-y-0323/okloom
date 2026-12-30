@@ -52,7 +52,7 @@ import {
   outsideProcesses,
 } from "./first-e2e-check.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
-import { hiddenSection } from "./hidden-changes.ts";
+import { withHiddenSection } from "./hidden-changes.ts";
 import { formatInitFiles } from "./init-format.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
@@ -900,26 +900,30 @@ async function build(input: {
     const forge = openForge({ cwd: top, repo: options.repo, env });
     forge.ensureLabels();
     const costs = knownCostsUsd(log.record);
-    const hidden = hiddenSection(worktree, base.commit, head);
     const url = forge.createPullRequest({
       base: base.branch,
       head: branch,
       title: FIRST_E2E_PR_TITLE,
-      body: `${formatFirstE2ePullRequestBody({
-        projectPath: projectDir,
-        base,
-        declaration,
-        result: checked,
-        checks: probed.check,
-        dropped: probed.dropped,
-        checkConfigs,
-        unverified,
-        hasConfig: own !== null,
-        platform: e2ePlatformOf(process.platform) ?? process.platform,
-        summary: result.workerSummary,
-        evaluation: result.evaluation?.verdict?.summary ?? null,
-        costUsd: costs.length === 0 ? null : costs.reduce((sum, c) => sum + c, 0),
-      })}${hidden === "" ? "" : `\n\n${hidden}\n`}`,
+      body: withHiddenSection(
+        formatFirstE2ePullRequestBody({
+          projectPath: projectDir,
+          base,
+          declaration,
+          result: checked,
+          checks: probed.check,
+          dropped: probed.dropped,
+          checkConfigs,
+          unverified,
+          hasConfig: own !== null,
+          platform: e2ePlatformOf(process.platform) ?? process.platform,
+          summary: result.workerSummary,
+          evaluation: result.evaluation?.verdict?.summary ?? null,
+          costUsd: costs.length === 0 ? null : costs.reduce((sum, c) => sum + c, 0),
+        }),
+        worktree,
+        base.commit,
+        head,
+      ),
       labels:
         unverified.length === 0 && probed.dropped.length === 0 && checkConfigs.length === 0
           ? [LABEL_NEEDS_REVIEW]

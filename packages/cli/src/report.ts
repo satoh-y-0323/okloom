@@ -20,6 +20,7 @@ import {
   type GateStage,
   STAGE_LABELS,
 } from "./gate.ts";
+import { type HiddenChanges, hiddenSkippedLine } from "./hidden-changes.ts";
 import { formatSeverity } from "./incident.ts";
 import type { LoginRefreshRecord } from "./login-refresh.ts";
 import { formatPerfSection, type PerfRecord } from "./perf.ts";
@@ -190,6 +191,8 @@ export type PullRequestInput = {
   readonly changedFiles: readonly string[];
   /** 承認判定（approval.ts） */
   readonly approval: ApprovalDecision;
+  /** 見えない文字の確かめの結果（run.json の hiddenCharacters）。省略時は何も書かない */
+  readonly hiddenCharacters?: HiddenChanges | undefined;
   /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null か省略 */
   readonly baselineUpdate?: BaselineUpdate | null;
   /** 障害の Issue なら、その印と重大度（run.json の incident）。障害でなければ null か省略 */
@@ -311,6 +314,9 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     formatApprovalReport(input.approval),
     "",
+    ...(input.hiddenCharacters === undefined || input.hiddenCharacters.skipped.length === 0
+      ? []
+      : [hiddenSkippedLine(input.hiddenCharacters), ""]),
     ...(input.sandbox === undefined || input.sandbox === null
       ? []
       : [formatSandboxSection(input.sandbox), ""]),

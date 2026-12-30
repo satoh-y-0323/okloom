@@ -272,6 +272,31 @@ test("前提が足りなければ claude を起動せず、足りない項目だ
   assert.equal(claudeCalls().length, 0);
 });
 
+test("答えに見えない文字があれば、使わずに人に回す（#481）", () => {
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 1);
+    assert.ok(issue);
+    issue.replies = [{ body: "### 予算\n月 1 万円\u202e", createdAt: "2099-01-01T00:00:00Z" }];
+  });
+  const result = tech("--issue", "1");
+  assert.equal(result.status, 1, result.detail);
+  const issue = issueOf(1);
+  assert.match(
+    (issue.comments ?? []).at(-1) ?? "",
+    /答えのコメント（[^）]+）の 2 行目：文字の向きを変える文字（U\+202E）/,
+    result.detail,
+  );
+  assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), result.detail);
+  assert.equal(claudeCalls().length, 0, result.detail);
+  // 人が確かめて、質問を待つ所に戻した後
+  setState((value) => {
+    const target = value.issues.find((i) => i.number === 1);
+    assert.ok(target);
+    target.labels = [LABEL_TECH, LABEL_WAITING_INFO];
+    target.replies = [];
+  });
+});
+
 test("書き込み権限のある人の答えで前提がそろうと、候補を確かめて並べ、PoC の Issue を作って候補をコメントする", () => {
   setState((value) => {
     const issue = value.issues.find((i) => i.number === 1);
@@ -404,7 +429,7 @@ test("PoC で人が選ぶまでは待ち、選ばれたら選んだ構成を .ok
   assert.equal(claudeCalls().length, 1);
 });
 
-test("「なし」を選んだら人に回し、PR を作らない", () => {
+test("「なし」を選んだときと、案を選ぶコメントに見えない文字があるとき（#481）は、人に回し、PR を作らない", () => {
   setState((value) => {
     const issue = value.issues.find((i) => i.number === 1);
     assert.ok(issue);
@@ -420,6 +445,21 @@ test("「なし」を選んだら人に回し、PR を作らない", () => {
   const issue = issueOf(1);
   assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
   assert.match((issue.comments ?? []).at(-1) ?? "", /どの案も選ばれませんでした/);
+  // 選ぶコメントに見えない文字があれば、中身を使わずに人に回す（#481）
+  setState((value) => {
+    const target = value.issues.find((i) => i.number === 1);
+    const poc = value.issues.find((i) => i.labels.includes(LABEL_POC));
+    assert.ok(target && poc?.replies?.[0]);
+    target.labels = [LABEL_TECH, LABEL_TECH_PROPOSED];
+    poc.replies = [{ ...poc.replies[0], body: `${poc.replies[0].body}\u202e` }];
+  });
+  const hidden = tech("--issue", "1");
+  assert.equal(hidden.status, 1, hidden.detail);
+  assert.match(
+    (issueOf(1).comments ?? []).at(-1) ?? "",
+    /案を選ぶコメントの 5 行目：文字の向きを変える文字（U\+202E）/,
+    hidden.detail,
+  );
   assert.equal((state().pullRequests ?? []).length, 1);
 });
 

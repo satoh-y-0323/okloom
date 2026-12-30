@@ -434,6 +434,16 @@ test("okloom security --fix：フォークがなければ止めて作り方を�
   assert.match(inside.stderr, /作業ツリーの中/, inside.detail);
   rmSync(join(fixture.repo, "notes"), { recursive: true, force: true });
 
+  const hiddenTask = join(fixture.repo, "..", "hidden-task.md");
+  writeFileSync(hiddenTask, `${TASK}\nあ\u202eい\n`);
+  const hidden = okloom(fixture, ["security", GHSA, "--fix", "--task", hiddenTask, "--run"]);
+  assert.equal(hidden.status, 1, hidden.detail);
+  assert.match(
+    hidden.stderr,
+    /の \d+ 行目：文字の向きを変える文字（U\+202E）が 1 個/,
+    hidden.detail,
+  );
+
   const noTask = okloom(fixture, ["security", GHSA, "--fix", "--run"]);
   assert.equal(noTask.status, 1, noTask.detail);
   assert.match(noTask.stderr, /--task/, noTask.detail);

@@ -1668,6 +1668,17 @@ function hiddenChangesOf(value: unknown, path: string): HiddenChanges {
         count: integerAt(f, "count", at, 1),
       };
     }),
+    messages: arrayAt(o, "messages", path).map((entry, i) => {
+      const at = `${path}.messages[${i}]`;
+      const m = objectAt(entry, at);
+      return {
+        commit: stringAt(m, "commit", at),
+        line: integerAt(m, "line", at, 1),
+        kinds: stringsAt(m, "kinds", at),
+        codes: stringsAt(m, "codes", at),
+        count: integerAt(m, "count", at, 1),
+      };
+    }),
     more: booleanAt(o, "more", path),
     skipped: arrayAt(o, "skipped", path).map((entry, i) => {
       const at = `${path}.skipped[${i}]`;

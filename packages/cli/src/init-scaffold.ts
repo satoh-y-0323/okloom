@@ -29,7 +29,7 @@ import { discoverCommands } from "./command-discovery.ts";
 import { assertReadyToPush, ownCommit } from "./commit-view.ts";
 import { CONFIG_FILE, type OkloomConfig, validateConfig } from "./config.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
-import { hiddenSection } from "./hidden-changes.ts";
+import { withHiddenSection } from "./hidden-changes.ts";
 import { commandsCommand } from "./init-commands.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
@@ -736,32 +736,36 @@ async function build(input: {
     }
     const forge = openForge({ cwd: top, repo: options.repo, env });
     forge.ensureLabels();
-    const hidden = hiddenSection(worktree, base.commit, head);
     const url = forge.createPullRequest({
       base: base.branch,
       head: branch,
       title: SCAFFOLD_PR_TITLE,
-      body: `${formatScaffoldPullRequestBody({
-        target,
-        adr: adr?.path ?? null,
-        base,
-        skeletonCommit,
-        evals,
-        configWritten: rendered.text !== null,
-        configProblems,
-        ready,
-        readyProblem: judged.ok ? null : judged.reason,
-        dependencies,
-        fetchedOn: now.toISOString().slice(0, 10),
-        cutoff: resolutionCutoff(now),
-        audit,
-        unverified,
-        declared: declaredText,
-        declaredRemoved: removeDeclared,
-        summary: result.workerSummary,
-        evaluation: result.evaluation?.verdict?.summary ?? null,
-        costUsd: cost(),
-      })}${hidden === "" ? "" : `\n\n${hidden}\n`}`,
+      body: withHiddenSection(
+        formatScaffoldPullRequestBody({
+          target,
+          adr: adr?.path ?? null,
+          base,
+          skeletonCommit,
+          evals,
+          configWritten: rendered.text !== null,
+          configProblems,
+          ready,
+          readyProblem: judged.ok ? null : judged.reason,
+          dependencies,
+          fetchedOn: now.toISOString().slice(0, 10),
+          cutoff: resolutionCutoff(now),
+          audit,
+          unverified,
+          declared: declaredText,
+          declaredRemoved: removeDeclared,
+          summary: result.workerSummary,
+          evaluation: result.evaluation?.verdict?.summary ?? null,
+          costUsd: cost(),
+        }),
+        worktree,
+        base.commit,
+        head,
+      ),
       labels:
         ready?.ready === true && unverified.length === 0
           ? [LABEL_NEEDS_REVIEW]

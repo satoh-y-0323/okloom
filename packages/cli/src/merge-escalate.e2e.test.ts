@@ -203,7 +203,7 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
   }
   assert.match(
     pr?.comments?.[0] ?? "",
-    /app\/new\.txt の 1 行目：異体字セレクター（U\+FE01・U\+FE02）が 2 個/,
+    / {2}- `app\/new\.txt の 1 行目：異体字セレクター（U\+FE01・U\+FE02）が 2 個`/,
     result.detail,
   );
   assert.equal(f.remoteMain(), side, result.detail);

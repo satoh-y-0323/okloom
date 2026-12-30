@@ -870,7 +870,10 @@ const formatHits = (approval: ApprovalDecision): string =>
   approval.hits
     .flatMap((hit) => [
       `- \`${hit.rule}\`：${hit.detail}`,
-      ...(ITEMIZED.includes(hit.rule) ? hit.items : []).map((item) => `  - ${item}`),
+      ...(ITEMIZED.includes(hit.rule) ? hit.items : []).map((item) =>
+        // ファイルの名前を含むので、PR の本文と同じくコードで囲む
+        hit.rule === "hidden_characters" ? `  - \`${item}\`` : `  - ${item}`,
+      ),
     ])
     .join("\n");
 
