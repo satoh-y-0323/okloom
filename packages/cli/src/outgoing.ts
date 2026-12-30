@@ -6,12 +6,14 @@
  *
  * 1. 秘密を伏せる（redact.ts。`[REDACTED]` か `[REDACTED:<環境変数の名前>]`）
  * 2. 手元のパスを直す（local-paths.ts。リポジトリの中は相対パス、家は `~`、ほかは `<手元のパス>/<名前>`）
- * 3. 置き場所で働く書き方を、文字として表示されるだけにする：メンション・Issue を閉じる語・HTML のコメント・文字の参照・
+ * 3. 見えない文字の並びと、文字の向きを変える文字を、番号の表記にする（hidden-characters.ts。#481）
+ * 4. 置き場所で働く書き方を、文字として表示されるだけにする：メンション・Issue を閉じる語・HTML のコメント・文字の参照・
  *    GitLab のクイックアクション。間に幅のない空白（U+200B）を 1 つ入れるので、見た目は変わらない
  *
  * Okloom 自身の隠し印（hidden-marks.ts）と、`closes` で渡した番号の `Closes #<番号>` の行は、そのまま残す
  */
 import type { Forge, OutgoingText, RawForge } from "./forge.ts";
+import { showHidden, withoutLoneSpaces } from "./hidden-characters.ts";
 import { marksIn } from "./hidden-marks.ts";
 import { createPathHider } from "./local-paths.ts";
 import {
@@ -45,7 +47,7 @@ export type Outgoing = (text: string, kind: TextKind) => OutgoingText;
 export function createOutgoing(options: OutgoingOptions): Outgoing {
   const redact = createRedactor(process.env, options.env ?? {});
   const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
-  const hide = (text: string): string => hidePaths(redact(text));
+  const hide = (text: string): string => showHidden(hidePaths(redact(text)));
   return (text, kind) => {
     // 残すものを私用の文字に置き換えておく。元の文にある私用の文字は、取り違えないように消す
     const kept: { readonly holder: string; readonly text: string }[] = [];
@@ -396,11 +398,10 @@ function inertAround(parts: readonly string[]): string {
 
 /**
  * Okloom が作った Issue を読むときは、入れた空白を除く（コマンドやパッケージの名前をそのまま使えるように）。HTML のコメントの
- * 始まりに入れたものは、Okloom の印と取り違えないように残す
+ * 始まりに入れたものは、Okloom の印と取り違えないように残す。続いているものは、取り込むときに見つけられるように残す（#481）
  */
 function withoutBreaks<T extends { readonly title: string; readonly body: string }>(issue: T): T {
-  const strip = (text: string): string => text.replace(/(?<!<)\u200b/g, "");
-  return { ...issue, title: strip(issue.title), body: strip(issue.body) };
+  return { ...issue, title: withoutLoneSpaces(issue.title), body: withoutLoneSpaces(issue.body) };
 }
 
 // ---- 口を包む ----

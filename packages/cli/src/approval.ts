@@ -8,7 +8,7 @@
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
  * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、プロファイルが waterfall（M5 #166）、
  *   重大度が high の障害・セキュリティの事案のラベル（M6 #199）、Issue の okloom:no-auto-merge（#288）、
- *   設定に規則（approval）がない、プロジェクトの外を変えた、
+ *   設定に規則（approval）がない、見えない文字を足した（#481）、プロジェクトの外を変えた、
  *   依存の定義ファイルを変えた（依存の脆弱性を直す更新は、設定の approval.vulnerabilityUpdates の条件と lock ファイルの
  *   確かめに合えば当たらない。#298）、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
@@ -23,6 +23,7 @@ import {
   type VerificationModes,
 } from "./config.ts";
 import { LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
+import { HIDDEN_CHARACTERS_ADVICE, showHidden } from "./hidden-characters.ts";
 import { isDependencyFile } from "./project-markers.ts";
 import {
   type VulnerabilityRecord,
@@ -71,6 +72,10 @@ export const APPROVAL_RULES = [
    * 人に回す（#446）
    */
   "files_rewritten",
+  /**
+   * 増えた行かファイルの名前に、画面に表示されない文字の並びか、文字の向きを変える文字がある。規則に関係なく人に回す（#481）
+   */
+  "hidden_characters",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
@@ -119,6 +124,7 @@ export const APPROVAL_RULE_LABELS: Readonly<Record<ApprovalRule, string>> = {
   sandbox_outside: "サンドボックスの外で動かしたコマンドがある",
   sandbox_unverified: "サンドボックスの版か働きを確かめられなかった",
   files_rewritten: "検証のコマンドが、判定するファイルを書き換えた",
+  hidden_characters: "見えない文字か、文字の向きを変える文字を足した",
   verification_relaxed: "検証の段か hook のモードを緩めている",
   waterfall_profile: "プロファイルが waterfall",
   incident_high_severity: "重大度が high の障害",
@@ -196,6 +202,8 @@ export type ApprovalInput = {
   readonly sandboxUnverified?: readonly string[];
   /** 人が見るべき、検証の段の書き換え（rewrites.ts の rewritesToReview。段とパスの 1 行ずつ。#446）。省略時は空 */
   readonly filesRewritten?: readonly string[];
+  /** 差分で増えた、見えない文字（hidden-changes.ts の hiddenItems。場所と文字の番号の 1 行ずつ。#481）。省略時は空 */
+  readonly hiddenCharacters?: readonly string[];
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
@@ -315,6 +323,14 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "検証の段が、管理しているファイルを書き換えました。書き換えはこの変更に入らないので、検証で通ったのが書き換えのおかげでないかを人が確かめます。要る書き換えなら、コミットに入れてください",
       items: [...rewritten],
+    });
+  }
+  const hidden = input.hiddenCharacters ?? [];
+  if (hidden.length > 0) {
+    hits.push({
+      rule: "hidden_characters",
+      detail: `差分に、画面に表示されない文字の並びか、文字の向きを変える文字が足されています。${HIDDEN_CHARACTERS_ADVICE}`,
+      items: [...hidden],
     });
   }
   const relaxed = relaxedModeTargets(input.modes);
@@ -461,7 +477,9 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       items: input.issueEdit.untrusted,
     });
   }
-  return { autoMerge: hits.length === 0, hits, changedFiles: changes.length, changedLines };
+  // ほかの規則が挙げるファイルの名前にも、見えない文字を残さない
+  const shown = hits.map((hit) => ({ ...hit, items: hit.items.map(showHidden) }));
+  return { autoMerge: hits.length === 0, hits: shown, changedFiles: changes.length, changedLines };
 }
 
 /**

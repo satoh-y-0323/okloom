@@ -57,6 +57,7 @@ import {
   LABEL_POC_READY,
 } from "./forge.ts";
 import { createE2eTurn, type E2eTurn } from "./gate.ts";
+import { hiddenInIncoming, hiddenIssueComment } from "./hidden-characters.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
 import { createOutgoing, unsafeReasons } from "./outgoing.ts";
@@ -511,6 +512,14 @@ async function processIssue(
       `Issue #${issue.number} は案が選ばれています。選んだ案の試作は捨てる日（${poc.discardDate}）まで残します\n`,
     );
     return 0;
+  }
+  // 見えない文字に指示を隠した文を、作業役に渡さない（decisions.md「#481」）。片付けは止めない
+  const hidden = hiddenInIncoming([
+    { where: "題名", text: content.title },
+    { where: "本文", text: content.body },
+  ]);
+  if (hidden.length > 0) {
+    return handOffIssue(shared, issue, hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN));
   }
   if (labels.includes(LABEL_POC_READY)) return decide(shared, issue, poc, permissions);
   return build(shared, issue, poc, stopGuard);
@@ -975,6 +984,10 @@ function decide(
         `Issue #${issue.number} の案を選ぶコメントを読めませんでした: ${parsed.reason}\n`,
       );
       return 0;
+    }
+    const hidden = hiddenInIncoming([{ where: "案を選ぶコメント", text: comment.body }]);
+    if (hidden.length > 0) {
+      return handOffIssue(shared, issue, hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN));
     }
     choice = { choice: parsed.choice, chooser: comment.author?.login ?? "（不明）" };
     break;

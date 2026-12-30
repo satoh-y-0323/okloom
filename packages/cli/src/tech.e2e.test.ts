@@ -217,6 +217,7 @@ writeFileSync(
         labels: [LABEL_TECH],
         author: "stranger",
       },
+      { number: 4, title: "見えない\u202e題名", body: TECH_BODY, labels: [LABEL_TECH] },
     ],
   } satisfies FakeGhState),
 );
@@ -422,11 +423,17 @@ test("「なし」を選んだら人に回し、PR を作らない", () => {
   assert.equal((state().pullRequests ?? []).length, 1);
 });
 
-test("書き込み権限のない人の依頼は、claude を起動せずに人に回す", () => {
+test("書き込み権限のない人の依頼と、見えない文字のある依頼（#481）は、claude を起動せずに人に回す", () => {
   const before = claudeCalls().length;
-  const result = tech("--issue", "3");
-  assert.equal(result.status, 1, result.detail);
-  const issue = issueOf(3);
-  assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
-  assert.equal(claudeCalls().length, before);
+  for (const [number, reason] of [
+    [3, /書き込み権限/],
+    [4, /題名の 1 行目：文字の向きを変える文字（U\+202E）/],
+  ] as const) {
+    const result = tech("--issue", String(number));
+    assert.equal(result.status, 1, result.detail);
+    const issue = issueOf(number);
+    assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
+    assert.match((issue.comments ?? []).at(-1) ?? "", reason, result.detail);
+    assert.equal(claudeCalls().length, before, result.detail);
+  }
 });

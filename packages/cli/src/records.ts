@@ -36,6 +36,7 @@ import {
   VULNERABILITY_SEVERITIES,
 } from "./config.ts";
 import type { SandboxProbeRecord } from "./gate.ts";
+import { HIDDEN_SKIP_REASONS, type HiddenChanges } from "./hidden-changes.ts";
 import type { HttpSummary } from "./http-evidence.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
@@ -739,6 +740,12 @@ export type RunRecord = {
    * コミットでの書き換えと比べる。動かしていない実行と、この項目を足す前の記録は省略
    */
   readonly baseRewrites?: BaseRewrites;
+  /**
+   * 判定したコミットの差分に足された見えない文字の、場所・種類・文字の番号・数と、確かめなかったファイルと理由
+   * （hidden-changes.ts。#481 で足した項目）。見えない文字そのものは残さない。承認判定まで進まなかった実行と、この項目を足す前の
+   * 記録は省略
+   */
+  readonly hiddenCharacters?: HiddenChanges;
   /**
    * 作業役と評価役の起動の直前に、サンドボックスの外でログインを更新した記録（login-refresh.ts）。動かした順。
    * modes.sandbox が enforce で効いている実行だけにあり、ほかの実行と、この項目を足す前の記録は省略
@@ -1647,6 +1654,29 @@ function baseRewritesOf(value: unknown, path: string): BaseRewrites {
   };
 }
 
+function hiddenChangesOf(value: unknown, path: string): HiddenChanges {
+  const o = objectAt(value, path);
+  return {
+    findings: arrayAt(o, "findings", path).map((entry, i) => {
+      const at = `${path}.findings[${i}]`;
+      const f = objectAt(entry, at);
+      return {
+        path: stringAt(f, "path", at),
+        line: f.line === null ? null : integerAt(f, "line", at, 1),
+        kinds: stringsAt(f, "kinds", at),
+        codes: stringsAt(f, "codes", at),
+        count: integerAt(f, "count", at, 1),
+      };
+    }),
+    more: booleanAt(o, "more", path),
+    skipped: arrayAt(o, "skipped", path).map((entry, i) => {
+      const at = `${path}.skipped[${i}]`;
+      const s = objectAt(entry, at);
+      return { path: stringAt(s, "path", at), reason: oneOf(s, "reason", at, HIDDEN_SKIP_REASONS) };
+    }),
+  };
+}
+
 function baseCheckOf(value: unknown, path: string): BaseCheckRecord {
   const o = objectAt(value, path);
   return {
@@ -2236,6 +2266,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       ...(r.baseRewrites === undefined
         ? {}
         : { baseRewrites: baseRewritesOf(r.baseRewrites, `${p}.baseRewrites`) }),
+      ...(r.hiddenCharacters === undefined
+        ? {}
+        : { hiddenCharacters: hiddenChangesOf(r.hiddenCharacters, `${p}.hiddenCharacters`) }),
       ...(r.loginRefreshes === undefined
         ? {}
         : {

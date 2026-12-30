@@ -270,6 +270,7 @@ node smoke.mjs
       body: "## ゴール\n何かを決める\n\n## 案\n### A：ひとつだけ\n",
       labels: [LABEL_POC],
     },
+    { number: 40, title: "見えない\u202e題名", body: POC_BODY, labels: [LABEL_POC] },
   ],
 };
 writeFileSync(ghState, JSON.stringify(initial));
@@ -758,7 +759,7 @@ test("okloom poc smoke は、ベースのコミットの設定の production.den
   assert.match(missing.stderr, /--base/);
 });
 
-test("見出しの足りない PoC の Issue は、作業役を起動せずに足りないものをコメントして人に回す", () => {
+test("見出しの足りない PoC の Issue と、見えない文字のある Issue（#481）は、作業役を起動せずに理由をコメントして人に回す", () => {
   const before = existsSync(`${script}.calls.jsonl`)
     ? readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length
     : 0;
@@ -770,6 +771,14 @@ test("見出しの足りない PoC の Issue は、作業役を起動せずに�
   assert.match(comment, /見出し「理由」がないか/);
   assert.match(comment, /捨てる日/);
   assert.match(comment, /案を 2〜4 個/);
+  const hidden = poc("--issue", "40");
+  assert.equal(hidden.status, 1, hidden.detail);
+  assert.ok(issueOf(40).labels.includes(LABEL_NEEDS_HUMAN), hidden.detail);
+  assert.match(
+    (issueOf(40).comments ?? []).at(-1) ?? "",
+    /題名の 1 行目：文字の向きを変える文字（U\+202E）/,
+    hidden.detail,
+  );
   const after = readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length;
   assert.equal(after, before);
 });

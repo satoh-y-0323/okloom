@@ -3,7 +3,7 @@
  * 共通の準備は testing/merge-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { INCIDENT_FIELDS } from "./incident.ts";
@@ -117,7 +117,7 @@ test("取り込み後の不合格：取り込んだ後の ①② で落ちたら
   assert.equal(round?.approval, null);
 });
 
-test("人が止める・入力の安全対策：取り込んだ後に、障害の Issue に人に回すラベルと重大度 high のラベルが付き、PR を作った後に書き換えられたら、マージの直前の承認判定で読み直してすべての規則を挙げ、人に回す（M2 #58・M6 #199）", () => {
+test("人が止める・入力の安全対策：取り込んだ後に、障害の Issue に人に回すラベルと重大度 high のラベルが付き、PR を作った後に書き換えられたら、マージの直前の承認判定で読み直してすべての規則を挙げ、人に回す（M2 #58・M6 #199）。見えない文字は、最新のベースを取り込んだ後の差分で確かめ直す（#481）", () => {
   // security は障害の Issue ではセキュリティの事案の規則にも当たるので、設定だけで決まるラベルにする
   const config = configOf("example:app");
   const f = fixture("escalated", {
@@ -125,7 +125,12 @@ test("人が止める・入力の安全対策：取り込んだ後に、障害�
       ...config,
       approval: { ...config.approval, escalateLabels: ["risky"] },
     }),
+    "app/old.txt": "あ\ufe01\ufe02\n",
   });
+  // 作業役は、元からある行を新しいファイルに移す。PR を作るときの判定では止めない。元のファイルを、ほかの PR が
+  // 先に消したので、取り込んだ後の差分では増えた行になる
+  rmSync(join(f.side, "app/old.txt"));
+  const side = f.sideCommit({});
   const body = INCIDENT_FIELDS.filter((field) => field.required)
     .map((field) => `### ${field.label}\n\n${field.label}を書いた`)
     .join("\n\n");
@@ -159,8 +164,13 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
 `;
   const result = runSync(f, "app", [
     {
-      ...worker("ok", [addLabel("risky"), addLabel("severity:high")]),
-      writeFiles: { "src/value.txt": "ok\n", "tests/value.test.mjs": reproTest },
+      ...worker("ok", [addLabel("risky"), addLabel("severity:high"), f.pushSide()]),
+      writeFiles: {
+        "src/value.txt": "ok\n",
+        "tests/value.test.mjs": reproTest,
+        "new.txt": `あ\ufe01\ufe02\n${"ほかの行\n".repeat(20)}`,
+      },
+      deleteFiles: ["old.txt"],
     },
     {
       ...evaluator,
@@ -182,7 +192,7 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
   assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
   assert.match(
     result.stdout,
-    /マージの直前の承認判定で、人に回す規則に当たりました（incident_high_severity、issue_label、issue_edited）/,
+    /マージの直前の承認判定で、人に回す規則に当たりました（hidden_characters、incident_high_severity、issue_label、issue_edited）/,
     result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
@@ -191,18 +201,30 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
   for (const rule of ["incident_high_severity", "issue_label", "issue_edited"]) {
     assert.match(pr?.comments?.[0] ?? "", new RegExp(rule));
   }
+  assert.match(
+    pr?.comments?.[0] ?? "",
+    /app\/new\.txt の 1 行目：異体字セレクター（U\+FE01・U\+FE02）が 2 個/,
+    result.detail,
+  );
+  assert.equal(f.remoteMain(), side, result.detail);
   const run = runOf(f, 5);
   assert.equal(run.incident?.severity, "medium");
   assert.equal(run.merge?.status, "needs_review");
-  // ベースは動いていないので ①② は回し直さない
   assert.deepEqual(
     run.merge?.rounds.map((r) => [
       r.outcome,
-      r.gate,
+      r.gate !== null,
       r.approval?.autoMerge,
       r.approval?.hits.map((h) => h.rule),
     ]),
-    [["escalated", null, false, ["incident_high_severity", "issue_label", "issue_edited"]]],
+    [
+      [
+        "escalated",
+        true,
+        false,
+        ["hidden_characters", "incident_high_severity", "issue_label", "issue_edited"],
+      ],
+    ],
     result.detail,
   );
 });
@@ -241,8 +263,9 @@ test("人が止める・入力の安全対策：CI を待つ間に Issue に okl
   const run = runOf(f, 6);
   assert.equal(run.merge?.status, "needs_review");
   assert.deepEqual(
-    run.merge?.rounds.map((r) => r.outcome),
-    ["escalated"],
+    run.merge?.rounds.map((r) => [r.outcome, r.gate]),
+    // ベースは動いていないので ①② は回し直さない
+    [["escalated", null]],
   );
   // マージはしていない
   assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));

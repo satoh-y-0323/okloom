@@ -22,7 +22,12 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
+import {
+  type ApprovalDecision,
+  type ApprovalRule,
+  judgeApproval,
+  parseNumstat,
+} from "./approval.ts";
 import { formatDuration } from "./budget.ts";
 import {
   type CiExpectation,
@@ -62,6 +67,7 @@ import {
   runGate,
 } from "./gate.ts";
 import { GitObjectError } from "./git.ts";
+import { hiddenChangesAt, hiddenItems } from "./hidden-changes.ts";
 import { incidentApprovalInput } from "./incident.ts";
 import { currentProbe, currentProcess, judgeProcess } from "./liveness.ts";
 import type {
@@ -856,14 +862,15 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
 const rulesOf = (approval: ApprovalDecision): string =>
   approval.hits.map((hit) => hit.rule).join("、");
 
+/** PR のコメントに、当たったものも並べる規則 */
+const ITEMIZED: readonly ApprovalRule[] = ["files_rewritten", "hidden_characters", "issue_edited"];
+
 /** 当たった規則と根拠を、PR のコメントの箇条書きにする */
 const formatHits = (approval: ApprovalDecision): string =>
   approval.hits
     .flatMap((hit) => [
       `- \`${hit.rule}\`：${hit.detail}`,
-      ...(hit.rule === "files_rewritten" || hit.rule === "issue_edited" ? hit.items : []).map(
-        (item) => `  - ${item}`,
-      ),
+      ...(ITEMIZED.includes(hit.rule) ? hit.items : []).map((item) => `  - ${item}`),
     ])
     .join("\n");
 
@@ -1115,6 +1122,8 @@ async function mergeRounds(
           unexplainedRewrites(rewrites, options.baseRewrites),
           latestBase,
         ),
+        // 取り込んだ後の、最新のベースとの差分で確かめ直す（#481）
+        hiddenCharacters: hiddenItems(hiddenChangesAt(worktree, base, commit)),
         modes: config.modes,
         profile: config.profile,
         // 依存の脆弱性の対応（#298）は、最新のベースとマージするコミットの lock ファイルで確かめ直す

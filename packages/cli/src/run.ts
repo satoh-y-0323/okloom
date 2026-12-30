@@ -105,6 +105,7 @@ import {
   restoredToReview,
   unlinkedTests,
 } from "./evaluator.ts";
+import { hiddenInAnswers } from "./field-questions.ts";
 import {
   type Forge,
   ForgeError,
@@ -149,6 +150,8 @@ import {
 } from "./gate.ts";
 import { GitObjectError } from "./git.ts";
 import { describeRunningHarness } from "./harness.ts";
+import { hiddenChangesAt, hiddenItems } from "./hidden-changes.ts";
+import { hiddenInIncoming, hiddenIssueComment } from "./hidden-characters.ts";
 import {
   formatMissingField,
   INCIDENT_FIELDS,
@@ -907,6 +910,18 @@ function admitIssue(
     );
     return undefined;
   }
+  // 見えない文字に指示を隠した文を、作業役に渡さない（decisions.md「#481」）
+  const hidden = hiddenInIncoming([
+    { where: "題名", text: content.title },
+    { where: "本文", text: content.body },
+  ]);
+  if (hidden.length > 0) {
+    refuse(hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN));
+    output.stdout(
+      `Issue #${listed.number} は見えない文字があるので取り込まず、人に回しました（${hidden.join("、")}）\n`,
+    );
+    return undefined;
+  }
   const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
   // 性能の改善の Issue（decisions.md「#306」）。目標の指標と悪化させてはいけない指標は人が先に設定に書く。
   // 書いていなければ改善のループを動かさず、人に回す
@@ -1040,6 +1055,23 @@ function readIncidentAnswers(
     list.map(formatMissingField).join("、");
   switch (decision.kind) {
     case "ready": {
+      const hidden = hiddenInAnswers(comments, decision.answers);
+      if (hidden.length > 0) {
+        refuseIssue(
+          forge,
+          issue.number,
+          {
+            body: hiddenIssueComment(hidden, LABEL_NEEDS_HUMAN),
+            runId,
+            ...(waiting ? { remove: [LABEL_WAITING_INFO] } : {}),
+          },
+          output.stderr,
+        );
+        output.stdout(
+          `Issue #${issue.number} は答えのコメントに見えない文字があるので取り込まず、人に回しました（${hidden.join("、")}）\n`,
+        );
+        return undefined;
+      }
       if (waiting) forge.editLabels(issue.number, { remove: [LABEL_WAITING_INFO] });
       const labels = INCIDENT_FIELDS.filter((field) => decision.answered.includes(field.id)).map(
         (field) => field.label,
@@ -4218,6 +4250,8 @@ export function judgePassed(input: {
     });
     input.log.update({ vulnerability: { ...vulnerability, update: vulnerabilityUpdate } });
   }
+  // 差分に隠された見えない文字（#481）
+  const hiddenCharacters = hiddenChangesAt(worktree, summary.base.commit, input.headCommit);
   const approval = judgeApproval({
     rules: input.config.approval,
     projectDir: input.projectDir,
@@ -4246,6 +4280,7 @@ export function judgePassed(input: {
       ...rewritesToReview(gate.rewrites, summary.baseRewrites ?? null),
       ...restoredToReview(input.evaluation),
     ],
+    hiddenCharacters: hiddenItems(hiddenCharacters),
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める
@@ -4272,6 +4307,7 @@ export function judgePassed(input: {
   };
   input.log.update({
     approval,
+    hiddenCharacters,
     verification: { methods: verification.methods, observed: verification.observed },
   });
   return {

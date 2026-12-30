@@ -4,6 +4,7 @@
  * - verifyCommits：ベースと判定するコミットの、ディレクトリと変わったファイルの中身を、ハッシュを ID と照らして確かめる
  * - judgedNumstat・judgedPatch：差分を、ベースのコミットの .gitattributes で出す。属性の指定がないのに git がバイナリと
  *   見た変更でも、中身のほとんどが文字なら、文字の差分として扱う
+ * - changedContents：変わったファイルの、前と後の中身。属性にも git の差分の出し方にも左右されない
  * - captureSetupState・returnToSetup：setup が管理しているファイルを書き換えるプロジェクトのため、setup の後の状態を控え、
  *   check・E2E などの後にそこへ戻す（docs/decisions.md「#446」）
  * - returnToJudged：評価役の前などに、worktree を判定するコミットの中身に戻す（同）
@@ -183,6 +184,53 @@ export function verifyCommits(worktree: string, base: string, head: string): Ver
   for (const oid of differing) changed.set(oid, objects.get(oid) as GitObject);
   readBefore.set(key, [...used]);
   return { changed, trees: known, baseTree: baseTree ?? "" };
+}
+
+/** 変わったファイル 1 つの、前と後の中身。ない側とサブモジュールは null */
+export type ChangedContent = {
+  /** リポジトリのルートからのパス */
+  readonly path: string;
+  readonly before: Buffer | null;
+  readonly after: Buffer | null;
+  /** head でサブモジュールか（中身はこのリポジトリにない） */
+  readonly submodule: boolean;
+};
+
+/** base から head までに変わったファイルの中身を、ハッシュを確かめて返す。base と head はコミットの ID */
+export function changedContents(worktree: string, base: string, head: string): ChangedContent[] {
+  const { changed, trees, baseTree } = verifyCommits(worktree, base, head);
+  const found: ChangedContent[] = [];
+  const headTree = treeOfCommit(changed.get(head) as GitObject);
+  const queue: { prefix: string; before: string | null; after: string | null }[] = [
+    { prefix: "", before: baseTree, after: headTree },
+  ];
+  const entriesOf = (tree: string | null) =>
+    new Map((tree === null ? [] : (trees.get(tree) ?? [])).map((entry) => [entry.name, entry]));
+  const treeOf = (entry: TreeEntry | undefined) =>
+    entry !== undefined && isTreeEntry(entry) ? entry.oid : null;
+  const dataOf = (entry: TreeEntry | undefined) =>
+    entry === undefined || isTreeEntry(entry) ? null : (changed.get(entry.oid)?.data ?? null);
+  for (let next = queue.pop(); next !== undefined; next = queue.pop()) {
+    if (next.before === next.after) continue;
+    const [was, now] = [entriesOf(next.before), entriesOf(next.after)];
+    for (const name of new Set([...was.keys(), ...now.keys()])) {
+      const [a, b] = [was.get(name), now.get(name)];
+      if (a?.oid === b?.oid && a?.mode === b?.mode) continue;
+      const path = `${next.prefix}${Buffer.from(name, "latin1").toString("utf8")}`;
+      if (treeOf(a) !== null || treeOf(b) !== null) {
+        queue.push({ prefix: `${path}/`, before: treeOf(a), after: treeOf(b) });
+      }
+      const isFile = (entry: TreeEntry | undefined) => entry !== undefined && !isTreeEntry(entry);
+      if (!isFile(a) && !isFile(b)) continue;
+      found.push({
+        path,
+        before: dataOf(a),
+        after: dataOf(b),
+        submodule: b?.mode === "160000",
+      });
+    }
+  }
+  return found.sort((x, y) => (x.path < y.path ? -1 : 1));
 }
 
 /** ディレクトリの中（下のディレクトリも）の .gitattributes の、パスと ID */

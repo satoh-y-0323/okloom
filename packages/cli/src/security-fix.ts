@@ -99,6 +99,8 @@ export function renderFixPullRequestBody(input: {
   readonly methods: readonly string[];
   readonly reproductionConfirmed: boolean;
   readonly evaluator: "pass" | "off";
+  /** 差分に見えない文字があるか（#481）。場所は書かない */
+  readonly hiddenCharacters: boolean;
 }): string {
   return [
     "Okloom の作業役が、この一時的な非公開フォークの中で直した変更です。",
@@ -109,6 +111,11 @@ export function renderFixPullRequestBody(input: {
     `- 再現テスト：${input.reproductionConfirmed ? "直す前のコードで落ち、直した後で通ることを確かめた" : "確かめていない"}`,
     `- 評価役：${input.evaluator === "pass" ? "合格" : "off（起動していない）"}`,
     `- 実行 ID：${input.runId}`,
+    ...(input.hiddenCharacters
+      ? [
+          "- 見えない文字：**あり**。差分に、画面に表示されない文字の並びか、文字の向きを変える文字が足されています。場所は手元の `run.json` の `hiddenCharacters` にあります。マージの前に確かめてください",
+        ]
+      : []),
     "",
     "詳しい記録（ゲートの出力・評価役の判定・トレース）は、`okloom security` を動かした手元の置き場所にあります。",
     "",
@@ -518,6 +525,7 @@ export async function securityFixCommand(
       methods: judged.verification.methods,
       reproductionConfirmed: result.gate.reproduction?.confirmed === true,
       evaluator: result.evaluation === null ? "off" : "pass",
+      hiddenCharacters: judged.approval.hits.some((hit) => hit.rule === "hidden_characters"),
     });
     const leaks = deliveryLeaks(
       { branch, commitMessage: FIX_COMMIT_MESSAGE, title: FIX_PR_TITLE, body },
