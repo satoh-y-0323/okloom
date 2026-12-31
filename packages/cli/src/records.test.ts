@@ -23,6 +23,7 @@ import {
   parseRunRecord,
   type RunRecord,
   readRunRecords,
+  readSecretCheckLines,
   readStopHookLines,
   runsDirOf,
   type SkippedRecord,
@@ -680,6 +681,34 @@ test("readRunRecords は、読めない実行と hook の記録の崩れた行�
     "実行記録のディレクトリがありません",
   );
   assert.deepEqual(readRunRecords(join(root, "nowhere")), { runs: [], skipped: [] });
+});
+
+test("readSecretCheckLines：絞り込みを確かめた hook の記録を読み、壊れた行は理由を添えて飛ばす（#485）", () => {
+  const runDir = join(root, "secret-checks");
+  assert.deepEqual(readSecretCheckLines(runDir), []);
+  const line = {
+    time: "2026-12-31T00:00:00.000Z",
+    role: "worker",
+    toolName: "Grep",
+    toolUseId: "toolu_1",
+    checks: [{ path: "*.json", result: "clear" }],
+  };
+  const lines = [
+    line,
+    { ...line, checks: [{ path: "*.json", result: "ok" }] },
+    { ...line, role: "x" },
+  ];
+  mkdirSync(join(runDir, "hooks"), { recursive: true });
+  writeFileSync(
+    join(runDir, "hooks", "secret-checks.jsonl"),
+    `${lines.map((value) => JSON.stringify(value)).join("\n")}\n{`,
+  );
+  const skipped: SkippedRecord[] = [];
+  assert.deepEqual(readSecretCheckLines(runDir, skipped), [line]);
+  assert.deepEqual(
+    skipped.map((s) => s.line),
+    [2, 3, 4],
+  );
 });
 
 function git(cwd: string, ...args: string[]): string {

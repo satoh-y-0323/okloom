@@ -8,7 +8,7 @@
  *   `worker-<n>.json`（作業役の起動の記録）、`worker-<n>.trace.jsonl`（作業役のトレース。trace.ts）、
  *   `gate-<n>/`（検証ゲート ①②）、`evaluator-<n>/`（③ 評価役。トレースは `trace.jsonl`）、`pr-body.md`（PR の本文）
  * - hook が書くもの：`hooks/` の `stop-hook.json`・`stop-hook.jsonl`（Stop hook）、`pre-tool-use-hook.jsonl`
- *   （PreToolUse hook）。前の版は `hooks/` ではなくすぐ下に書いた。読む側はどちらも読む（#439）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
+ *   と `secret-checks.jsonl`（PreToolUse hook。後者は、ふつうの絞り込みを実際のファイルで確かめた結果。#485）。前の版は `hooks/` ではなくすぐ下に書いた。読む側はどちらも読む（#439）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
  *   （plugin/lib/hook-common.ts の stateDirOf）ので、ランナーの設定を知らなくてよい
  *
  * `run.json` の形は版（`version`）で区別する。読む側（予算・指標・再実行・隔離・片付け・承認判定・集計）は
@@ -64,6 +64,7 @@ import {
 } from "./rewrites.ts";
 import { writeJsonRecord } from "./safe-write.ts";
 import { SANDBOX_STAGES, type SandboxRecord } from "./sandbox.ts";
+import { SECRET_CHECK_FILE, type SecretCheckLine } from "./secret-files.ts";
 import {
   STAGING_CLEANUP_RETRY_STATUSES,
   STAGING_CLEANUP_STATUSES,
@@ -2447,6 +2448,33 @@ function parsePreToolUseHookLine(value: unknown): PreToolUseHookLine {
 /** 実行記録のディレクトリの stop-hook.jsonl の、読める行。読まなかった理由は skipped に足す */
 export function readStopHookLines(runDir: string, skipped: SkippedRecord[] = []): StopHookLine[] {
   return readLines(runDir, "", STOP_HOOK_RECORD_FILE, parseStopHookLine, skipped);
+}
+
+const SECRET_CHECK_RESULTS = ["clear", "found", "unverified"] as const;
+
+function parseSecretCheckLine(value: unknown): SecretCheckLine {
+  const o = objectAt(value, "行");
+  return {
+    time: timeAt(o, "time", "行"),
+    role: oneOf(o, "role", "行", ["worker", "evaluator"] as const),
+    toolName: stringAt(o, "toolName", "行"),
+    toolUseId: stringAt(o, "toolUseId", "行"),
+    checks: arrayAt(o, "checks", "行").map((check, i) => {
+      const c = objectAt(check, `行.checks[${i}]`);
+      return {
+        path: stringAt(c, "path", `行.checks[${i}]`),
+        result: oneOf(c, "result", `行.checks[${i}]`, SECRET_CHECK_RESULTS),
+      };
+    }),
+  };
+}
+
+/** 実行記録のディレクトリの secret-checks.jsonl の、読める行（#485）。読まなかった理由は skipped に足す */
+export function readSecretCheckLines(
+  runDir: string,
+  skipped: SkippedRecord[] = [],
+): SecretCheckLine[] {
+  return readLines(runDir, "", SECRET_CHECK_FILE, parseSecretCheckLine, skipped);
 }
 
 /** 読む hook の記録の上限。hook の記録は、作業役のサンドボックスの中から書ける（docs/decisions.md「#439」） */

@@ -24,7 +24,8 @@ import {
   withoutBraces,
 } from "./config.ts";
 import { npxCall } from "./production-commands.ts";
-import { callShape, inPlaceScripts, textArguments } from "./text-arguments.ts";
+import type { ReadPlaces } from "./secret-files.ts";
+import { callShape, inPlaceScripts, searchesWorkTree, textArguments } from "./text-arguments.ts";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
@@ -94,6 +95,11 @@ export type ReadTarget = {
   readonly cwd: string;
   /** どこで見つけたか（コマンドの名前・入力のリダイレクトなど）。 */
   readonly source: string;
+  /**
+   * 絞り込み（`*.json` など）が読みうる場所の材料（#485）。コマンドの引数だけに付ける。場所を決められないもの（コードの中の
+   * 文字列・標準入力から場所を受け取るコマンド・ディスクにない中身も出す git のコマンドなど）には付けない
+   */
+  readonly places?: ReadPlaces;
 };
 
 /** 動かすコマンド 1 つ（前に付くラッパーを外したもの）。名前は小文字で、パスと `.exe` などを落とす。 */
@@ -118,6 +124,7 @@ type Token =
       readonly text: string;
       readonly splits: boolean;
       readonly braces: boolean;
+      readonly expands: boolean;
     }
   | { readonly kind: "sep"; readonly pipe?: true }
   | { readonly kind: "redirect"; readonly target: string; readonly op: string }
@@ -129,12 +136,16 @@ type SimpleCommand = {
   readonly splits: boolean[];
   /** words と同じ並びで、シェルが展開する波かっこ（引用符の外のもの）があるか。PowerShell では空（#462） */
   readonly braces: boolean[];
+  /** 値の分かる変数で展開した語があるか。値は、同じ呼び出しの中で変わりうる（#485） */
+  expands: boolean;
   readonly redirects: { readonly target: string; readonly op: string }[];
   /** 入力のリダイレクト（`<`）のファイル */
   readonly inputs: string[];
   readonly heredocs: { body: string }[];
-  /** 前のコマンドの出力を受け取るか（`|` の後ろ） */
+  /** 前のコマンドの出力を受け取るか（`|` の後ろ）。PowerShell ではいつも false */
   readonly piped: boolean;
+  /** PowerShell の `|` の後ろか。読む場所を、前のコマンドの出力から受け取れる（#485） */
+  readonly pipeline?: true;
 };
 
 /** 何回まで入れ子（bash -c の中の bash -c など）を読むか。超えたら中身を ANY として扱う。 */
@@ -164,8 +175,11 @@ const MAX_EXPANDED = 100_000;
  */
 const MAX_BRACE_FORMS_SIZE = 1_000_000;
 
-/** 呼び出し全体で展開した、変数の文字数（MAX_EXPANDED）と、シェルが展開する波かっこの大きさ（MAX_BRACE_FORMS_SIZE） */
-type Expansion = { expanded: number; braces: number };
+/**
+ * 呼び出し全体で展開した、変数の文字数（MAX_EXPANDED）と、シェルが展開する波かっこの大きさ（MAX_BRACE_FORMS_SIZE）。repeats は、
+ * 同じ cd を何回も動かしうる所（繰り返しと関数）の深さ
+ */
+type Expansion = { expanded: number; braces: number; repeats: number };
 
 /** 波かっこを展開した語の大きさ */
 const braceSize = (word: string): number => {
@@ -193,6 +207,7 @@ function lexBash(
   // 引用符の外にワイルドカードがある語は、複数の引数に割れうる（変数などの展開は callShape が見る）
   let splits = false;
   let braces = false;
+  let expands = false;
   // 語が `--名前=` で始まるか（最初の `=` で決める）
   let named: boolean | undefined;
   let complete = true;
@@ -204,6 +219,7 @@ function lexBash(
   const expandVar = (name: string): string => {
     const value =
       vars.get(name) ?? lookup(name) ?? (TEMP_VARIABLES.includes(name) ? TEMP_VARIABLE : ANY);
+    if (value !== ANY) expands = true;
     state.expanded += value.length;
     if (state.expanded > MAX_EXPANDED)
       throw new Error("変数の展開が大きすぎて、コマンドを読めません");
@@ -234,10 +250,11 @@ function lexBash(
   const endWord = () => {
     if (word === null) return;
     const text = settleTempVariable(word);
-    const [wordSplits, wordBraces] = [splits, braces];
+    const [wordSplits, wordBraces, wordExpands] = [splits, braces, expands];
     word = null;
     splits = false;
     braces = false;
+    expands = false;
     named = undefined;
     if (pendingHeredoc !== null) {
       const doc = { body: "" };
@@ -257,7 +274,13 @@ function lexBash(
     } else {
       atCommandStart = false;
     }
-    tokens.push({ kind: "word", text, splits: wordSplits, braces: wordBraces });
+    tokens.push({
+      kind: "word",
+      text,
+      splits: wordSplits,
+      braces: wordBraces,
+      expands: wordExpands,
+    });
   };
   const append = (text: string) => {
     word = (word ?? "") + text;
@@ -445,6 +468,13 @@ function lexBash(
       separator(true);
       i += src[i + 1] === "&" ? 2 : 1;
     } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") {
+      // 引用符の外の `名前()` は関数の定義（`a=()` は空の配列）
+      if (
+        c === "(" &&
+        !(word as string | null)?.endsWith("=") &&
+        /^\(\s*\)/.test(src.slice(i, i + 200))
+      )
+        state.repeats++;
       separator();
       i++;
     } else {
@@ -463,6 +493,7 @@ function lexBash(
     words: [],
     splits: [],
     braces: [],
+    expands: false,
     redirects: [],
     inputs: [],
     heredocs: [],
@@ -488,6 +519,7 @@ function lexBash(
         current.splits.push(token.splits);
         current.braces.push(token.braces);
       }
+      if (token.expands) current.expands = true;
     } else if (token.kind === "redirect") {
       if (token.op === "<") current.inputs.push(token.target);
       // `<<<` の文字列は、heredoc の本文と同じく標準入力になる
@@ -508,6 +540,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     words: [],
     splits: [],
     braces: [],
+    expands: false,
     redirects: [],
     inputs: [],
     heredocs: [],
@@ -530,11 +563,11 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     }
     word = null;
   };
-  const separator = () => {
+  const separator = (pipeline = false) => {
     endWord();
     pendingRedirect = null;
     if (current.words.length + current.redirects.length > 0) commands.push(current);
-    current = empty(false);
+    current = { ...empty(false), ...(pipeline ? { pipeline } : {}) };
   };
   const append = (text: string) => {
     word = (word ?? "") + text;
@@ -574,6 +607,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
       : lower === "home"
         ? lookup("HOME")
         : undefined;
+    if (value !== undefined) current.expands = true;
     const temp = lower.startsWith("env:") && TEMP_VARIABLES.includes(name.slice(4).toUpperCase());
     return [value ?? (temp ? TEMP_VARIABLE : ANY), start + 1 + name.length];
   };
@@ -584,7 +618,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
       endWord();
       i++;
     } else if (c === "\n" || c === ";" || c === "|" || c === "{" || c === "}") {
-      separator();
+      separator(c === "|" && src[i - 1] !== "|" && src[i + 1] !== "|");
       i++;
     } else if (c === "&" && src[i + 1] === "&") {
       separator();
@@ -704,6 +738,9 @@ const WRITE_ALL_OPERANDS = new Set([
 /** 移す・名前を変えるコマンド。書き込み先は WRITE_ALL_OPERANDS のとおりすべての引数だが、移すもとは読み取りにも数える（M5 #179） */
 const MOVES = new Set(["mv", "move-item", "move", "mi", "rename-item", "ren", "rni"]);
 
+/** WRITE_DESTINATION のほかの、別の場所を指す名前を作るコマンド（リンク・ジャンクション・ドライブ） */
+const LINKERS = new Set(["mklink", "new-item", "ni", "new-psdrive", "subst", "mount"]);
+
 /** 最後の引数（または -t・--target-directory・-Destination の値）だけが書き込み先のコマンド。 */
 const WRITE_DESTINATION = new Set(["cp", "install", "ln", "rsync", "copy-item", "copy", "cpi"]);
 
@@ -814,7 +851,14 @@ function operandsOf(args: readonly string[], powershell: boolean): string[] {
  * 見つけたパス。text は、ファイルの名前として読まれない引数。呼び出し全体が単純な形なら外す（dropTexts）。braces は、
  * 波かっこを展開するのがシェルか、受け取ったコマンドか
  */
-type Found<T> = T & { readonly text?: true; readonly braces?: "shell" | "tool" };
+type Found<T> = T & {
+  readonly text?: true;
+  readonly braces?: "shell" | "tool";
+  readonly command?: CommandWords;
+};
+
+/** コマンド 1 つの語。text は、ファイルの名前として読まれない引数（Found と同じ） */
+type CommandWords = readonly { readonly text: string; readonly notFile: boolean }[];
 
 type Context = {
   cwd: string;
@@ -826,9 +870,287 @@ type Context = {
    * 読み切れなかった所があれば complete を false に、ほかのシェルかコマンドの中を読んだら nested を true にする
    * 入れ子の中も同じ物を使う
    */
-  readonly state: { complete: boolean; nested: boolean } & Expansion;
+  readonly state: {
+    complete: boolean;
+    nested: boolean;
+    /** 呼び出しの中の cd が、成功したときと失敗したときに動かしうるディレクトリ。多すぎれば null（#485） */
+    cwds: Set<string> | null;
+    /** ほかの場所にあるものを、写す・移す・リンクするコマンドの引数。読むときには、別の名前でも読める（#485） */
+    readonly brought: string[];
+    /** `cd` と `~` の指す場所を変える変数（MOVE_VARIABLES）を、呼び出しのどこかで変えうるか */
+    homeChanges: boolean;
+    /** git の見る場所を変える変数（GIT_VARIABLES）を、呼び出しか環境で変えうるか */
+    gitChanges: boolean;
+    /** ディレクトリを移すコマンドか `~` があるか */
+    usesHome: boolean;
+    /** 作業ツリーのファイルを検索する git の語 */
+    readonly gitReads: Set<CommandWords>;
+    /** pushd で積んだ数 */
+    pushed: number;
+    /** 読む場所のファイルを増やすか入れ替えうるコマンド（FILE_BRINGERS）の名前。なければ null */
+    brings: string | null;
+  } & Expansion;
   readonly depth: number;
 };
+
+/** 動かしうるディレクトリの数の上限（Context の state.cwds） */
+const MAX_CWDS = 64;
+
+/** 動かすディレクトリを、読めない所で変えうるコマンド（ほかの所に書いたコマンドを、いまのシェルで動かすもの） */
+const SOURCES = new Set(
+  "source . trap alias new-alias nal set-alias sal iex invoke-expression import-module ipmo icm invoke-command function repeat".split(
+    " ",
+  ),
+);
+
+/** いまのシェルのディレクトリを移すコマンド */
+const MOVE_COMMANDS = new Set("cd chdir pushd set-location sl push-location".split(" "));
+const PUSHES = new Set(["pushd", "push-location"]);
+const POPS = new Set(["popd", "pop-location"]);
+/** 移すコマンドの、行き先の決め方を変えないオプション（`/d` は cmd の cd） */
+const MOVE_OPTIONS = /^(?:--|-L|-path|-literalpath|\/d)$/i;
+
+/** `cd` の行き先の決まり方を変える変数 */
+const MOVE_VARIABLES = "HOME|CDPATH|cdpath";
+/** git の見る場所を変える変数 */
+const GIT_VARIABLES = "GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX|CONFIG)\\w*";
+
+/** 後ろに書いた名前の変数を変えうるコマンドと語 */
+const NAME_SETTERS = new Set(
+  (
+    "export declare typeset local readonly read mapfile readarray getopts let unset printf set setenv env " +
+    "for select"
+  ).split(" "),
+);
+/** NAME_SETTERS のうち、`$x` の値が `名前=値` になりうるもの */
+const PAIR_SETTERS = new Set("export declare typeset local readonly read env".split(" "));
+
+/** 変数を変える文字列の形（`${HOME:=…}`・`$env:HOME = …`・`Set-Item env:HOME …`・`Set-Variable HOME …` など） */
+const changesInText = (names: string): RegExp =>
+  new RegExp(
+    [
+      `\\$\\{(?:${names}):?=`,
+      `\\$\\{?(?:\\w+:)?(?:${names})\\}?\\s*[-+]?=`,
+      `(?<![\\w$\\{])env:[\\\\/]?(?:${names})`,
+      `(?:set-variable|new-variable|clear-variable|remove-variable|\\bsv|\\bnv|setenvironmentvariable)\\b[^\\n]*(?:${names})`,
+    ].join("|"),
+    "i",
+  );
+const MOVE_CHANGES = changesInText(MOVE_VARIABLES);
+const GIT_CHANGES = changesInText(GIT_VARIABLES);
+
+/** コマンドの語が、名前の変数を変えうるか（`HOME=…`・`export HOME`・`env -u HOME` など） */
+function changesVariable(words: readonly string[], names: string): boolean {
+  const assigned = new RegExp(
+    `^(?:${names})(?:\\[[^\\]]*\\])?\\+?=`,
+    names === GIT_VARIABLES ? "i" : "",
+  );
+  const named = new RegExp(`^(?:${names})$`);
+  const setter = words.findIndex((word) => NAME_SETTERS.has(commandName(word)));
+  const pairs = words.findIndex((word) => PAIR_SETTERS.has(commandName(word)));
+  return words.some(
+    (word, at) =>
+      assigned.test(word) ||
+      (setter !== -1 && at > setter && named.test(word)) ||
+      (pairs !== -1 && at > pairs && word.startsWith(ANY)),
+  );
+}
+
+/** 繰り返しを始める語 */
+const LOOP_STARTS = new Set(
+  "for while until select foreach foreach-object % where-object where ?".split(" "),
+);
+/** PowerShell の、中のコマンドを何回も動かしうる書き方。空白がなくても書ける */
+const POWERSHELL_REPEATS =
+  /\b(?:for|foreach|while|until|do|where)(?:-object)?[\s`]*[({]|[%?][\s`]*\{|(?<![-\w])(?:switch|function|filter)\b/i;
+
+const TARS = new Set("tar bsdtar gtar".split(" "));
+/** 展開の向きにだけ動くコマンド。標準出力に出す・一覧・確かめるだけなら、ファイルは増えない */
+const DECOMPRESSORS = new Set("gunzip bunzip2 unxz unlzma unzstd uncompress".split(" "));
+/** 圧縮と展開のどちらもするコマンド */
+const COMPRESSORS = new Set("gzip bzip2 xz lzma zstd lz4".split(" "));
+/**
+ * 展開・取得で、読む場所のファイルを増やすか入れ替えうるコマンド。何を置くかは動かす前には分からない。ここと BRINGS に
+ * ないものは、任意のプログラムとして扱う
+ */
+const FILE_BRINGERS = new Set(
+  "cpio pax unar unrar expand expand-archive robocopy xcopy aria2c scp sftp ftp rclone start-bitstransfer patch hub".split(
+    " ",
+  ),
+);
+/** 作業ツリーのファイルを増やすか入れ替える git のサブコマンド */
+const GIT_BRINGERS = new Set(
+  (
+    "checkout switch restore stash clone worktree pull merge rebase reset cherry-pick revert am apply bisect " +
+    "submodule subtree lfs read-tree checkout-index sparse-checkout"
+  ).split(" "),
+);
+/** GIT_BRINGERS のうち、ファイルを増やさない形（サブコマンドの後ろの引数） */
+const GIT_KEEPS: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
+  // 始めるコミットを書かない、新しいブランチ
+  checkout: (args) => args.length === 2 && /^-[bB]$/.test(args[0] ?? "") && isName(args[1]),
+  switch: (args) => args.length === 2 && /^-[cC]$/.test(args[0] ?? "") && isName(args[1]),
+  stash: ([action = ""]) => /^(?:list|show|drop|clear)$/.test(action),
+  worktree: ([action = ""]) => /^(?:list|remove|prune|lock|unlock)$/.test(action),
+  submodule: ([action = ""]) => /^(?:status|summary)$/.test(action),
+  lfs: ([action = ""]) => /^(?:ls-files|status|env|track|untrack|version)$/.test(action),
+  "sparse-checkout": ([action = ""]) => action === "list",
+  restore: (args) =>
+    args[0] === "--staged" && !args.some((arg) => /^(?:--w|-[A-Za-z]*W)/.test(arg)),
+};
+const isName = (arg = ""): boolean => /^[^-]/.test(arg);
+
+/** 短いオプションのまとまりに、letters のどれかがあるか（`-S` の後ろは値） */
+const hasLetter = (args: readonly string[], letters: string): boolean =>
+  args.some((arg) => new RegExp(`^-[A-RT-Za-z0-9]*[${letters}]`).test(arg));
+
+/** ダウンロードした中身を、すべて捨てるか標準出力に出すか */
+function discards(args: readonly string[], option: RegExp): boolean {
+  const thrown = /^(?:-|\/dev\/null|\/dev\/stdout|nul)$/i;
+  return args.every((arg, at) => {
+    const value = option.exec(arg)?.[1];
+    return value === undefined || thrown.test(value === "" ? (args[at + 1] ?? "") : value);
+  });
+}
+
+/** 決まった形のときだけ、ファイルを増やすコマンド */
+const BRINGS: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
+  unzip: ([first = ""]) => !/^-[qv]*[lvtZpc][qv]*$/.test(first),
+  ar: ([first = ""]) => !/^-?[a-wyzA-Z]+$/.test(first),
+  jar: ([first = ""]) => !/^-?[a-wyzA-Z]+$/.test(first),
+  // ファイルに書くオプションがあるとき
+  curl: (args) =>
+    args.some((arg) => /^(?:-[A-WYZa-z#]*[OJK]|--(?:rem|conf|output-dir))/.test(arg)) ||
+    !discards(args, /^(?:-[A-Za-np-z#]*o|--out\w*(?:=|$))(.*)$/s),
+  wget: (args) =>
+    !args.includes("--spider") &&
+    !(hasLetter(args, "O") && discards(args, /^-[A-NP-Za-z]*O(.*)$/s)),
+  gh: (args) => args.some(isFetch),
+  glab: (args) => args.some(isFetch),
+  docker: (args) => args.includes("cp"),
+  podman: (args) => args.includes("cp"),
+  hg: ([first = ""]) => !SCM_READS.test(first),
+  svn: ([first = ""]) => !SCM_READS.test(first),
+};
+/** gh と glab の、ファイルを取ってくるか切り替える副コマンド */
+const isFetch = (arg: string): boolean =>
+  arg.includes(ANY) ||
+  /^(?:checkout|co|clone|fork|sync|download|artifact|archive|develop|cp|switch)$/.test(arg);
+const SCM_READS = /^(?:status|st|log|diff|info|list|ls|cat|blame|annotate)$/;
+
+/** 書き出すか一覧にするだけの tar か（最初の引数が `czf`・`-tf` などで、展開の指定がない） */
+function tarKeeps(args: readonly string[]): boolean {
+  const extracts = args.some((arg, at) =>
+    arg.startsWith("--")
+      ? /^--(?:ex(?!cl)|g|to-)/.test(arg)
+      : (at === 0 || arg.startsWith("-")) && arg.includes("x"),
+  );
+  return !extracts && /^-?[A-Za-z]*[ct]/.test(args[0] ?? "");
+}
+
+/** 引数のコマンドを、ほかの機械・コンテナ・利用者・ルートで動かすコマンド。手元のファイルでは確かめられない */
+const ELSEWHERE = new Set(
+  (
+    "ssh docker docker-compose podman podman-compose nerdctl kubectl oc wsl su runuser chroot nsenter unshare lxc " +
+    "lxc-attach incus machinectl systemd-run systemd-nspawn sshpass minikube vagrant multipass limactl colima orb adb flatpak-spawn " +
+    "distrobox toolbox devcontainer bwrap firejail invoke-command icm enter-pssession"
+  ).split(" "),
+);
+
+/** コマンド 1 つが、読む場所のファイルを増やすか入れ替えうるなら、その名前。見分けに迷う形は、増やすものとする */
+function bringerOf(name: string, args: readonly string[]): string | null {
+  const unclear = args.some((arg) => arg.includes(ANY));
+  if (name === "git") {
+    const at = gitSubcommandIndex(args);
+    const sub = args[at] ?? "";
+    if (!GIT_BRINGERS.has(sub)) return null;
+    const keeps = Object.hasOwn(GIT_KEEPS, sub) && GIT_KEEPS[sub]?.(args.slice(at + 1));
+    return keeps && !unclear ? null : `git ${sub}`;
+  }
+  // ほかの機械から写す形（`host:path`）
+  if (name === "rsync") return args.some((arg) => /^[^/\\-][^/\\]+:/.test(arg)) ? name : null;
+  if (name === "busybox") return bringerOf(args[0] ?? "", args.slice(1));
+  if (/^(?:iwr|irm|invoke-webrequest|invoke-restmethod)$/.test(name))
+    return args.some((arg) => /^-outf/i.test(arg)) ? name : null;
+  if (/^7z[azr]?$|^7zz$/.test(name)) return /^[alt]$/.test(args[0] ?? "") ? null : name;
+  if (TARS.has(name)) return tarKeeps(args) && !unclear ? null : name;
+  const shows = hasLetter(args, "clt") || args.some((arg) => /^--(?:stdout|list|test)$/.test(arg));
+  if (DECOMPRESSORS.has(name)) return shows && !unclear ? null : name;
+  if (COMPRESSORS.has(name)) {
+    const expands = hasLetter(args, "d") || args.some((arg) => /^--(?:d|unc)/.test(arg));
+    return unclear || (expands && !shows) ? name : null;
+  }
+  const brings = Object.hasOwn(BRINGS, name) ? BRINGS[name]?.(args) : FILE_BRINGERS.has(name);
+  return brings ? name : null;
+}
+
+/** 前に付くコマンドのオプションの値を、動かすコマンドと読み違えたときに、後ろの語を見る数 */
+const MAX_MISREAD = 20;
+
+/** 動かすディレクトリと、読む場所にあるファイルを変えうるコマンドを、state に控える */
+function noteMoves(
+  command: SimpleCommand,
+  name: string,
+  args: readonly string[],
+  context: Context,
+  powershell: boolean,
+): void {
+  const { state, options } = context;
+  // `& $x`・`$x` のように、何を動かすか分からない。PowerShell では、語の頭の `$x`・`(…)` は値になる
+  const from = command.words.length - args.length;
+  const called = /^[&.]/.test(command.words[from - 1] ?? "") || command.words[from - 2] === "&";
+  if (SOURCES.has(name) || (name.includes(ANY) && (!powershell || called))) state.cwds = null;
+  if (name === "done" && state.repeats > 0) state.repeats--;
+
+  // 動かすコマンドと、その引数。find の -exec の中と、前に付くコマンドのオプションの値を名前と読み違えたときの後ろも見る
+  const ran: (readonly [string, readonly string[]])[] = [[name, args]];
+  const misread = command.words.slice(0, Math.max(from - 1, 0)).some((w) => w.startsWith("-"));
+  for (const [at, arg] of args.entries()) {
+    if (misread && at < MAX_MISREAD) ran.push([commandName(arg), args.slice(at + 1)]);
+    if (name === "find" && /^-(?:exec|ok)(?:dir)?$/.test(args[at - 1] ?? "")) {
+      const end = args.findIndex((later, k) => k > at && /^[;+]$/.test(later));
+      ran.push([commandName(arg), args.slice(at + 1, end === -1 ? undefined : end)]);
+    }
+  }
+  for (const [at, [inner, given]] of ran.entries()) {
+    state.brings ??= bringerOf(inner, given);
+    if (WRITE_DESTINATION.has(inner) || MOVES.has(inner) || LINKERS.has(inner))
+      state.brought.push(
+        ...(command.expands || at > 0 || takesList(command) ? [ANY] : []),
+        ...given.map((arg) => localPath(arg, options)),
+      );
+  }
+
+  if (POPS.has(name)) {
+    if (state.pushed === 0 || args.length > 0 || state.repeats > 0) state.cwds = null;
+    else state.pushed--;
+    return;
+  }
+  // 中のコマンドを、ほかのディレクトリで動かすジョブ
+  if (/^(?:start-job|sajb|start-threadjob)$/.test(name)) state.cwds = null;
+  if (!MOVE_COMMANDS.has(name)) return;
+  state.usesHome = true;
+  if (PUSHES.has(name)) state.pushed++;
+  const places = args.filter((arg) => !MOVE_OPTIONS.test(arg));
+  const written = places[0] ?? "~";
+  const dir = powershell && options.platform !== "win32" ? written.replaceAll("\\", "/") : written;
+  const to = localPath(dir, options);
+  if (
+    command.expands ||
+    options.env.CDPATH ||
+    places.length > 1 ||
+    (places.length === 0 && PUSHES.has(name)) ||
+    // `cd -`・`+N`・ほかのオプション・ほかの利用者のホーム・ワイルドカード・ドライブだけの形
+    /^(?:[-+]|~)|[*?[{]/.test(to) ||
+    [ANY, MKTEMP_START, TMPDIR_BASE].some((mark) => to.includes(mark)) ||
+    /^(?![A-Za-z]:[\\/])[^\\/]*:/.test(to) ||
+    (state.repeats > 0 && !isAbsolutePath(to))
+  )
+    state.cwds = null;
+  if (state.cwds === null) return;
+  for (const cwd of [...state.cwds]) state.cwds.add(resolveLike(cwd, to));
+  if (state.cwds.size > MAX_CWDS) state.cwds = null;
+}
 
 function addRead(
   context: Context,
@@ -836,10 +1158,97 @@ function addRead(
   source: string,
   text = false,
   braces?: "shell" | "tool",
+  command?: CommandWords,
 ): void {
   if (path === "" || path === "-") return;
   const read = { path: localPath(path, context.options), cwd: context.cwd, source };
-  context.reads.push({ ...read, ...(text ? { text } : {}), ...(braces ? { braces } : {}) });
+  context.reads.push({
+    ...read,
+    ...(text ? { text } : {}),
+    ...(braces ? { braces } : {}),
+    ...(command ? { command } : {}),
+  });
+}
+
+/** 標準入力から受け取った語を、引数にするコマンド */
+const STDIN_ARGUMENTS = new Set(["xargs", "parallel"]);
+
+/** 読むものの一覧を、ファイルから受け取るオプション（`--files-from`・`--files0-from` など） */
+const FROM_FILE = /^--?[\w-]*[\w]-from(?:=|$)/;
+
+/** 一覧から読むものを受け取る tar の `-T`（`tar cTf …` の形も） */
+const listsForTar = (name: string, args: readonly string[]): boolean =>
+  TARS.has(name) && args.some((arg, at) => (at === 0 ? /^-?[A-Za-z]*T/ : /^-[A-Za-z]*T/).test(arg));
+
+/**
+ * 前に付くコマンドが、シェルに渡した文字列を動かすディレクトリを変えうるか（`env -C`・`sudo -D` など）。文字列の中からは見えない
+ */
+const movesBefore = (leads: readonly string[]): boolean =>
+  leads.some((word) => /^-[A-Za-z]*[CD]|^--c/.test(word)) ||
+  (leads.some((word) => /^(?:sudo|doas)$/.test(commandName(word))) &&
+    leads.some((word) => word.startsWith("-")));
+
+/** 引数を、標準入力かファイルの一覧から受け取りうるか */
+const takesList = (command: SimpleCommand): boolean =>
+  command.piped ||
+  command.pipeline === true ||
+  command.words.some((word) => STDIN_ARGUMENTS.has(commandName(word)) || FROM_FILE.test(word));
+
+/** コマンドの前に書いても、オプションを取らずに、そのまま動かすだけの語 */
+const PLAIN_LEADS = new Set(
+  "then do else elif if while until ! { } & command builtin nohup".split(" "),
+);
+
+/** PowerShell の、ファイルではないものも指すドライブの付いた語（`Env:` など） */
+const NAMED_DRIVE = /::|(?:^|[,;=:])[\p{L}\p{N}_][\p{L}\p{N}_ .-]+:/u;
+
+/** PowerShell の語 at が、ファイルではないドライブを指しうるか。`Select-String -Pattern` の値は検索語 */
+function namesDrive(name: string, words: readonly string[], at: number): boolean {
+  const word = words[at] ?? "";
+  const pattern = /^(?:select-string|sls)$/.test(name) && /^-patt/i.test(words[at - 1] ?? "");
+  return NAMED_DRIVE.test(word) && (!pattern || /[*?[]/.test(word));
+}
+
+/** 引数の絞り込みが読みうる場所を決める語。決められないコマンドなら undefined（ReadTarget の places） */
+function commandWords(
+  command: SimpleCommand,
+  name: string,
+  args: readonly string[],
+  texts: ReadonlySet<number>,
+  powershell: boolean,
+): CommandWords | undefined {
+  if (
+    command.expands ||
+    takesList(command) ||
+    command.inputs.length + command.heredocs.length > 0 ||
+    ELSEWHERE.has(name) ||
+    listsForTar(name, args) ||
+    // 自分で増やすコマンドの絞り込みは、いまのファイルに当てるものではない
+    (name !== "git" && bringerOf(name, args) !== null) ||
+    (powershell && command.words.some((_, at) => namesDrive(name, command.words, at)))
+  )
+    return undefined;
+  const from = command.words.length - args.length;
+  const leads = command.words.slice(0, from - 1);
+  const optioned = leads.some((word) => word.startsWith("-"));
+  // 前に付くコマンドのオプションの値を、動かすコマンドと読み違えうる。sudo などのオプションは、ディレクトリや利用者も変える
+  if (
+    optioned &&
+    (leads.some((word) => /^(?:sudo|doas)$/.test(commandName(word))) ||
+      (name !== "git" && args.some((arg) => commandName(arg) === "git")))
+  )
+    return undefined;
+  if (name === "git") {
+    const splits = command.splits.slice(from);
+    // `:/` と `:(top)` は、リポジトリのルートから探す。除くもの（`:!src`・`:(exclude)src`）は、探す場所を増やさない
+    const magic = args.some((arg) => arg.startsWith(":") && !/^:(?:[!^]|\(exclude\))/.test(arg));
+    if (powershell || magic || !searchesWorkTree(args, splits)) return undefined;
+  }
+  // コマンドの名前は、場所にならない
+  const plain = leads.every((word) => PLAIN_LEADS.has(word) || /^\w+\+?=/.test(word));
+  return command.words.flatMap((text, at) =>
+    at === from - 1 && plain ? [] : [{ text, notFile: texts.has(at - from) }],
+  );
 }
 
 function add(
@@ -1149,6 +1558,15 @@ function analyzeCommand(
   }
   for (const input of command.inputs) addRead(context, input, "入力のリダイレクト（<）");
 
+  const { state } = context;
+  state.homeChanges ||= changesVariable(command.words, MOVE_VARIABLES);
+  state.gitChanges ||= changesVariable(command.words, GIT_VARIABLES);
+  // `while` などは、後ろのコマンドに付くことも、単独の行に書くこともある
+  for (const word of command.words) {
+    if (LOOP_STARTS.has(commandName(word))) state.repeats++;
+    else if (!WRAPPERS.has(commandName(word))) break;
+  }
+
   // 先頭の代入とラッパーを飛ばす
   let k = 0;
   let words: readonly string[] = command.words;
@@ -1163,6 +1581,12 @@ function analyzeCommand(
     if (given !== null) {
       if (given.file !== undefined) add(context, given.file, name);
       if (given.script !== undefined) {
+        // 文字列の前のオプション（`env -C <ディレクトリ> -S …`）は、中のコマンドに見えない
+        if (
+          name === "env" ||
+          movesBefore(command.words.slice(0, command.words.length - words.length + k))
+        )
+          state.cwds = null;
         nested(given.script, context, powershell, `${name} の中`);
         return;
       }
@@ -1193,12 +1617,20 @@ function analyzeCommand(
   const name = commandName(words[k] as string);
   const args = words.slice(k + 1);
   context.commands.push({ name, args, cwd: context.cwd });
-  // 前に何も付かないコマンドで、名前の決まった置き場所のものだけ、引数の読み方を決められる
+  noteMoves(command, name, args, context, powershell);
+  const runsText =
+    SHELLS.has(name) || POWERSHELLS.has(name) || name === "cmd" || npxCall(name, args);
+  if (runsText && movesBefore(command.words.slice(0, command.words.length - args.length - 1)))
+    state.cwds = null;
+  // `pwsh -WorkingDirectory <ディレクトリ> -c …`
+  if (POWERSHELLS.has(name) && args.some((arg) => /^[-/]+w(?:d|o)/i.test(arg))) state.cwds = null;
+  // 前に何も付かない（ループの do だけは付いてよい）コマンドで、名前の決まった置き場所のものだけ、引数の読み方を決められる
+  const lead = command.words[0] === "do" ? 2 : 1;
   const splits =
     !powershell &&
-    args.length + 1 === command.words.length &&
+    args.length + lead === command.words.length &&
     /^(?:(?:\/usr(?:\/local)?)?\/bin\/)?[^\\/]+$/.test(words[k] as string)
-      ? command.splits.slice(1)
+      ? command.splits.slice(lead)
       : null;
   // 中身を読みうるパス。書き込むだけのコマンド（rm・tee・Set-Content など）と、cp・mv などの書き込み先は除く。
   // mv などは移した先で読めるので、移すもとを読み取りに数える
@@ -1211,14 +1643,20 @@ function analyzeCommand(
         ? destinationOf(args, powershell || name.includes("-"))
         : undefined;
     // 検索語・式・コミットのメッセージのように、ファイルの名前として読まれない引数は除く（#462）
-    const texts = splits === null ? new Set() : textArguments(name, args, { splits, outputUsed });
+    const texts =
+      splits === null ? new Set<number>() : textArguments(name, args, { splits, outputUsed });
+    const words = commandWords(command, name, args, texts, powershell);
+    if (name === "git" && words !== undefined) context.state.gitReads.add(words);
     const braces = command.braces.slice(command.words.length - args.length);
     // rg はグロブの波かっこを自分で展開し、PowerShell の外のコマンドは引用符の付かない語として受け取ることがある
     const tool = name === "rg" || (powershell && !name.includes("-")) ? "tool" : undefined;
     for (const [at, arg] of args.entries()) {
       if (arg === destination) continue;
+      // プロセスの番号を回すだけの `for p in /proc/[0-9]*` は、何も読まない。名前はカーネルが決める
+      if (!powershell && name === "for" && at >= 2 && /^\/proc\/(?:\[0-9\])+\*?$/.test(arg))
+        continue;
       for (const candidate of secretPathCandidates(arg))
-        addRead(context, candidate, name, texts.has(at), braces[at] ? "shell" : tool);
+        addRead(context, candidate, name, texts.has(at), braces[at] ? "shell" : tool, words);
     }
     // 何になるかを決められないので、どの名前にも当たりうるパスとして読む
     if (
@@ -1232,14 +1670,7 @@ function analyzeCommand(
   const isPowerShellCmd = powershell || name.includes("-");
   const operands = () => operandsOf(args, isPowerShellCmd);
 
-  if (
-    name === "cd" ||
-    name === "pushd" ||
-    name === "set-location" ||
-    name === "sl" ||
-    name === "chdir" ||
-    name === "push-location"
-  ) {
+  if (MOVE_COMMANDS.has(name)) {
     const dir = operands()[0];
     if (dir === undefined) context.cwd = context.options.home;
     else if (dir !== "-") context.cwd = resolveLike(context.cwd, localPath(dir, context.options));
@@ -1574,16 +2005,24 @@ function analyzeScript(script: string, context: Context, powershell: boolean): v
     // .NET を直接呼ぶ（[System.IO.File]::WriteAllText など）。引数の文字列を書き込み先の候補にする。
     addCodeStrings(context, script, ".NET の呼び出し");
   }
+  if (powershell && POWERSHELL_REPEATS.test(script)) context.state.repeats++;
   const lexed = powershell ? lexPowerShell(script, lookup) : lexBash(script, lookup, context.state);
   if (!lexed.complete) context.state.complete = false;
-  // 出力がほかのコマンドかファイルに渡りうるか
-  const outputUsed = lexed.commands.some(
-    (command) =>
-      (command.piped && !onlyShows(command)) ||
-      command.redirects.some((redirect) => redirect.target !== "/dev/null"),
-  );
-  for (const [index, command] of lexed.commands.entries())
-    analyzeCommand(command, context, powershell, outputUsed, lexed.commands[index - 1]);
+  // それぞれのコマンドの出力が、ほかのコマンドかファイルに渡りうるか。パイプの後ろから見る
+  const { commands } = lexed;
+  const used: boolean[] = [];
+  for (let at = commands.length - 1; at >= 0; at--) {
+    const next = commands[at + 1];
+    used[at] =
+      (commands[at] as SimpleCommand).redirects.some(({ target }) => target !== "/dev/null") ||
+      (next?.piped === true && (!onlyShows(next) || used[at + 1] === true));
+  }
+  // ループの出力が渡るなら、中のコマンドの出力も渡る
+  const loopUsed = commands.some(({ words }, at) => words[0] === "done" && used[at]);
+  for (const [index, command] of commands.entries()) {
+    const outputUsed = loopUsed || used[index] === true;
+    analyzeCommand(command, context, powershell, outputUsed, commands[index - 1]);
+  }
   for (const substitution of lexed.substitutions) {
     nested(substitution, context, powershell, "コマンドの置き換えの中");
   }
@@ -1781,7 +2220,7 @@ const SMALL_BRACES = 16;
  * コマンドが展開しうるものと、残りが名前だけのものを何にでもなりうるとし、空白か `"` のあるもの（コードや JSON のことが多い）は
  * `*` にして照らす。全体が 1 つの波かっこなら、中の項目も 1 つずつ照らす
  */
-function settleBraces(reads: readonly Found<ReadTarget>[], state: Expansion): ReadTarget[] {
+function settleBraces(reads: readonly Found<ReadTarget>[], state: Expansion): Found<ReadTarget>[] {
   let quoted = 0;
   return reads.flatMap(({ braces, ...read }) => {
     if (braces === "shell") countShellBraces(state, read.path);
@@ -1804,6 +2243,38 @@ function settleBraces(reads: readonly Found<ReadTarget>[], state: Expansion): Re
   });
 }
 
+/** 引数の絞り込みが読みうる場所の材料を付ける（ReadTarget の places）。同じコマンドの引数は、同じ物を分け合う */
+function settlePlaces(
+  reads: readonly Found<ReadTarget>[],
+  { state, options }: Context,
+  textsDropped: boolean,
+): ReadTarget[] {
+  const made = new Map<CommandWords, ReadPlaces>();
+  const undecided: ReadPlaces | undefined =
+    state.brings === null
+      ? undefined
+      : {
+          cwds: [],
+          words: [],
+          undecided: `同じ呼び出しの \`${state.brings}\` が、読む場所のファイルを増やすか入れ替えうる。2 回の呼び出しに分け、\`${state.brings}\` が終わってから読む`,
+        };
+  return reads.map(({ command, ...read }) => {
+    if (command === undefined) return read;
+    if (undecided !== undefined) return { ...read, places: undecided };
+    if (state.cwds === null || (state.homeChanges && state.usesHome)) return read;
+    if (state.gitChanges && state.gitReads.has(command)) return read;
+    let places = made.get(command);
+    if (places === undefined) {
+      const words = command
+        .filter(({ notFile }) => !(notFile && textsDropped))
+        .map(({ text }) => localPath(text, options));
+      places = { cwds: [...state.cwds], words: [...new Set([...words, ...state.brought])] };
+      made.set(command, places);
+    }
+    return { ...read, places };
+  });
+}
+
 /** シェルのコマンドの文字列から、書き込み先と動かすコマンドを取り出す。 */
 export function analyzeShell(
   command: string,
@@ -1816,15 +2287,31 @@ export function analyzeShell(
     targets: [],
     reads: [],
     commands: [],
-    state: { complete: true, nested: false, expanded: 0, braces: 0 },
+    state: {
+      complete: true,
+      nested: false,
+      cwds: new Set([options.cwd]),
+      brought: [],
+      homeChanges: MOVE_CHANGES.test(command),
+      gitChanges:
+        GIT_CHANGES.test(command) || Boolean(options.env.GIT_DIR || options.env.GIT_WORK_TREE),
+      usesHome: command.includes("~"),
+      gitReads: new Set(),
+      repeats: 0,
+      pushed: 0,
+      brings: null,
+      expanded: 0,
+      braces: 0,
+    },
     depth: 0,
   };
   if (hasMark(command)) add(context, ANY, "制御文字を含むコマンド");
   analyzeScript(command, context, powershell);
   const shape = powershell || context.state.nested ? "other" : callShape(command);
-  dropTexts(context.reads, shape === "plain");
-  dropTexts(context.targets, shape !== "other");
-  const reads = settleBraces(context.reads, context.state);
+  const textsDropped = shape === "plain" || shape === "loop";
+  dropTexts(context.reads, textsDropped);
+  dropTexts(context.targets, shape === "plain" || shape === "scripts");
+  const reads = settlePlaces(settleBraces(context.reads, context.state), context, textsDropped);
   settleMktemp(context, command, powershell);
   return {
     targets: context.targets,

@@ -58,28 +58,52 @@ const BASH_FIXED = "'[^']*'|\"(?:[^\"\\\\$`]|\\\\[^])*\"";
 const BASH_QUOTED =
   "'[^']*'|\"(?:[^\"\\\\$`]|\\\\[^]|\\$(?!_(?!\\w)|\\{_\\})(?:[A-Za-z_]\\w*(?![\\w[])|\\{[A-Za-z_]\\w*\\}))*\"";
 const BASH_FIXED_WORD = new RegExp(`^(?:${BASH_BARE}|${BASH_FIXED}|\\\\[()])+$`, "u");
+/** 決まった値だけを取るループの変数（LOOP_WORD）。`$f[`・`$f:h` は、zsh では別の意味になる */
+const BASH_LOOP_VARIABLE = "\\$(?:[A-Za-z_]\\w*(?![\\w[:])|\\{[A-Za-z_]\\w*\\})";
+const BARE_VARIABLE = new RegExp(BASH_LOOP_VARIABLE);
+const QUOTED_PARTS = new RegExp(BASH_QUOTED, "g");
 const BASH_TOKEN = new RegExp(
   [
     "(?<blank>[ \\t]+)|(?<end>&&|\\|\\||[;|\\n])",
     // 行の頭のコメント。引用符があると、コメントと読まない読み方と食い違う
     "(?<comment>(?<=(?:^|\\n)[ \\t]*)#[^\\n'\"\\\\`]*(?=\\n|$))",
     `(?<redirect>(?<=[ \\t])(?:(?:2>&1|>&2)${WORD_END}|(?:&>|2?>>?)[ \\t]*(?=[\\p{L}\\w./~'"])))`,
-    `(?<word>(?:(?:${BASH_BARE}|${BASH_QUOTED})+|(?<=[ \\t])\\\\[()])${WORD_END})`,
+    `(?<word>(?:(?:${BASH_BARE}|${BASH_QUOTED}|${BASH_LOOP_VARIABLE})+|(?<=[ \\t])\\\\[()])${WORD_END})`,
   ].join("|"),
   "uy",
 );
 /**
+ * ループで回してよい値。どのシェルでも、オプションにならないもの。ワイルドカードのあるものは、空白のある名前にもなるので、
+ * 変数を引用符の中で使うときだけ 1 語と決まる
+ */
+const LOOP_WORD = /^[\w./][\w./@%+:,*?[\]-]*$/;
+/** 語の部分：一重引用符の中・二重引用符の中・引用符の外 */
+const WORD_PARTS = /'[^']*'|"((?:[^"\\]|\\[\s\S])*)"|((?:[^'"\\]|\\[\s\S])+)/g;
+/** 二重引用符の中か外の、変数の名前と、すぐ後の `[`・`:` */
+const VARIABLES = /\\[\s\S]|\$\{?([A-Za-z_]\w*)\}?([[:]?)/g;
+
+/**
  * Bash の呼び出し全体の文字列の形。plain は、単純な文を `;`・改行・`&&`・`||`・`|` でつないだだけで、展開（変数・置き換え・波かっこ）も
  * 代入もないもの。scripts は、そのうち二重引用符の中の `$名前`・`${名前}` と、代入だけの文もあるもの。ほかは other。
- * 書いてよい形（BASH_TOKEN）だけでできているかを見て、読めない所が 1 つでもあれば other にする
+ * 書いてよい形（BASH_TOKEN）だけでできているかを見て、読めない所が 1 つでもあれば other にする。
+ * loop は、plain の文に、決まった語だけを回す `for 名前 in 語…; do …; done` と、その変数の展開を足したもの
  */
-export function callShape(source: string): "plain" | "scripts" | "other" {
+export function callShape(source: string): "plain" | "scripts" | "loop" | "other" {
   // 制御文字
   if (/[^\P{Cc}\t\n]/u.test(source)) return "other";
   let shape: "plain" | "scripts" = "plain";
   // いまの文の語の数と、代入だけの文か
   let count = 0;
   let assigns = false;
+  // ループの変数・閉じていない do の数と、いまの文の役割（header は `for 名前 in 語…`、doNext は do を待つ所）
+  const variables = new Set<string>();
+  const unquotable = new Set<string>();
+  let variable = "";
+  let open = 0;
+  let header = false;
+  let doNext = false;
+  let closed = false;
+  let unquoted = false;
   BASH_TOKEN.lastIndex = 0;
   while (BASH_TOKEN.lastIndex < source.length) {
     const found = BASH_TOKEN.exec(source)?.groups;
@@ -88,18 +112,80 @@ export function callShape(source: string): "plain" | "scripts" | "other" {
     // 空の文（`;;`・`|&` など）と、コマンドのないリダイレクト
     if (count === 0 && ((end !== undefined && end !== "\n") || redirect !== undefined))
       return "other";
-    if (end !== undefined) count = 0;
+    // ループの頭と終わりには、リダイレクトを書けない。頭の後ろは、`;` か改行に限る
+    if ((header || closed) && redirect !== undefined) return "other";
+    if (end !== undefined) {
+      if (header) {
+        if (count < 4 || (end !== ";" && end !== "\n")) return "other";
+        header = false;
+        doNext = true;
+      } else if (doNext && end !== "\n") return "other";
+      closed = false;
+      count = 0;
+    }
     if (word === undefined) continue;
-    const variable = /^(\w+)=/.exec(word)?.[1];
-    if (count === 0) assigns = variable !== undefined;
+    if (closed) return "other";
+    if (doNext) {
+      if (word !== "do") return "other";
+      doNext = false;
+      open++;
+      continue;
+    }
+    if (count === 0 && word === "for") {
+      header = true;
+      count = 1;
+      continue;
+    }
+    if (header) {
+      if (count === 1) {
+        if (!PLAIN_VARIABLE.test(word) || !/^[a-z]/i.test(word)) return "other";
+        variable = word;
+        variables.add(word);
+      } else if (count === 2 ? word !== "in" : !LOOP_WORD.test(word)) return "other";
+      else if (/[*?[]/.test(word)) unquotable.add(variable);
+      count++;
+      continue;
+    }
+    if (count === 0 && word === "done") {
+      if (open === 0) return "other";
+      open--;
+      closed = true;
+      count = 1;
+      continue;
+    }
+    const assigned = /^(\w+)=/.exec(word)?.[1];
+    if (count === 0) assigns = assigned !== undefined;
     if (assigns) {
-      if (variable === undefined || !PLAIN_VARIABLE.test(variable)) return "other";
+      if (assigned === undefined || !PLAIN_VARIABLE.test(assigned)) return "other";
       shape = "scripts";
     } else if (count === 0 && !isPlainName(word)) return "other";
-    if (!BASH_FIXED_WORD.test(word)) shape = "scripts";
+    if (!BASH_FIXED_WORD.test(word)) {
+      if (variables.size === 0 || !onlyVariables(word, variables, unquotable)) {
+        // 引用符の外の変数は、ループの変数だけ
+        if (BARE_VARIABLE.test(word.replace(QUOTED_PARTS, ""))) unquoted = true;
+        shape = "scripts";
+      }
+    }
     count++;
   }
-  return shape;
+  if (open > 0 || header || doNext || unquoted) return "other";
+  if (variables.size === 0) return shape;
+  return shape === "plain" ? "loop" : "other";
+}
+
+/** 語の中の変数が、どれもループの変数か。unquotable のものは、二重引用符の中だけ */
+function onlyVariables(
+  word: string,
+  variables: ReadonlySet<string>,
+  unquotable: ReadonlySet<string>,
+): boolean {
+  return [...word.matchAll(WORD_PARTS)].every(([, quoted, bare]) =>
+    [...(quoted ?? bare ?? "").matchAll(VARIABLES)].every(
+      ([, name, after]) =>
+        name === undefined ||
+        (variables.has(name) && after === "" && (quoted !== undefined || !unquotable.has(name))),
+    ),
+  );
 }
 
 /** 文の頭に書いてよいコマンドの名前か */
@@ -367,6 +453,28 @@ export type TextArgumentOptions = {
   /** 出力（名前の一覧）を、ほかのコマンドかファイルに渡しうるか */
   readonly outputUsed: boolean;
 };
+
+/**
+ * `git grep` の引数が、作業ツリーのファイルだけを検索する形か。コミットを指定したものと `--cached` は、ディスクにない中身も
+ * 出すので当てない。`--` の前の、検索語でない引数は、コミットかもしれないので当てない。ワイルドカードはコミットの名前に
+ * 使えない（https://git-scm.com/docs/git-check-ref-format 。2026-12-31 に確かめた）ので、それと、その後ろはファイル
+ */
+export function searchesWorkTree(args: readonly string[], splits: readonly boolean[]): boolean {
+  let at = 0;
+  while (/^-[cC]$/.test(args[at] ?? "")) at += 2;
+  while (args[at] === "--no-pager") at++;
+  if (args[at] !== "grep") return false;
+  const rest = args.slice(at + 1);
+  const read = readArguments(GIT.grep as Spec, rest, splits.slice(at + 1), true);
+  if (read === null || rest.includes("--cached")) return false;
+  const end = rest.indexOf("--");
+  const [next] = read.operands.filter(
+    (operand) => operand !== read.first && (end === -1 || operand < end),
+  );
+  return (
+    next === undefined || (end === -1 && /^[\w./-]*[*?][\w./*?-]*$/.test(rest[next] as string))
+  );
+}
 
 /** 秘密らしいファイルの読み取りに数えない引数（検索語・式・コミットのメッセージ・探す名前）の位置 */
 export function textArguments(
