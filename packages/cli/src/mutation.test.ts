@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -34,7 +35,8 @@ import { guardWorktree, WorktreeChangedError } from "./worktree-guard.ts";
 
 let dir: string;
 before(() => {
-  dir = mkdtempSync(join(tmpdir(), "okloom-mutation-unit-"));
+  // 道具に渡るパスは実体になるので、比べる側もそろえる
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-mutation-unit-")));
 });
 after(() => {
   rmSync(dir, { recursive: true, force: true });
@@ -511,6 +513,16 @@ test("証拠は管理外のディレクトリの中にあっても写さず、�
     inside.calls().map(({ config }) => config.ignorePatterns.includes("/target/e2e")),
     [true, true],
   );
+  // 末尾に / があっても、管理しているファイルのある置き場所は外さない
+  const kept = repoWithOutputs("evidence-tracked", {});
+  mkdirSync(join(kept.repo, "shots"));
+  writeFileSync(join(kept.repo, "shots", "keep.txt"), "x");
+  git(["add", "shots"], kept.repo);
+  git(["commit", "-q", "-m", "shots"], kept.repo);
+  await mutationOf(kept.repo, { ...kept.options, evidence: ["shots/", "target/e2e/"] });
+  const keptPatterns = kept.calls()[0]?.config.ignorePatterns ?? [];
+  assert.ok(!keptPatterns.some((p) => p.startsWith("/shots")), keptPatterns.join());
+  assert.ok(keptPatterns.includes("/target/e2e"), keptPatterns.join());
 
   const many = repoWithOutputs("many", {});
   for (let i = 0; i < EXCLUDE_LIMIT; i += 1) writeFileSync(join(many.repo, `s${i}.tmp`), "x");
@@ -520,6 +532,40 @@ test("証拠は管理外のディレクトリの中にあっても写さず、�
   // 大きいものから外す
   assert.ok(many.calls()[0]?.config.ignorePatterns.includes("/target"));
   assert.match(mutationNotes(result).join(), /残りの 4 件は写しました/);
+});
+
+test("リンクを通した worktree のパスでも、道具には実体のパスを渡し、結果を読んで片付ける（#486）", async () => {
+  const { repo, calls, options } = repoWithOutputs("linked", {
+    mutants: [{ file: "src/a.ts", line: 2, status: "Killed", coveredBy: ["t"], killedBy: ["t"] }],
+    tests: ["t"],
+  });
+  const link = `${dir}-link`;
+  symlinkSync(dir, link, "junction");
+  try {
+    const cwds: string[] = [];
+    const sandbox = {
+      wrapper: (_stage: string, cwd: string) => {
+        cwds.push(cwd);
+        return null;
+      },
+      failureNote: async () => null,
+    } as unknown as SandboxSession;
+    const result = await mutationOf(join(link, "linked"), { ...options, sandbox });
+    assert.equal(result.status, "measured", JSON.stringify(result, null, 2));
+    assert.equal(result.counts.detected, 1);
+    const [call] = calls();
+    assert.ok(call);
+    assert.deepEqual(cwds, [repo]);
+    assert.equal(call.cwd, repo);
+    assert.ok(call.config.tempDirName.startsWith(`${repo}${sep}`), call.config.tempDirName);
+    assert.ok(
+      !JSON.stringify(call).includes(JSON.stringify(link).slice(1, -1)),
+      JSON.stringify(call),
+    );
+    noScratch(repo);
+  } finally {
+    rmSync(link);
+  }
 });
 
 test("大文字小文字だけが違う管理外のものは外さない（#486）", {
@@ -693,6 +739,23 @@ test("テストの道具の違うディレクトリは分けて動かし、動�
   const calls = readFileSync(log, "utf8").trim().split("\n");
   assert.equal(calls.length, 1);
   assert.match(JSON.parse(calls[0] ?? "").cwd, /web$/);
+});
+
+test("宣言が上にあって node:test の道具に切り替えたら、テストの単位もその道具のものにする（#486）", async () => {
+  const repo = repoWith("above", {
+    "package.json": JSON.stringify({ devDependencies: { vitest: "^5.0.0" } }),
+    "node_modules/vitest/package.json": JSON.stringify({ version: "5.1.2" }),
+    "app/a.ts": "export const a = 1;\n",
+    "app/a.test.ts": 'import { test } from "node:test";\n',
+  });
+  const result = await mutationOf(repo, {
+    project: "app",
+    codeFiles: ["app/a.ts"],
+    addedLines: new Map([["app/a.ts", new Set([1])]]),
+    workerTestFiles: ["app/a.test.ts"],
+  });
+  assert.equal(result.tools[0]?.id, "stryker-mutation", JSON.stringify(result, null, 2));
+  assert.equal(result.tests.unit, "file");
 });
 
 test("サンドボックスの中で道具が落ちたとき、中では動かないと分かっているものなら、道具の設定ではなく原因と直し方を示す（#426）", async () => {

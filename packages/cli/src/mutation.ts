@@ -41,7 +41,7 @@ import {
 import { type MutationTarget, mutationTargets } from "./mutation-target.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { runQualityTool, type ToolRunResult } from "./quality-tool-run.ts";
-import { staysInside } from "./real-path.ts";
+import { staysInside, withRealPath } from "./real-path.ts";
 import { copyInside, makeDirInside, writeInside } from "./safe-write.ts";
 import type { SandboxSession } from "./sandbox.ts";
 import { removeTree } from "./sandbox-cache.ts";
@@ -716,6 +716,8 @@ type Attempt = {
 };
 
 type Launch = {
+  /** worktree の実体のパス。道具に渡すパス・作業用の場所・動かすディレクトリは、すべてこの下にそろえる */
+  readonly root: string;
   readonly target: MutationTarget;
   readonly spec: MutationToolSpec;
   readonly use: MutationToolUse;
@@ -746,10 +748,10 @@ function mutatePatterns(
 
 /** 作業用の場所を作って道具を 1 回動かし、結果を読んで片付ける */
 async function launchTool(options: MutationOptions, launch: Launch): Promise<Attempt> {
-  const { worktreeDir, env } = options;
-  const { target, spec, use, ranges, exclude, logName } = launch;
+  const { env } = options;
+  const { root, target, spec, use, ranges, exclude, logName } = launch;
   const { tool, dir } = target;
-  const cwd = join(worktreeDir, dir);
+  const cwd = join(root, dir);
   const toRepo = (path: string): string => {
     const clean = path.replace(/^\.\//, "");
     return dir === "" ? clean : `${dir}/${clean}`;
@@ -761,7 +763,7 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
     report: null,
     leftovers,
   });
-  const free = (options.freeBytes ?? freeBytes)(worktreeDir);
+  const free = (options.freeBytes ?? freeBytes)(root);
   const noSpace = (where: string): Attempt =>
     stopped(
       "failed",
@@ -769,7 +771,7 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
     );
   let scratch: string;
   try {
-    scratch = makeMutationScratch(worktreeDir);
+    scratch = makeMutationScratch(root);
   } catch (error) {
     if (!saysNoSpace(String(error))) throw error;
     return noSpace("ルートの直下");
@@ -826,7 +828,7 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
         env,
         timeoutMs: options.deadline - Date.now(),
         logPath,
-        cleanupDirs: [worktreeDir],
+        cleanupDirs: [root],
         sandbox:
           options.sandbox?.wrapper("mutation", at, {
             hosts,
@@ -900,7 +902,7 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
   } finally {
     for (const output of spec.outputs) {
       const path = join(cwd, ...output.split("/"));
-      if (staysInside(worktreeDir, dirname(path))) {
+      if (staysInside(root, dirname(path))) {
         rmSync(path, { recursive: true, force: true });
       } else {
         problems.push(
@@ -925,7 +927,7 @@ async function runTarget(
   launch: Omit<Launch, "exclude">,
 ): Promise<Attempt & { readonly excluded: MutationExcluded | null }> {
   const { worktreeDir } = options;
-  const { target, spec, logName } = launch;
+  const { root, target, spec, logName } = launch;
   const failed = (reason: string) => ({
     stop: { status: "failed" as const, reason },
     trialFailed: false,
@@ -937,7 +939,7 @@ async function runTarget(
     return { ...(await launchTool(options, { ...launch, exclude: [] })), excluded: null };
   }
   const { neverCopied } = spec.exclude;
-  const cwd = join(worktreeDir, target.dir);
+  const cwd = join(root, target.dir);
   const tracked = listedIn(worktreeDir, target.dir, []);
   if ("error" in tracked) return failed(tracked.error);
   const others = listedIn(worktreeDir, target.dir, [
@@ -962,6 +964,7 @@ async function runTarget(
   const chosen = new Set(choose(left));
   const uncut = left.filter((path) => !chosen.has(path));
   const evidencePaths = (options.evidence ?? [])
+    .map((path) => path.replace(/\/+$/, ""))
     .filter((path) => target.dir === "" || path.startsWith(`${target.dir}/`))
     .map((path) => (target.dir === "" ? path : path.slice(target.dir.length + 1)))
     .filter((path) => path !== "" && path !== "." && !collides(path));
@@ -980,7 +983,7 @@ async function runTarget(
   /** 写す大きさが空きに入らなければ、その文 */
   const shortage = (paths: readonly string[]): string | null => {
     const need = copiedBytes(cwd, paths, neverCopied) + toolBytes;
-    const free = (options.freeBytes ?? freeBytes)(worktreeDir);
+    const free = (options.freeBytes ?? freeBytes)(root);
     return need <= free
       ? null
       : `一時ディレクトリの容量が足りません（worktree のあるディスクの空き ${formatBytes(free)}、写すもの${toolBytes > 0 ? "と道具" : ""} ${formatBytes(need)}）`;
@@ -1046,6 +1049,8 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
 
   const before = worktreeState(worktreeDir);
   if (!before.ok) return emptyMutation("failed", before.error, unmeasured);
+  // 途中にリンクのあるパスを渡すと、ファイルを実体のパスで見る道具で、変えたファイルとテストの関係が合わない（#486）
+  const root = withRealPath(worktreeDir).at(-1) ?? worktreeDir;
 
   const tools: MutationToolUse[] = [];
   const files: string[] = [];
@@ -1085,6 +1090,7 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
     tools.push(use);
     if (ranges.length === 0) continue; // 足した行がない（消しただけ）
     const run = await runTarget(options, {
+      root,
       target,
       spec,
       use,
@@ -1132,7 +1138,7 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
       project,
       files: [file],
       packs: options.packs,
-      workerTestFiles: [],
+      workerTestFiles,
     });
     const spec = found?.tool.mutation ?? null;
     if (spec?.capabilities.killers === true) {
