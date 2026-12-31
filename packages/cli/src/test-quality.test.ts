@@ -244,7 +244,7 @@ test("ミューテーションの行：名前は 1 行の短い形でコード�
     startLine: 1,
     endLine: 2,
     mutator: "Block\nStatement",
-    replacement: "{\n}",
+    replacement: "a |\n b",
     outcome: "survived" as const,
     rawStatus: "Survived",
     coveredBy: null,
@@ -274,12 +274,18 @@ test("ミューテーションの行：名前は 1 行の短い形でコード�
   assert.match(shown[0] ?? "", SHOWN);
   assert.ok(candidates.includes("  - ほか 3 個（実行記録の test-quality.json）"));
 
+  const unnamed = linesFor({ candidates: [{ ...judged(0), name: "" }] });
+  assert.ok(
+    unnamed.some((l) => l.startsWith("  - `src/a.test.ts` (名前なし)（")),
+    unnamed.join("\n"),
+  );
+
   for (const lines of [undetermined, candidates]) {
     assert.ok(
       !lines.some((l) => l.startsWith("## 見出し") || /[\r\u200b]/.test(l)),
       lines.join("\n"),
     );
-    assert.ok(lines.includes("- `src/a .ts:1-2` `Block Statement`（`{ }`）"), lines.join("\n"));
+    assert.ok(lines.includes("- `src/a .ts:1-2` `Block Statement`（`a |  b`）"), lines.join("\n"));
   }
 });
 

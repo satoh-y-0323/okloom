@@ -13,7 +13,13 @@ import {
 import { tmpdir } from "node:os";
 import { join, parse, sep } from "node:path";
 import { after, test } from "node:test";
-import { isLink, isPlainFileInside, staysInside, withRealPath } from "./real-path.ts";
+import {
+  isLink,
+  isPlainFileInside,
+  launchablePath,
+  staysInside,
+  withRealPath,
+} from "./real-path.ts";
 import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-real-path-")));
@@ -104,4 +110,12 @@ test("isLink：リンクだけを見分け、書き方の違うパスはリン�
       assert.equal(isLink(link), false, `${kind} ${name} を消した後`);
     }
   }
+});
+
+test("起動に使うパスは実体にそろえ、Windows で実体がネットワークの場所なら渡されたパスのままにする", () => {
+  const share = "\\\\server\\share\\app";
+  assert.equal(launchablePath("Z:\\app", share, "win32"), "Z:\\app");
+  assert.equal(launchablePath("C:\\link\\app", "D:\\app", "win32"), "D:\\app");
+  assert.equal(launchablePath("/var/app", "/private/var/app", "darwin"), "/private/var/app");
+  assert.equal(launchablePath("/link", "\\\\odd", "linux"), "\\\\odd");
 });

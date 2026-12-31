@@ -181,15 +181,26 @@ export function mutationTargets(options: {
 }): MutationTarget[] {
   const { worktreeDir, project, packs } = options;
   const groups = new Map<string, Omit<MutationTarget, "paths"> & { paths: string[] }>();
-  const chooseDeclared = (path: string): (Choice & { pack: StackPack }) | null => {
+  type Declared = Choice & { pack: StackPack };
+  const declared = new Map<string, Declared | null>();
+  const chooseDeclared = (path: string): Declared | null => {
+    const known = declared.get(path);
+    if (known !== undefined) return known;
     const [found] = qualityToolsFor("mutation", [path], packs);
     const pack = packs.find((p) => p.id === found?.packId);
-    return found === undefined || pack === undefined
-      ? null
-      : { ...chooseIn(worktreeDir, project, path, found.tool, pack), pack };
+    const choice =
+      found === undefined || pack === undefined
+        ? null
+        : { ...chooseIn(worktreeDir, project, path, found.tool, pack), pack };
+    declared.set(path, choice);
+    return choice;
   };
+  const keyOf = (choice: Choice): string => `${choice.tool.id} ${choice.dir}`;
+  const workerTests = new Map<string, { tests: string[]; outside: string[] }>();
   /** 作業役のテストのうち、choice と同じ宣言に当たるものと、その中で宣言しない道具のもの */
-  const workerTestsOf = (choice: Choice & { pack: StackPack }) => {
+  const workerTestsOf = (choice: Declared) => {
+    const known = workerTests.get(keyOf(choice));
+    if (known !== undefined) return known;
     const tests = options.workerTestFiles.filter((test) => {
       const same = chooseDeclared(test);
       return same?.tool.id === choice.tool.id && same.dir === choice.dir;
@@ -197,9 +208,11 @@ export function mutationTargets(options: {
     const text = choice.pack.testTools?.undeclared.text;
     const outside =
       text === undefined ? [] : tests.filter((test) => mentions(join(worktreeDir, test), text));
-    return { tests, outside };
+    const found = { tests, outside };
+    workerTests.set(keyOf(choice), found);
+    return found;
   };
-  const choose = (path: string): (Choice & { pack: StackPack }) | null => {
+  const choose = (path: string): Declared | null => {
     const choice = chooseDeclared(path);
     // 宣言が設定のプロジェクトより上にあり、作業役のテストが宣言しない道具のものだけなら、プロジェクトの道具で動かす
     if (
@@ -217,7 +230,7 @@ export function mutationTargets(options: {
   for (const path of options.files) {
     const choice = choose(path);
     if (choice === null) continue;
-    const key = `${choice.tool.id} ${choice.dir}`;
+    const key = keyOf(choice);
     const known = groups.get(key);
     if (known !== undefined) {
       known.paths.push(path);

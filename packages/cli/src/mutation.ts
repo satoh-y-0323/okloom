@@ -41,7 +41,7 @@ import {
 import { type MutationTarget, mutationTargets } from "./mutation-target.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { runQualityTool, type ToolRunResult } from "./quality-tool-run.ts";
-import { staysInside, withRealPath } from "./real-path.ts";
+import { launchablePath, staysInside, withRealPath } from "./real-path.ts";
 import { copyInside, makeDirInside, writeInside } from "./safe-write.ts";
 import type { SandboxSession } from "./sandbox.ts";
 import { removeTree } from "./sandbox-cache.ts";
@@ -669,11 +669,21 @@ function shownName(name: string, length = EXAMPLE_LENGTH): string {
 }
 
 /** 名前（テスト・変異の種類など）を、コードの囲みに入れて出す */
-export const nameInCode = (name: string): string => `\`${shownName(name)}\``;
+export const nameInCode = (name: string, empty = "(名前なし)"): string =>
+  name.trim() === "" ? empty : `\`${shownName(name)}\``;
 
 /** ファイルのパスを、コードの囲みに入れて出す。suffix は行の番号など */
 export const fileInCode = (path: string, suffix = ""): string =>
   `\`${shownName(path, PATH_LENGTH)}${suffix}\``;
+
+/** ミューテーションの行で、1 つずつ並べる数の上限 */
+export const MAX_LISTED = 20;
+
+/** 上限までを 1 行に並べ、残りは件数で示す。where は、残りのある場所 */
+export function listed(items: readonly string[], where = ""): string {
+  const rest = items.length - MAX_LISTED;
+  return `${items.slice(0, MAX_LISTED).join("、")}${rest > 0 ? ` ほか ${rest} 個${where}` : ""}`;
+}
 
 /** 管理しているものと、大文字小文字だけが違う管理外のもの。道具が区別せずに照らすので、外すと管理しているものまで外れる */
 function caseCollisions(tracked: readonly string[]): (path: string) => boolean {
@@ -716,7 +726,7 @@ type Attempt = {
 };
 
 type Launch = {
-  /** worktree の実体のパス。道具に渡すパス・作業用の場所・動かすディレクトリは、すべてこの下にそろえる */
+  /** worktree の実体のパス（launchablePath）。道具に渡すパス・作業用の場所・動かすディレクトリは、すべてこの下にそろえる */
   readonly root: string;
   readonly target: MutationTarget;
   readonly spec: MutationToolSpec;
@@ -828,7 +838,8 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
         env,
         timeoutMs: options.deadline - Date.now(),
         logPath,
-        cleanupDirs: [root],
+        // 渡されたパスの形でも、残ったプロセスを探す
+        cleanupDirs: [...new Set([options.worktreeDir, root])],
         sandbox:
           options.sandbox?.wrapper("mutation", at, {
             hosts,
@@ -1050,7 +1061,7 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
   const before = worktreeState(worktreeDir);
   if (!before.ok) return emptyMutation("failed", before.error, unmeasured);
   // 途中にリンクのあるパスを渡すと、ファイルを実体のパスで見る道具で、変えたファイルとテストの関係が合わない（#486）
-  const root = withRealPath(worktreeDir).at(-1) ?? worktreeDir;
+  const root = launchablePath(worktreeDir, withRealPath(worktreeDir).at(-1) ?? worktreeDir);
 
   const tools: MutationToolUse[] = [];
   const files: string[] = [];
@@ -1132,14 +1143,17 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
   const judged: string[] = [];
   const unjudged: string[] = [];
   const units = new Set<MutationTestUnit>();
-  for (const file of workerTestFiles) {
-    const [found] = mutationTargets({
+  const testTargets = new Map(
+    mutationTargets({
       worktreeDir,
       project,
-      files: [file],
+      files: workerTestFiles,
       packs: options.packs,
       workerTestFiles,
-    });
+    }).flatMap((target) => target.paths.map((path) => [path, target] as const)),
+  );
+  for (const file of workerTestFiles) {
+    const found = testTargets.get(file);
     const spec = found?.tool.mutation ?? null;
     if (spec?.capabilities.killers === true) {
       judged.push(file);
@@ -1147,8 +1161,8 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
     } else {
       unjudged.push(
         spec === null
-          ? `${file}（合うミューテーションの道具がスタックパックにありません）`
-          : `${file}（${found?.tool.name} ${found?.tool.version} は変異ごとに見つけたテストを出しません）`,
+          ? `${fileInCode(file)}（合うミューテーションの道具がスタックパックにありません）`
+          : `${fileInCode(file)}（${found?.tool.name} ${found?.tool.version} は変異ごとに見つけたテストを出しません）`,
       );
     }
   }
@@ -1185,7 +1199,7 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
       unverified:
         unjudged.length === 0
           ? null
-          : `何も見つけないテストを見分けられないテストのファイルがあります：${unjudged.join("、")}`,
+          : `何も見つけないテストを見分けられないテストのファイルがあります：${listed(unjudged)}`,
     },
     restore,
     leftoverProcesses: leftovers,
@@ -1254,6 +1268,7 @@ export function describeMutant(mutant: Mutant): string {
     mutant.startLine === mutant.endLine
       ? `:${mutant.startLine}`
       : `:${mutant.startLine}-${mutant.endLine}`;
-  const replacement = mutant.replacement === null ? "" : `（${nameInCode(mutant.replacement)}）`;
+  const replacement =
+    mutant.replacement === null ? "" : `（${nameInCode(mutant.replacement, "空")}）`;
   return `${fileInCode(mutant.file, lines)} ${nameInCode(mutant.mutator)}${replacement}`;
 }

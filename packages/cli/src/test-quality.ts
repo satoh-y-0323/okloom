@@ -43,6 +43,8 @@ import {
   describeMutant,
   emptyMutation,
   fileInCode,
+  listed,
+  MAX_LISTED,
   type MutationResult,
   mutationNotes,
   nameInCode,
@@ -959,8 +961,14 @@ export function formatTestQualityFeedback(result: TestQualityResult): string {
   return lines.join("\n");
 }
 
+/** 表のセルに入れる文 */
 function cell(text: string): string {
-  return text.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
+  return oneLine(text).replaceAll("|", "\\|");
+}
+
+/** 表ではない行に入れる文 */
+function oneLine(text: string): string {
+  return text.replace(/[\r\n]+/g, " ");
 }
 
 /** PR の本文の節（評価役にも同じ事実を渡す） */
@@ -975,7 +983,7 @@ export function formatTestQualitySection(result: TestQualityResult): string {
   const lines = [
     "### テストの品質（硬いルール）",
     "",
-    `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${cell(result.reason)}）`}`,
+    `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${oneLine(result.reason)}）`}`,
     "",
     `- テストの数：${result.tests.notCounted === undefined ? "" : `未確認（${TESTS_NOT_COUNTED_LABELS[result.tests.notCounted]}）。数えた分は `}+${result.tests.added} / -${result.tests.removed}（変わったテストのファイル ${result.tests.files.length} 個）`,
   ];
@@ -1000,8 +1008,7 @@ export function formatTestQualitySection(result: TestQualityResult): string {
           return `| ${cell(`${fn.file}:${fn.start} ${fn.name}`)} | ${fn.ccnBefore ?? "新規"} → ${fn.ccnAfter} | ${fn.paramsBefore ?? "新規"} → ${fn.paramsAfter} | ${violation === undefined ? "中" : "超えた"} |`;
         }),
       );
-      if (shown.length > 30)
-        lines.push("", `ほか ${shown.length - 30} 個（実行記録の test-quality.json）`);
+      if (shown.length > 30) lines.push("", `ほか ${shown.length - 30} 個${IN_RECORD}`);
     }
   } else if (c.status === "no_files") {
     lines.push("- 複雑さ：測るコードの変更がありません");
@@ -1037,14 +1044,8 @@ function testLabel(t: { readonly file: string; readonly name: string }): string 
     : `${fileInCode(t.file)} ${nameInCode(t.name)}`;
 }
 
-/** ミューテーションの行で、1 つずつ並べる数の上限 */
-const MAX_LISTED = 20;
-
-/** 上限までを 1 行に並べ、残りは件数で示す */
-function listed(items: readonly string[]): string {
-  const rest = items.length - MAX_LISTED;
-  return `${items.slice(0, MAX_LISTED).join("、")}${rest > 0 ? ` ほか ${rest} 個（実行記録の test-quality.json）` : ""}`;
-}
+/** 一覧の残りのある場所 */
+const IN_RECORD = "（実行記録の test-quality.json）";
 
 /** PR の本文の節のうち、ミューテーションの行 */
 function formatMutationLines(m: MutationResult): string[] {
@@ -1053,7 +1054,7 @@ function formatMutationLines(m: MutationResult): string[] {
   if (m.status === "no_files") return ["- ミューテーション：変異を作るコードの変更がありません"];
   const lines: string[] = [];
   if (m.status !== "measured") {
-    lines.push(`- ミューテーション：確かめられませんでした（${cell(m.reason ?? m.status)}）`);
+    lines.push(`- ミューテーション：確かめられませんでした（${oneLine(m.reason ?? m.status)}）`);
   } else {
     const tools = m.tools
       .map((t) => `${t.id}${t.version === null ? "" : ` ${t.version}`}`)
@@ -1066,10 +1067,10 @@ function formatMutationLines(m: MutationResult): string[] {
         "",
         "生き残った変異（作業役の変更のうち、テストで見つからないもの）：",
         "",
-        ...m.survivors.slice(0, MAX_LISTED).map((mutant) => `- ${cell(describeMutant(mutant))}`),
+        ...m.survivors.slice(0, MAX_LISTED).map((mutant) => `- ${oneLine(describeMutant(mutant))}`),
       );
       if (m.survivors.length > MAX_LISTED)
-        lines.push(`- ほか ${m.survivors.length - MAX_LISTED} 個（実行記録の test-quality.json）`);
+        lines.push(`- ほか ${m.survivors.length - MAX_LISTED} 個${IN_RECORD}`);
       lines.push("");
     }
     const unit = m.tests.unit === "file" ? "テストのファイル" : "テスト";
@@ -1078,12 +1079,10 @@ function formatMutationLines(m: MutationResult): string[] {
         `- 何も見つけない${unit}（削除か統合の候補。作業役の変異を通るのに 1 つも見つけない）：`,
         ...m.tests.candidates
           .slice(0, MAX_LISTED)
-          .map((t) => `  - ${cell(testLabel(t))}（通った変異 ${t.covered} 個）`),
+          .map((t) => `  - ${oneLine(testLabel(t))}（通った変異 ${t.covered} 個）`),
       );
       if (m.tests.candidates.length > MAX_LISTED)
-        lines.push(
-          `  - ほか ${m.tests.candidates.length - MAX_LISTED} 個（実行記録の test-quality.json）`,
-        );
+        lines.push(`  - ほか ${m.tests.candidates.length - MAX_LISTED} 個${IN_RECORD}`);
     } else if (
       m.tests.unverified === null &&
       m.tests.effective.length + m.tests.undetermined.length > 0
@@ -1092,22 +1091,38 @@ function formatMutationLines(m: MutationResult): string[] {
     }
     if (m.tests.undetermined.length > 0) {
       lines.push(
-        `- 作業役の変異を 1 つも通らず判定できない${unit}：${cell(listed(m.tests.undetermined.map(testLabel)))}`,
+        `- 作業役の変異を 1 つも通らず判定できない${unit}：${oneLine(listed(m.tests.undetermined.map(testLabel), IN_RECORD))}`,
       );
     }
   }
-  lines.push(...mutationNotes(m).map((note) => `- ${cell(note)}`));
-  if (m.tests.unverified !== null) lines.push(`- ${cell(m.tests.unverified)}`);
+  lines.push(...mutationNotes(m).map((note) => `- ${oneLine(note)}`));
+  if (m.tests.unverified !== null) lines.push(`- ${oneLine(m.tests.unverified)}`);
   if (m.unmeasured.length > 0) {
     lines.push(
-      `- 合うミューテーションの道具がなく変異を作っていないファイル：${cell(listed(m.unmeasured.map((path) => fileInCode(path))))}`,
+      `- 合うミューテーションの道具がなく変異を作っていないファイル：${oneLine(
+        listed(
+          m.unmeasured.map((path) => fileInCode(path)),
+          IN_RECORD,
+        ),
+      )}`,
     );
   }
   if (m.restore !== null && m.restore.changed.length > 0) {
     lines.push(
       m.restore.restored
-        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${cell(listed(m.restore.changed.map((path) => fileInCode(path))))}`
-        : `- 道具が書き換えた worktree を元に戻せませんでした：${cell(m.restore.error ?? listed(m.restore.changed.map((path) => fileInCode(path))))}`,
+        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${oneLine(
+            listed(
+              m.restore.changed.map((path) => fileInCode(path)),
+              IN_RECORD,
+            ),
+          )}`
+        : `- 道具が書き換えた worktree を元に戻せませんでした：${oneLine(
+            m.restore.error ??
+              listed(
+                m.restore.changed.map((path) => fileInCode(path)),
+                IN_RECORD,
+              ),
+          )}`,
     );
   }
   const left = m.leftoverProcesses;

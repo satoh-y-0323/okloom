@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,6 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { after, before, test } from "node:test";
@@ -384,14 +385,14 @@ test("見つけたテストを出さない道具（mutmut）のテストのフ�
   const result = await mutationOf(repo, {
     codeFiles: ["src/a.py"],
     addedLines: new Map([["src/a.py", new Set([2])]]),
-    workerTestFiles: ["tests/test_a.py"],
+    workerTestFiles: ["tests/test_a.py", ...Array.from({ length: 22 }, (_, i) => `tests/t${i}.py`)],
   });
   assert.equal(result.status, "measured", JSON.stringify(result, null, 2));
   assert.equal(result.tools[0]?.id, "mutmut-mutation");
   assert.equal(result.tests.candidates.length, 0);
   assert.match(
     result.tests.unverified ?? "",
-    /tests\/test_a\.py（mutmut 3\.10\.0 は変異ごとに見つけたテストを出しません）/,
+    /：`tests\/test_a\.py`（mutmut 3\.10\.0 は変異ごとに見つけたテストを出しません）、.* ほか 3 個$/,
   );
   // 道具の出力（mutants/）は消してある
   assert.ok(!existsSync(join(repo, "mutants")));
@@ -756,6 +757,44 @@ test("宣言が上にあって node:test の道具に切り替えたら、テス
   });
   assert.equal(result.tools[0]?.id, "stryker-mutation", JSON.stringify(result, null, 2));
   assert.equal(result.tests.unit, "file");
+});
+
+test("作業役のテストが多くても、道具を決めるために読む回数は、テストの数に比例する（#486）", async () => {
+  const tests = Array.from({ length: 12 }, (_, i) => `app/t${i}.test.ts`);
+  const repo = repoWith("many-tests", {
+    "package.json": JSON.stringify({ devDependencies: { vitest: "^5.0.0" } }),
+    "app/a.ts": "export const a = 1;\n",
+    ...Object.fromEntries(tests.map((path) => [path, 'import { test } from "node:test";\n'])),
+  });
+  const reads = new Map<string, number>();
+  const original = fs.readFileSync;
+  const counted = (...args: Parameters<typeof original>) => {
+    const name = String(args[0]).split(/[\\/]/).at(-1) ?? "";
+    reads.set(name, (reads.get(name) ?? 0) + 1);
+    return original(...args);
+  };
+  Object.assign(fs, { readFileSync: counted });
+  syncBuiltinESMExports();
+  try {
+    await mutationOf(repo, {
+      project: "app",
+      codeFiles: ["app/a.ts"],
+      addedLines: new Map([["app/a.ts", new Set([1])]]),
+      workerTestFiles: tests,
+    });
+  } finally {
+    Object.assign(fs, { readFileSync: original });
+    syncBuiltinESMExports();
+  }
+  // コードのファイルの道具を決めるときと、テストのファイルの道具を決めるときの 2 回
+  const shown = JSON.stringify([...reads]);
+  assert.deepEqual(
+    tests.map((path) => reads.get(path.slice("app/".length))),
+    tests.map(() => 2),
+    shown,
+  );
+  // ファイルごとに 3 回（宣言を探す 2 つのディレクトリと、入っている版）。コードの 1 つと、テストを 2 度
+  assert.equal(reads.get("package.json"), 3 * (1 + 2 * tests.length), shown);
 });
 
 test("サンドボックスの中で道具が落ちたとき、中では動かないと分かっているものなら、道具の設定ではなく原因と直し方を示す（#426）", async () => {
