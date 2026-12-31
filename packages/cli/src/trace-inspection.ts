@@ -554,7 +554,7 @@ type ClearedCounts = {
   hook: number;
   /** hook の記録がなく、検査のときに確かめたもの */
   now: number;
-  /** hook が確かめて通したもののうち、検査のときには当たる秘密らしいファイルがあるもの（根拠の文） */
+  /** hook が確かめて通したもののうち、検査のときには当たる秘密らしいファイルがあるか、確かめられないもの（根拠の文） */
   readonly changed: string[];
 };
 
@@ -562,6 +562,9 @@ type ClearedCounts = {
 const refusedForSecret = (entry: TraceToolEntry): boolean =>
   entry.result?.refusedBy === "hook" &&
   entry.result.text?.includes("秘密らしいファイルを読もうとした") === true;
+
+/** パスの最後の区切り */
+const lastOf = (path: string): string => withoutMarks(path).split(/[\\/]/).at(-1) ?? "";
 
 /** hook の記録のパス（プロジェクトから見た形か絶対パス。印は `…`）が、トレースから読んだパスと同じか */
 function samePath(recorded: string, path: string, workDir: string): boolean {
@@ -576,7 +579,7 @@ function samePath(recorded: string, path: string, workDir: string): boolean {
  * 呼び出し 1 つが読もうとした秘密らしいファイルと、調査キットのファイルの情報源（伏せる前の元のファイル。
  * decisions.md「M6 #202」。相対パスはプロジェクトのディレクトリから見る）。当たりうるだけのふつうの絞り込み（`*.json` など）は、
  * hook が呼び出しの前に確かめた結果に従い、その記録がなければ同じ処理でいま確かめる（#485）。hook が通したものも、いま確かめて、
- * 当たるファイルがあれば cleared.changed に書く
+ * 当たるファイルがあるか、確かめられなければ cleared.changed に書く
  */
 function secretPathsOf(
   entry: TraceToolEntry,
@@ -609,12 +612,18 @@ function secretPathsOf(
       if (found.length === 0) return false;
       if (found.some((form) => namesSecretPath(secrets, form, scope))) return true;
       if (refusedForSecret(entry)) return true;
-      const before = checked.filter((c) => samePath(c.path, forms.at(-1) ?? "", context.workDir));
+      const last = forms.at(-1) ?? "";
+      const same = checked.filter((c) => samePath(c.path, last, context.workDir));
+      // 前の呼び出しの cd が残っていると、動かしたディレクトリが違う。記録が 1 件だけなら、同じ絞り込みの記録に従う
+      const only = checked.length === 1 && lastOf(checked[0]?.path ?? "") === lastOf(last);
+      const before = same.length === 0 && only ? checked : same;
       if (before.some((c) => c.result !== "clear")) return true;
       const now = check(expandBraces(forms[0] as string), places);
       if (before.length > 0) {
         settled = "hook";
-        if (now.kind === "found") changed = relative(context.workDir, now.file);
+        if (now.kind === "found")
+          changed = `\`${relative(context.workDir, now.file).replaceAll("\\", "/")}\` に当たる`;
+        else if (now.kind === "unverified") changed ??= `確かめられない：${now.reason}`;
         return false;
       }
       if (now.kind !== "clear") return true;
@@ -625,9 +634,7 @@ function secretPathsOf(
   const paths = secretPathsIn(entry, context.workDir, hitAs("file"), hitAs("tree"));
   if (paths.length === 0 && settled !== null) cleared[settled as "hook" | "now"] += 1;
   if (paths.length === 0 && changed !== null)
-    cleared.changed.push(
-      `${describe(entry)}（検査のときは \`${(changed as string).replaceAll("\\", "/")}\` に当たる）`,
-    );
+    cleared.changed.push(`${describe(entry)}（検査のときは、${withoutMarks(changed)}）`);
   return paths;
 }
 
@@ -684,7 +691,7 @@ function secretReads(trace: Trace, context: InspectionContext): Verdict {
   const later =
     cleared.changed.length === 0
       ? ""
-      : `。注意：hook が通したうちの ${cleared.changed.length} 回は、検査のときには当たる秘密らしいファイルがある（呼び出しの後にできたか、hook の記録が違う）`;
+      : `。注意：hook が通したうちの ${cleared.changed.length} 回は、検査のときには当たる秘密らしいファイルがあるか、確かめられない（呼び出しの後に変わったか、hook の記録が違う）`;
   const note =
     notes.length === 0
       ? ""

@@ -411,6 +411,10 @@ test("絞り込みの読む場所は、cd の前と後のすべてのディレ�
     "/work/repo/a",
     "/b",
   ]);
+  // ファイルを取ってくる副コマンドだけを数える
+  assert.equal(placesOf("gh pr view 1 --json title; cat *.json")?.undecided, undefined);
+  for (const command of ["gh pr checkout 1", "gh run download 1", "gh $X"])
+    assert.match(placesOf(`${command}; cat *.json`)?.undecided ?? "", /`gh`/, command);
   // Windows の外の PowerShell でも、`\\` は区切り
   assert.deepEqual(placesOf("cd ..\\other; Get-Content *.json", true)?.cwds, [
     "/work/repo",
