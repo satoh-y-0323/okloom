@@ -654,20 +654,26 @@ function listedIn(
 
 const EXCLUDED_EXAMPLES = 3;
 const EXAMPLE_LENGTH = 80;
+const PATH_LENGTH = 200;
 /** 道具に渡す、写させないものの数の上限。道具は、ファイルごとにすべてと照らす */
 export const EXCLUDE_LIMIT = 1000;
 
-/** ファイルの名前を、文に入れられる 1 行の形にする */
-function shownName(path: string): string {
+/** 名前を、文に入れられる 1 行の短い形にする */
+function shownName(name: string, length = EXAMPLE_LENGTH): string {
   const clean = [
-    ...showHidden(path)
-      .replace(/\p{Cc}/gu, " ")
+    ...showHidden(name)
+      .replace(/[\p{Cc}\u2028\u2029]/gu, " ")
       .replaceAll("`", "'"),
   ];
-  return clean.length > EXAMPLE_LENGTH
-    ? `${clean.slice(0, EXAMPLE_LENGTH).join("")}…`
-    : clean.join("");
+  return clean.length > length ? `${clean.slice(0, length).join("")}…` : clean.join("");
 }
+
+/** 名前（テスト・変異の種類など）を、コードの囲みに入れて出す */
+export const nameInCode = (name: string): string => `\`${shownName(name)}\``;
+
+/** ファイルのパスを、コードの囲みに入れて出す。suffix は行の番号など */
+export const fileInCode = (path: string, suffix = ""): string =>
+  `\`${shownName(path, PATH_LENGTH)}${suffix}\``;
 
 /** 管理しているものと、大文字小文字だけが違う管理外のもの。道具が区別せずに照らすので、外すと管理しているものまで外れる */
 function caseCollisions(tracked: readonly string[]): (path: string) => boolean {
@@ -690,7 +696,7 @@ function examplesOf(paths: readonly string[], hidden: (path: string) => boolean)
     const top = path.split("/")[0] ?? path;
     if (!hidden(path) && !byTop.has(top)) byTop.set(top, path);
   }
-  return [...byTop.values()].slice(0, EXCLUDED_EXAMPLES).map(shownName);
+  return [...byTop.values()].slice(0, EXCLUDED_EXAMPLES).map((name) => shownName(name));
 }
 
 function describeExcluded(excluded: MutationExcluded): string {
@@ -1238,9 +1244,10 @@ export function summarizeMutation(result: MutationResult): string {
 
 /** 変異 1 つの見せ方（場所・種類・置き換えの先頭） */
 export function describeMutant(mutant: Mutant): string {
-  const at =
+  const lines =
     mutant.startLine === mutant.endLine
-      ? `${mutant.file}:${mutant.startLine}`
-      : `${mutant.file}:${mutant.startLine}-${mutant.endLine}`;
-  return `${at} ${mutant.mutator}${mutant.replacement === null ? "" : `（${mutant.replacement.replaceAll("\n", " ").slice(0, 80)}）`}`;
+      ? `:${mutant.startLine}`
+      : `:${mutant.startLine}-${mutant.endLine}`;
+  const replacement = mutant.replacement === null ? "" : `（${nameInCode(mutant.replacement)}）`;
+  return `${fileInCode(mutant.file, lines)} ${nameInCode(mutant.mutator)}${replacement}`;
 }

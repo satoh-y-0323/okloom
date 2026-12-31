@@ -42,8 +42,10 @@ import {
 import {
   describeMutant,
   emptyMutation,
+  fileInCode,
   type MutationResult,
   mutationNotes,
+  nameInCode,
   runMutation,
   summarizeMutation,
 } from "./mutation.ts";
@@ -958,7 +960,7 @@ export function formatTestQualityFeedback(result: TestQualityResult): string {
 }
 
 function cell(text: string): string {
-  return text.replaceAll("|", "\\|").replaceAll("\n", " ");
+  return text.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
 }
 
 /** PR の本文の節（評価役にも同じ事実を渡す） */
@@ -1030,7 +1032,18 @@ export function formatTestQualitySection(result: TestQualityResult): string {
 
 /** テスト 1 つの見せ方。名前がファイルのパスと同じ（テストの単位がファイル）ならパスだけ */
 function testLabel(t: { readonly file: string; readonly name: string }): string {
-  return t.file === t.name || t.file.endsWith(`/${t.name}`) ? t.file : `${t.file} ${t.name}`;
+  return t.file === t.name || t.file.endsWith(`/${t.name}`)
+    ? fileInCode(t.file)
+    : `${fileInCode(t.file)} ${nameInCode(t.name)}`;
+}
+
+/** ミューテーションの行で、1 つずつ並べる数の上限 */
+const MAX_LISTED = 20;
+
+/** 上限までを 1 行に並べ、残りは件数で示す */
+function listed(items: readonly string[]): string {
+  const rest = items.length - MAX_LISTED;
+  return `${items.slice(0, MAX_LISTED).join("、")}${rest > 0 ? ` ほか ${rest} 個（実行記録の test-quality.json）` : ""}`;
 }
 
 /** PR の本文の節のうち、ミューテーションの行 */
@@ -1053,18 +1066,24 @@ function formatMutationLines(m: MutationResult): string[] {
         "",
         "生き残った変異（作業役の変更のうち、テストで見つからないもの）：",
         "",
-        ...m.survivors.slice(0, 20).map((mutant) => `- ${cell(describeMutant(mutant))}`),
+        ...m.survivors.slice(0, MAX_LISTED).map((mutant) => `- ${cell(describeMutant(mutant))}`),
       );
-      if (m.survivors.length > 20)
-        lines.push(`- ほか ${m.survivors.length - 20} 個（実行記録の test-quality.json）`);
+      if (m.survivors.length > MAX_LISTED)
+        lines.push(`- ほか ${m.survivors.length - MAX_LISTED} 個（実行記録の test-quality.json）`);
       lines.push("");
     }
     const unit = m.tests.unit === "file" ? "テストのファイル" : "テスト";
     if (m.tests.candidates.length > 0) {
       lines.push(
         `- 何も見つけない${unit}（削除か統合の候補。作業役の変異を通るのに 1 つも見つけない）：`,
-        ...m.tests.candidates.map((t) => `  - ${cell(testLabel(t))}（通った変異 ${t.covered} 個）`),
+        ...m.tests.candidates
+          .slice(0, MAX_LISTED)
+          .map((t) => `  - ${cell(testLabel(t))}（通った変異 ${t.covered} 個）`),
       );
+      if (m.tests.candidates.length > MAX_LISTED)
+        lines.push(
+          `  - ほか ${m.tests.candidates.length - MAX_LISTED} 個（実行記録の test-quality.json）`,
+        );
     } else if (
       m.tests.unverified === null &&
       m.tests.effective.length + m.tests.undetermined.length > 0
@@ -1073,22 +1092,22 @@ function formatMutationLines(m: MutationResult): string[] {
     }
     if (m.tests.undetermined.length > 0) {
       lines.push(
-        `- 作業役の変異を 1 つも通らず判定できない${unit}：${m.tests.undetermined.map(testLabel).join("、")}`,
+        `- 作業役の変異を 1 つも通らず判定できない${unit}：${cell(listed(m.tests.undetermined.map(testLabel)))}`,
       );
     }
   }
   lines.push(...mutationNotes(m).map((note) => `- ${cell(note)}`));
-  if (m.tests.unverified !== null) lines.push(`- ${m.tests.unverified}`);
+  if (m.tests.unverified !== null) lines.push(`- ${cell(m.tests.unverified)}`);
   if (m.unmeasured.length > 0) {
     lines.push(
-      `- 合うミューテーションの道具がなく変異を作っていないファイル：${m.unmeasured.join("、")}`,
+      `- 合うミューテーションの道具がなく変異を作っていないファイル：${cell(listed(m.unmeasured.map((path) => fileInCode(path))))}`,
     );
   }
   if (m.restore !== null && m.restore.changed.length > 0) {
     lines.push(
       m.restore.restored
-        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${m.restore.changed.join("、")}`
-        : `- 道具が書き換えた worktree を元に戻せませんでした：${m.restore.error ?? m.restore.changed.join("、")}`,
+        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${cell(listed(m.restore.changed.map((path) => fileInCode(path))))}`
+        : `- 道具が書き換えた worktree を元に戻せませんでした：${cell(m.restore.error ?? listed(m.restore.changed.map((path) => fileInCode(path))))}`,
     );
   }
   const left = m.leftoverProcesses;
