@@ -10,10 +10,11 @@
  * - `mutants`：変異の並び（`file` はプロジェクトのディレクトリからのパス、`line`、`status`（Killed・Survived・
  *   NoCoverage など）、`coveredBy`・`killedBy`（テストの id。テストのファイルのパスを id にする））
  * - `tests`：結果に載せるテストのファイル（id と名前はパスのまま。tap-runner と同じくファイルが単位）
+ * - `trialPassed`：試し実行に合格した印を先に出す
  * - `exit`・`stderr`：結果を書かずに、その終了コードで終わる（道具の失敗）
  * - `log`：渡された設定（Stryker の形の JSON）と動かしたディレクトリを、1 行の JSON で足すファイル（絶対パス）
  * - `needs`：写しにないとテストが動かないもの（プロジェクトのディレクトリからのパス）。設定の ignorePatterns に
- *   あれば、Stryker と同じ文を出して最初の試し実行で落ちる
+ *   あれば、`stderr`（なければ Stryker がテストの失敗で出す文）を出して、試し実行に合格する前に落ちる
  * - `dirty`：`write` のファイル（管理しているもの）の後ろに 1 行足し、`create` のファイルを作る（道具が worktree を
  *   書き換えた）。`hang` が true なら、その後に終わらずに待つ（時間の上限で止められる）
  */
@@ -32,6 +33,7 @@ type Scenario = {
   readonly mutants?: readonly FakeMutant[];
   readonly tests?: readonly string[];
   readonly log?: string;
+  readonly trialPassed?: boolean;
   readonly needs?: readonly string[];
   readonly exit?: number;
   readonly stderr?: string;
@@ -66,9 +68,12 @@ if (scenario.log !== undefined) {
   appendFileSync(scenario.log, `${JSON.stringify({ cwd: process.cwd(), config })}\n`);
 }
 if (scenario.needs?.some((path) => config?.ignorePatterns.includes(`/${path}`))) {
-  process.stderr.write("ERROR Stryker There were failed tests in the initial test run.\n");
+  process.stderr.write(
+    `${scenario.stderr ?? "ERROR Stryker There were failed tests in the initial test run."}\n`,
+  );
   process.exit(1);
 }
+if (scenario.trialPassed === true) process.stdout.write("INFO Initial test run succeeded.\n");
 if (scenario.exit !== undefined) {
   process.stderr.write(`${scenario.stderr ?? "fake mutation failed"}\n`);
   process.exit(scenario.exit);

@@ -27,6 +27,7 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { type SetupState, writeSetupState } from "./commit-view.ts";
+import { showHidden } from "./hidden-characters.ts";
 import type { LeftoverProcess } from "./leftover-processes.ts";
 import {
   copiedBytes,
@@ -155,7 +156,9 @@ export type MutationExcluded = {
   readonly count: number;
   /** 数の多い所を除いた代表の名前（秘密らしい名前は入れない） */
   readonly examples: readonly string[];
-  /** 外したままでは試し実行が落ちたので、写させて動かし直した */
+  /** 件数の上限を超えたので、外さずに写した数 */
+  readonly overLimit: number;
+  /** 外したままでは試し実行に合格しなかったので、写させて動かし直した */
   readonly copiedOnRetry: boolean;
 };
 
@@ -622,6 +625,8 @@ export type MutationOptions = {
   readonly sandbox: SandboxSession | null;
   /** 証拠の置き場所の中か（リポジトリのルートから）。試し実行をやり直すときも写させない */
   readonly isEvidence?: (path: string) => boolean;
+  /** 証拠の置き場所（リポジトリのルートから）。まとめて管理外になっているディレクトリの中にあっても写させない */
+  readonly evidence?: readonly string[];
   /** 秘密らしいファイルか（リポジトリのルートから）。写させなかったものの代表に名前を出さない */
   readonly isSecret?: (path: string) => boolean;
   /** 空きの読み方。テストが差し替える */
@@ -648,6 +653,35 @@ function listedIn(
 }
 
 const EXCLUDED_EXAMPLES = 3;
+const EXAMPLE_LENGTH = 80;
+/** 道具に渡す、写させないものの数の上限。道具は、ファイルごとにすべてと照らす */
+export const EXCLUDE_LIMIT = 1000;
+
+/** ファイルの名前を、文に入れられる 1 行の形にする */
+function shownName(path: string): string {
+  const clean = [
+    ...showHidden(path)
+      .replace(/\p{Cc}/gu, " ")
+      .replaceAll("`", "'"),
+  ];
+  return clean.length > EXAMPLE_LENGTH
+    ? `${clean.slice(0, EXAMPLE_LENGTH).join("")}…`
+    : clean.join("");
+}
+
+/** 管理しているものと、大文字小文字だけが違う管理外のもの。道具が区別せずに照らすので、外すと管理しているものまで外れる */
+function caseCollisions(tracked: readonly string[]): (path: string) => boolean {
+  const known = new Set<string>();
+  for (const path of tracked) {
+    for (
+      let at = path.toLowerCase();
+      at !== "" && !known.has(at);
+      at = at.slice(0, Math.max(at.lastIndexOf("/"), 0))
+    )
+      known.add(at);
+  }
+  return (path) => known.has(path.toLowerCase());
+}
 
 /** 写させないものの代表。上の階層の名前が同じものからは 1 つだけ選ぶ */
 function examplesOf(paths: readonly string[], hidden: (path: string) => boolean): string[] {
@@ -656,17 +690,20 @@ function examplesOf(paths: readonly string[], hidden: (path: string) => boolean)
     const top = path.split("/")[0] ?? path;
     if (!hidden(path) && !byTop.has(top)) byTop.set(top, path);
   }
-  return [...byTop.values()].slice(0, EXCLUDED_EXAMPLES);
+  return [...byTop.values()].slice(0, EXCLUDED_EXAMPLES).map(shownName);
 }
 
 function describeExcluded(excluded: MutationExcluded): string {
-  const examples = excluded.examples.length === 0 ? "" : `（${excluded.examples.join("、")} など）`;
+  const examples =
+    excluded.examples.length === 0
+      ? ""
+      : `（${excluded.examples.map((name) => `\`${name}\``).join("、")} など）`;
   return `git の管理外の ${excluded.count} 件${examples}`;
 }
 
 type Attempt = {
   readonly stop: Stop | null;
-  /** 変異を作る前の試し実行で落ちた */
+  /** 変異を入れる前の試し実行に合格する前に、写さなかったせいかもしれない形で落ちた */
   readonly trialFailed: boolean;
   readonly report: ParsedMutationReport | null;
   readonly leftovers: readonly LeftoverProcess[];
@@ -681,6 +718,25 @@ type Launch = {
   readonly exclude: readonly string[];
   readonly logName: string;
 };
+
+/** 変異を作る所の書き方。path は動かすディレクトリからの相対 */
+function mutatePatterns(
+  spec: MutationToolSpec,
+  path: string,
+  lines: ReadonlySet<number>,
+): string[] {
+  const ranges = lineRanges(lines);
+  const special = spec.mutateSpecial;
+  if (ranges.length > 0 && special !== null && new RegExp(special.when).test(path)) {
+    return [[...path].map((c) => (special.characters.includes(c) ? special.any : c)).join("")];
+  }
+  return ranges.map((range) =>
+    (spec.mutateRange ?? "{path}:{start}-{end}")
+      .replaceAll("{path}", () => path)
+      .replaceAll("{start}", String(range.start))
+      .replaceAll("{end}", String(range.end)),
+  );
+}
 
 /** 作業用の場所を作って道具を 1 回動かし、結果を読んで片付ける */
 async function launchTool(options: MutationOptions, launch: Launch): Promise<Attempt> {
@@ -751,7 +807,13 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
         `ミューテーションの道具のコマンドが本番に触れるコマンドに当たったので動かしませんでした: ${production.map((hit) => `${hit.command}（${hit.rule}）`).join("、")}`,
       );
     }
-    const run = async (command: readonly string[], at: string, name: string) => {
+    const registries = tool.sandbox?.registries ?? [];
+    const run = async (
+      command: readonly string[],
+      at: string,
+      name: string,
+      hosts: readonly string[],
+    ) => {
       const logPath = join(options.logDir, name);
       const result = await runQualityTool(command, {
         cwd: at,
@@ -761,7 +823,7 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
         cleanupDirs: [worktreeDir],
         sandbox:
           options.sandbox?.wrapper("mutation", at, {
-            hosts: tool.sandbox?.registries ?? [],
+            hosts,
             toolCacheEnv: tool.sandbox?.cacheEnv ?? [],
           }) ?? null,
         explain: options.sandbox?.failureNote,
@@ -776,7 +838,12 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
       makeDirInside(scratch, toolDir);
       const from = join(BUNDLED_PACKS_DIR, prepare.files);
       for (const name of readdirSync(from)) copyInside(toolDir, name, join(from, name));
-      const { result, log } = await run(prepare.command, toolDir, `${logName}-prepare.log`);
+      const { result, log } = await run(
+        prepare.command,
+        toolDir,
+        `${logName}-prepare.log`,
+        registries,
+      );
       if (result.kind !== "ok") {
         return (
           spaceProblem(result, log) ??
@@ -787,19 +854,28 @@ async function launchTool(options: MutationOptions, launch: Launch): Promise<Att
         );
       }
     }
-    const { result, log } = await run(argv, cwd, `${logName}.log`);
+    // 道具を先に入れたなら、テストを動かす間はレジストリにつながせない
+    const { result, log } = await run(
+      argv,
+      cwd,
+      `${logName}.log`,
+      prepare === null ? registries : [],
+    );
     const projectSettings = `足りないかもしれないもの：${spec.projectSettings}`;
     if (result.kind !== "ok") {
       // 中では動かないと分かっているもので落ちたなら、道具の設定のせいではない（#426）
       const generic = result.kind === "failed" && result.sandboxUnsupported !== true;
+      // テストの名前や出力にある容量不足の文を、道具のエラーと取り違えない
+      const byTests = spec.testFailures.some((text) => log.includes(text));
       return (
-        spaceProblem(result, log) ??
+        (byTests ? null : spaceProblem(result, log)) ??
         stopped(
           result.kind,
           generic ? `${result.reason}。${projectSettings}` : result.reason,
           generic &&
             result.sandboxDenied !== true &&
-            spec.exclude?.trialFailures.some((text) => log.includes(text)) === true,
+            spec.exclude !== null &&
+            !log.includes(spec.exclude.trialPassed),
         )
       );
     }
@@ -866,25 +942,49 @@ async function runTarget(
   if ("error" in others) return failed(others.error);
   const inRepo = (path: string): string => (target.dir === "" ? path : `${target.dir}/${path}`);
   const left = others.filter((path) => !path.split("/").some((part) => neverCopied.includes(part)));
+  const collides = caseCollisions(tracked);
+  /** 道具に渡せる分。上限を超えたら、大きいものから選ぶ */
+  const choose = (paths: readonly string[]): readonly string[] => {
+    const usable = paths.filter((path) => !collides(path));
+    if (usable.length <= EXCLUDE_LIMIT) return usable;
+    return usable
+      .map((path) => ({ path, size: copiedBytes(cwd, [path], neverCopied) }))
+      .sort((a, b) => b.size - a.size)
+      .slice(0, EXCLUDE_LIMIT)
+      .map(({ path }) => path);
+  };
+  const chosen = new Set(choose(left));
+  const uncut = left.filter((path) => !chosen.has(path));
+  const evidencePaths = (options.evidence ?? [])
+    .filter((path) => target.dir === "" || path.startsWith(`${target.dir}/`))
+    .map((path) => (target.dir === "" ? path : path.slice(target.dir.length + 1)))
+    .filter((path) => path !== "" && path !== "." && !collides(path));
   const excluded: MutationExcluded | null =
-    left.length === 0
+    chosen.size === 0
       ? null
       : {
-          count: left.length,
-          examples: examplesOf(left, (path) => options.isSecret?.(inRepo(path)) === true),
+          count: chosen.size,
+          examples: examplesOf([...chosen], (path) => options.isSecret?.(inRepo(path)) === true),
+          overLimit: uncut.filter((path) => !collides(path)).length,
           copiedOnRetry: false,
         };
+  /** 道具を入れる分の大きさ */
+  const toolBytes =
+    launch.use.origin === "pack" ? (target.tool.prepare?.installedMiB ?? 0) * 1024 ** 2 : 0;
   /** 写す大きさが空きに入らなければ、その文 */
   const shortage = (paths: readonly string[]): string | null => {
-    const need = copiedBytes(cwd, paths, neverCopied);
+    const need = copiedBytes(cwd, paths, neverCopied) + toolBytes;
     const free = (options.freeBytes ?? freeBytes)(worktreeDir);
     return need <= free
       ? null
-      : `一時ディレクトリの容量が足りません（worktree のあるディスクの空き ${formatBytes(free)}、写すもの ${formatBytes(need)}）`;
+      : `一時ディレクトリの容量が足りません（worktree のあるディスクの空き ${formatBytes(free)}、写すもの${toolBytes > 0 ? "と道具" : ""} ${formatBytes(need)}）`;
   };
-  const short = shortage(tracked);
+  const short = shortage([...tracked, ...uncut]);
   if (short !== null) return failed(short);
-  const first = await launchTool(options, { ...launch, exclude: left });
+  const first = await launchTool(options, {
+    ...launch,
+    exclude: [...new Set([...chosen, ...evidencePaths])],
+  });
   if (!first.trialFailed || first.stop === null || excluded === null) {
     return { ...first, excluded };
   }
@@ -895,7 +995,8 @@ async function runTarget(
     stop: { ...(first.stop as Stop), reason: `${first.stop?.reason}。${note}` },
     excluded,
   });
-  if (back.length === 0) return because(`写していないもの：${describeExcluded(excluded)}`);
+  if (!back.some((path) => chosen.has(path)))
+    return because(`${describeExcluded(excluded)}を写していないせいかもしれません`);
   const noRoom = shortage([...tracked, ...back]);
   if (noRoom !== null) {
     return because(
@@ -905,7 +1006,7 @@ async function runTarget(
   // 1 回目の結果は使わない
   const second = await launchTool(options, {
     ...launch,
-    exclude: evidence,
+    exclude: [...new Set([...choose(evidence), ...evidencePaths])],
     logName: `${logName}-retry`,
   });
   return {
@@ -958,11 +1059,10 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
       continue;
     }
     const ranges = target.paths.flatMap((path) =>
-      lineRanges(options.addedLines.get(path) ?? new Set()).map((range) =>
-        (spec.mutateRange ?? "{path}:{start}-{end}")
-          .replaceAll("{path}", () => (dir === "" ? path : path.slice(dir.length + 1)))
-          .replaceAll("{start}", String(range.start))
-          .replaceAll("{end}", String(range.end)),
+      mutatePatterns(
+        spec,
+        dir === "" ? path : path.slice(dir.length + 1),
+        options.addedLines.get(path) ?? new Set(),
       ),
     );
     const use: MutationToolUse = {
@@ -1061,6 +1161,7 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
               0,
               EXCLUDED_EXAMPLES,
             ),
+            overLimit: excluded.reduce((sum, item) => sum + item.overLimit, 0),
             copiedOnRetry: excluded.some((item) => item.copiedOnRetry),
           },
     notes: targets.flatMap((target) => (target.note === null ? [] : [target.note])),
@@ -1105,8 +1206,13 @@ export function mutationNotes(result: MutationResult): string[] {
   return [
     ...result.notes,
     excluded.copiedOnRetry
-      ? `${describeExcluded(excluded)}を写さないとテストが動かなかったので、証拠のほかを写して動かし直しました`
+      ? `${describeExcluded(excluded)}を写さずに動かすと、最初の試し実行に合格する前に落ちました。写していないせいかもしれないので、証拠のほかを写して動かし直しました`
       : `${describeExcluded(excluded)}は、写さずに動かしました。これがないと自分で飛ばすテストがあれば、その分の変異は生き残りに出ます`,
+    ...(excluded.overLimit === 0
+      ? []
+      : [
+          `管理外のものが多いので、大きいものから ${EXCLUDE_LIMIT} 件までを外し、残りの ${excluded.overLimit} 件は写しました`,
+        ]),
   ];
 }
 

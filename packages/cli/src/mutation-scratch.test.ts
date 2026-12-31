@@ -24,6 +24,9 @@ test("残った作業用の場所は、名前・印・中身の名前がすべ�
   const mixed = makeMutationScratch(worktree);
   writeFileSync(join(mixed, "notes.txt"), "利用者のもの");
   writeFileSync(join(worktree, ".okloom-mutation-bbbbbb"), "ファイル");
+  // 印の中身が違う
+  const other = makeMutationScratch(worktree);
+  writeFileSync(join(other, "okloom-scratch.json"), "{}");
   assert.deepEqual(leftMutationScratch(worktree), [basename(own)]);
 });
 

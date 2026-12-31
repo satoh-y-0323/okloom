@@ -119,6 +119,18 @@ export type MutationToolSpec = {
    * 管理外の一覧から決め、ここには書かない。null なら、写すものを自分で絞る道具
    */
   readonly exclude: MutationExcludeSpec | null;
+  /**
+   * mutateRange のパスをパターンとして読む道具で、文字どおりに読まれないパスの書き方。when（正規表現）に当たるパスは、
+   * characters の文字を「どの 1 文字にも当たる」印（any）に替え、行の範囲を付けずに渡す。余分に作られた変異は、結果を
+   * 作業役が足した行に絞るときに外れる。null なら、いつも mutateRange のとおりに書く
+   */
+  readonly mutateSpecial: {
+    readonly when: string;
+    readonly characters: string;
+    readonly any: string;
+  } | null;
+  /** テストが落ちたときに道具が出す文。この後ろの出力はテストのもので、道具自身のエラーとは読まない */
+  readonly testFailures: readonly string[];
   /** 結果の形と置き場所（プロジェクトのディレクトリからの相対か `{reportFile}`） */
   readonly report: { readonly format: MutationReportFormat; readonly path: string };
   /** 道具ができること。killers：変異ごとに見つけたテストを出すか。testUnit：テストの単位 */
@@ -133,21 +145,25 @@ export type MutationToolSpec = {
  * - pattern：1 つのパスの書き方（`{path}` を、動かすディレクトリからの相対のパスに置き換える）
  * - escape：パスの中で、前に \ を付けて文字どおりに読ませる文字
  * - neverCopied：渡さなくても道具が写さない名前。大きさにも、外したものの数にも入れない
- * - trialFailures：変異を作る前の試し実行で落ちたときに、道具が出す文
+ * - trialPassed：変異を入れる前の試し実行に合格したときに、道具が出す文。これが出ないまま落ちれば、外したせいかもしれない
  */
 export type MutationExcludeSpec = {
   readonly pattern: string;
   readonly escape: string;
   readonly neverCopied: readonly string[];
-  readonly trialFailures: readonly string[];
+  readonly trialPassed: string;
 };
 
 /**
  * 道具を起動ごとの一時的な場所に入れる用意（docs/decisions.md「#486」）。files は、版を固定した一覧と lock ファイルを
  * 置いた、packs/ からのディレクトリ。その中のファイルを写した場所で command を動かす。道具の command の `{toolDir}` は、
- * その場所の絶対パスに置き換える
+ * その場所の絶対パスに置き換える。installedMiB は、入れた後の大きさの目安（起動の前の空きの確かめに使う）
  */
-export type ToolPrepare = { readonly files: string; readonly command: readonly string[] };
+export type ToolPrepare = {
+  readonly files: string;
+  readonly command: readonly string[];
+  readonly installedMiB: number;
+};
 
 /** この道具を選ぶ、テストの道具。dependencies のどれかを宣言し、入っている版が range に入るときに使う */
 export type ToolTestTool = { readonly dependencies: readonly string[]; readonly range: string };
@@ -156,12 +172,14 @@ export type ToolTestTool = { readonly dependencies: readonly string[]; readonly 
  * プロジェクトが使うテストの道具の見分け方（docs/decisions.md「#486」）
  * - manifest：依存を宣言するファイル（JSON）と、依存の名前をキーに持つ項目
  * - installed：入っている依存の版を書いた JSON の場所（`{name}` を依存の名前に置き換える）
+ * - unreadable：依存を installed の場所に置かない形の印のファイルと、その名前
  * - undeclared：依存に宣言しないテストの道具と、それを使うテストのファイルに出る文字
  * - unsupported：対応するミューテーションの道具がないテストの道具
  */
 export type PackTestTools = {
   readonly manifest: { readonly file: string; readonly keys: readonly string[] };
   readonly installed: string;
+  readonly unreadable: readonly { readonly file: string; readonly name: string }[];
   readonly undeclared: { readonly name: string; readonly text: string };
   readonly unsupported: readonly {
     readonly name: string;
@@ -850,9 +868,14 @@ function relativePath(value: unknown, path: string): string {
 function readPrepare(value: unknown, path: string): ToolPrepare | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const { installedMiB } = value;
+  if (typeof installedMiB !== "number" || !(installedMiB > 0)) {
+    fail(`${path}.installedMiB`, "0 より大きい数ではありません");
+  }
   return {
     files: relativePath(value.files, `${path}.files`),
     command: textList(value.command, `${path}.command`),
+    installedMiB,
   };
 }
 
@@ -880,6 +903,10 @@ function readTestTools(value: unknown, path: string): PackTestTools | null {
       keys: textList(manifest.keys, `${path}.manifest.keys`),
     },
     installed,
+    unreadable: objectList(value.unreadable ?? [], `${path}.unreadable`).map((item, i) => ({
+      file: relativePath(item.file, `${path}.unreadable[${i}].file`),
+      name: text(item.name, `${path}.unreadable[${i}].name`),
+    })),
     undeclared: {
       name: text(undeclared.name, `${path}.undeclared.name`),
       text: text(undeclared.text, `${path}.undeclared.text`),
@@ -903,7 +930,7 @@ function readTool(value: unknown, path: string, ecosystem: Ecosystem): QualityTo
     fail(`${path}.version`, `1 つに決まった版ではありません（${version}）`);
   const command = textList(value.command, `${path}.command`);
   const prepare = readPrepare(value.prepare, `${path}.prepare`);
-  // 用意のある道具の版は、同梱の lock ファイルで決まる（mutation.test.ts が食い違いを見つける）
+  // 用意のある道具の版は、同梱の lock ファイルで決まる（mutation-target.test.ts が食い違いを見つける）
   if (!command.some((arg) => arg.includes(prepare === null ? version : "{toolDir}"))) {
     fail(`${path}.command`, `版（${version}）を固定した起動のしかたではありません`);
   }
@@ -950,6 +977,22 @@ function readMutationSpec(value: unknown, path: string): MutationToolSpec {
         fail(`${path}.mutateRange`, `${mark} がありません（${mutateRange}）`);
     }
   }
+  let mutateSpecial: MutationToolSpec["mutateSpecial"] = null;
+  if (value.mutateSpecial !== undefined && value.mutateSpecial !== null) {
+    const item = value.mutateSpecial;
+    if (!isObject(item)) fail(`${path}.mutateSpecial`, "オブジェクトではありません");
+    const when = text(item.when, `${path}.mutateSpecial.when`);
+    try {
+      new RegExp(when);
+    } catch (error) {
+      fail(`${path}.mutateSpecial.when`, `正規表現として読めません: ${(error as Error).message}`);
+    }
+    mutateSpecial = {
+      when,
+      characters: text(item.characters, `${path}.mutateSpecial.characters`),
+      any: text(item.any, `${path}.mutateSpecial.any`),
+    };
+  }
   let exclude: MutationExcludeSpec | null = null;
   if (value.exclude !== undefined && value.exclude !== null) {
     const item = value.exclude;
@@ -960,7 +1003,7 @@ function readMutationSpec(value: unknown, path: string): MutationToolSpec {
       pattern,
       escape: text(item.escape, `${path}.exclude.escape`),
       neverCopied: textList(item.neverCopied, `${path}.exclude.neverCopied`),
-      trialFailures: textList(item.trialFailures, `${path}.exclude.trialFailures`),
+      trialPassed: text(item.trialPassed, `${path}.exclude.trialPassed`),
     };
   }
   if (!isObject(value.report)) fail(`${path}.report`, "オブジェクトではありません");
@@ -993,6 +1036,9 @@ function readMutationSpec(value: unknown, path: string): MutationToolSpec {
     configFile,
     mutateRange,
     exclude,
+    mutateSpecial,
+    testFailures:
+      value.testFailures === undefined ? [] : textList(value.testFailures, `${path}.testFailures`),
     report: { format, path: text(value.report.path, `${path}.report.path`) },
     capabilities: { killers: value.capabilities.killers, testUnit },
     outputs,

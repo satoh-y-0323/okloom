@@ -16,6 +16,7 @@ import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
   attributeMutants,
+  EXCLUDE_LIMIT,
   fillTemplate,
   lineRanges,
   mutationCommandFromEnv,
@@ -430,6 +431,16 @@ function repoWithOutputs(name: string, scenario: Record<string, unknown>) {
   return { repo, calls, options };
 }
 
+function caseSensitive(): boolean {
+  const probe = mkdtempSync(join(tmpdir(), "okloom-case-"));
+  try {
+    writeFileSync(join(probe, "a"), "");
+    return !existsSync(join(probe, "A"));
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
+
 const noScratch = (repo: string): void =>
   assert.deepEqual(
     readdirSync(repo).filter((name) => name.startsWith(".okloom")),
@@ -454,6 +465,7 @@ test("git の管理外のものを写させず、数と代表を添える。秘�
   assert.deepEqual(result.excluded, {
     count: 4,
     examples: ["evidence", "out [x]", "target"],
+    overLimit: 0,
     copiedOnRetry: false,
   });
   assert.match(mutationNotes(result).join(), /git の管理外の 4 件.*写さずに動かしました/);
@@ -477,10 +489,77 @@ test("外したせいで試し実行が落ちたら、証拠のほかを写し�
   assert.equal(other.calls().length, 2);
   noScratch(other.repo);
 
-  // 試し実行のほかの失敗では、動かし直さない
-  const broken = repoWithOutputs("no-retry", { exit: 1, stderr: "config error" });
+  // テストの設定が読めずに落ちたときのように、道具の決まった文が出なくても動かし直す
+  const settings = repoWithOutputs("retry-settings", {
+    needs: ["target"],
+    stderr: "Could not resolve ./target/big.bin",
+  });
+  const read = await mutationOf(settings.repo, settings.options);
+  assert.equal(read.status, "measured", JSON.stringify(read, null, 2));
+  assert.equal(settings.calls().length, 2);
+
+  // 試し実行に合格した後の失敗では、動かし直さない
+  const broken = repoWithOutputs("no-retry", { trialPassed: true, exit: 1, stderr: "crashed" });
   assert.equal((await mutationOf(broken.repo, broken.options)).status, "failed");
   assert.equal(broken.calls().length, 1);
+});
+
+test("証拠は管理外のディレクトリの中にあっても写さず、数が上限を超えたら大きいものから外す（#486）", async () => {
+  const inside = repoWithOutputs("evidence-inside", { needs: ["target"] });
+  await mutationOf(inside.repo, { ...inside.options, evidence: ["target/e2e"] });
+  assert.deepEqual(
+    inside.calls().map(({ config }) => config.ignorePatterns.includes("/target/e2e")),
+    [true, true],
+  );
+
+  const many = repoWithOutputs("many", {});
+  for (let i = 0; i < EXCLUDE_LIMIT; i += 1) writeFileSync(join(many.repo, `s${i}.tmp`), "x");
+  const result = await mutationOf(many.repo, many.options);
+  assert.equal(result.excluded?.count, EXCLUDE_LIMIT, JSON.stringify(result.excluded));
+  assert.equal(result.excluded?.overLimit, 4);
+  // 大きいものから外す
+  assert.ok(many.calls()[0]?.config.ignorePatterns.includes("/target"));
+  assert.match(mutationNotes(result).join(), /残りの 4 件は写しました/);
+});
+
+test("大文字小文字だけが違う管理外のものは外さない（#486）", {
+  skip: !caseSensitive(),
+}, async () => {
+  const { repo, calls, options } = repoWithOutputs("case", {});
+  mkdirSync(join(repo, "SRC"));
+  writeFileSync(join(repo, "SRC", "a.ts"), "x");
+  await mutationOf(repo, options);
+  assert.ok(!calls()[0]?.config.ignorePatterns.includes("/SRC"));
+  assert.ok(calls()[0]?.config.ignorePatterns.includes("/target"));
+});
+
+test("パターンとして読まれるパスは「どの 1 文字にも当たる」印で範囲なしに書き、代表の名前は 1 行の短い形で出す（#486）", async () => {
+  const log = join(dir, "special.log");
+  const file = "app/[id]/(x)/page.ts";
+  const repo = repoWith("special", {
+    [file]: "export const p = 1;\n",
+    "app/(x)/b.ts": "export const b = 1;\n",
+    "okloom-fake-mutation.json": JSON.stringify({
+      log,
+      // 足していない行の変異は数えない
+      mutants: [1, 2].map((line) => ({ file, line, status: "Killed" })),
+    }),
+  });
+  const long = `a\u{200b}\u{200b}${"b".repeat(100)}`;
+  writeFileSync(join(repo, long), "x");
+  const result = await mutationOf(repo, {
+    codeFiles: [file, "app/(x)/b.ts"],
+    addedLines: new Map([file, "app/(x)/b.ts"].map((path) => [path, new Set([1])])),
+    workerTestFiles: [],
+  });
+  assert.equal(result.counts.detected, 1, JSON.stringify(result, null, 2));
+  assert.deepEqual(JSON.parse(readFileSync(log, "utf8")).config.mutate, [
+    "app/?id?/?x?/page.ts",
+    "app/(x)/b.ts:1-1",
+  ]);
+  const [name] = result.excluded?.examples ?? [];
+  assert.match(name ?? "", /^a\[U\+200B.*…$/);
+  assert.ok((name ?? "").length <= 81, name);
 });
 
 test("空きが足りなければ動かさず、途中で足りなくなったら道具の長い出力の代わりに短く知らせる（#486）", async () => {
@@ -509,6 +588,15 @@ test("空きが足りなければ動かさず、途中で足りなくなった�
   );
   assert.doesNotMatch(full.reason ?? "", /at frame|足りないかもしれないもの/);
   noScratch(during.repo);
+
+  // テストの出力にある文は、道具のエラーと読まない
+  const byTest = repoWithOutputs("no-space-text", {
+    exit: 1,
+    stderr: "✖ ENOSPC を知らせる\nThere were failed tests in the initial test run",
+  });
+  const failed = await mutationOf(byTest.repo, byTest.options);
+  assert.equal(failed.status, "failed");
+  assert.doesNotMatch(failed.reason ?? "", /容量が足りません/);
 
   // 道具が使い切った後は、Okloom の側のログも書けない
   const logged = repoWithOutputs("no-space-log", {});
@@ -544,21 +632,35 @@ test("用意のある道具は、同梱のファイルを作業用の場所に�
   const { OKLOOM_MUTATION_COMMAND: _, ...env } = fakeEnv;
   const fake = JSON.stringify(`await import(${JSON.stringify(pathToFileURL(FAKE).href)})`);
   const { repo, calls } = repoWithOutputs("prepare", {});
+  const install = `const fs = require("node:fs"); fs.accessSync("package-lock.json"); fs.writeFileSync("run.mjs", ${fake});`;
   const result = await mutationOf(repo, {
     env,
-    packs: withPrepare(
-      `const fs = require("node:fs"); fs.accessSync("package-lock.json"); fs.writeFileSync("run.mjs", ${fake});`,
-    ),
+    packs: withPrepare(install),
   });
   assert.equal(result.status, "measured", JSON.stringify(result, null, 2));
   assert.equal(result.tools[0]?.origin, "pack");
   assert.equal(calls().length, 1);
+
+  // 起動の前の空きには、道具を入れる分も数える。レジストリには、入れるときだけつなぐ
+  const short = await mutationOf(repo, { env, freeBytes: () => 50 * 1024 ** 2 });
+  assert.match(short.reason ?? "", /容量が足りません.*写すものと道具 110\.0 MiB/);
+  const hosts: unknown[] = [];
+  const sandbox = {
+    wrapper: (_stage: string, _cwd: string, extra: { hosts: readonly string[] }) => {
+      hosts.push(extra.hosts);
+      return null;
+    },
+    failureNote: async () => null,
+  } as unknown as SandboxSession;
+  await mutationOf(repo, { env, sandbox, packs: withPrepare(install) });
+  assert.deepEqual(hosts, [["registry.npmjs.org"], []]);
+  assert.equal(calls().length, 2);
   noScratch(repo);
 
   const failed = await mutationOf(repo, { env, packs: withPrepare("process.exit(3)") });
   assert.equal(failed.status, "unavailable", JSON.stringify(failed, null, 2));
   assert.match(failed.reason ?? "", /入れられませんでした.*終了コード 3/);
-  assert.equal(calls().length, 1);
+  assert.equal(calls().length, 2);
   noScratch(repo);
 });
 

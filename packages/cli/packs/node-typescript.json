@@ -440,6 +440,11 @@
           }
         },
         "mutateRange": "{path}:{start}-{end}",
+        "mutateSpecial": {
+          "when": "[\\[\\]{}*?]|[!+@]\\(|^!",
+          "characters": "\\[]{}()*?!+@|",
+          "any": "?"
+        },
         "report": {
           "format": "mutation-testing-report-schema",
           "path": "{reportFile}"
@@ -454,12 +459,12 @@
           "pattern": "/{path}",
           "escape": "\\[]{}()*?!+@|",
           "neverCopied": ["node_modules", ".git"],
-          "trialFailures": [
-            "There were failed tests in the initial test run",
-            "Something went wrong in the initial test run",
-            "No tests were executed"
-          ]
-        }
+          "trialPassed": "Initial test run succeeded"
+        },
+        "testFailures": [
+          "There were failed tests in the initial test run",
+          "Something went wrong in the initial test run"
+        ]
       },
       "sandbox": {
         "registries": ["registry.npmjs.org"],
@@ -474,7 +479,15 @@
       },
       "prepare": {
         "files": "tools/stryker",
-        "command": ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+        "command": [
+          "npm",
+          "ci",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--workspaces=false"
+        ],
+        "installedMiB": 110
       },
       "testTool": null
     },
@@ -533,6 +546,11 @@
           }
         },
         "mutateRange": "{path}:{start}-{end}",
+        "mutateSpecial": {
+          "when": "[\\[\\]{}*?]|[!+@]\\(|^!",
+          "characters": "\\[]{}()*?!+@|",
+          "any": "?"
+        },
         "report": {
           "format": "mutation-testing-report-schema",
           "path": "{reportFile}"
@@ -547,12 +565,12 @@
           "pattern": "/{path}",
           "escape": "\\[]{}()*?!+@|",
           "neverCopied": ["node_modules", ".git"],
-          "trialFailures": [
-            "There were failed tests in the initial test run",
-            "Something went wrong in the initial test run",
-            "No tests were executed"
-          ]
-        }
+          "trialPassed": "Initial test run succeeded"
+        },
+        "testFailures": [
+          "There were failed tests in the initial test run",
+          "Something went wrong in the initial test run"
+        ]
       },
       "sandbox": {
         "registries": ["registry.npmjs.org"],
@@ -567,7 +585,15 @@
       },
       "prepare": {
         "files": "tools/stryker",
-        "command": ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+        "command": [
+          "npm",
+          "ci",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--workspaces=false"
+        ],
+        "installedMiB": 110
       },
       "testTool": {
         "dependencies": ["vitest"],
@@ -581,6 +607,12 @@
       "keys": ["dependencies", "devDependencies", "optionalDependencies"]
     },
     "installed": "node_modules/{name}/package.json",
+    "unreadable": [
+      {
+        "file": ".pnp.cjs",
+        "name": "Yarn の Plug'n'Play"
+      }
+    ],
     "undeclared": {
       "name": "node:test",
       "text": "node:test"
@@ -608,6 +640,11 @@
       }
     ],
     "sources": [
+      {
+        "url": "https://yarnpkg.com/features/pnp",
+        "title": "Yarn: Plug'n'Play（node_modules を作らず、.pnp.cjs を置く）",
+        "retrievedAt": "2026-12-31"
+      },
       {
         "url": "https://stryker-mutator.io/docs/stryker-js/plugins/",
         "title": "StrykerJS：プラグイン（テストの道具ごとの部品）",

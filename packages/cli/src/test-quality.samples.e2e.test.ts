@@ -355,6 +355,7 @@ for (const sample of ["api-ts", "cli-py"] as const) {
         assert.deepEqual(m.excluded, {
           count: 1,
           examples: ["e2e-results"],
+          overLimit: 0,
           copiedOnRetry: false,
         });
         assert.equal(m.tools[0]?.id, "stryker-mutation");
@@ -440,7 +441,12 @@ for (const sample of ["api-ts", "cli-py"] as const) {
         const detail = JSON.stringify(m, null, 2);
         assert.equal(m.status, "measured", detail);
         assert.equal(m.tools[0]?.id, "stryker-vitest-mutation", detail);
-        assert.deepEqual(m.excluded, { count: 1, examples: ["target"], copiedOnRetry: false });
+        assert.deepEqual(m.excluded, {
+          count: 1,
+          examples: ["target"],
+          overLimit: 0,
+          copiedOnRetry: false,
+        });
         assert.ok(m.counts.detected > 0, detail);
         assert.equal(m.tests.unit, "test", detail);
         assert.deepEqual(

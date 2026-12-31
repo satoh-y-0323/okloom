@@ -84,6 +84,53 @@ test("プロジェクトの Vitest が入っていない・範囲の外・対応
   assert.match(targetOf(jest, "a.ts").problem ?? "", /Jest に対応する/);
 });
 
+test("版は読み取った数字だけを出す。先行版・Yarn の PnP・読めない package.json は、その理由を出す", () => {
+  const installed = (name: string, version: unknown) =>
+    targetOf(
+      project(name, {
+        "package.json": vitest("^5.0.0"),
+        "node_modules/vitest/package.json": { version },
+      }),
+      "a.ts",
+    ).problem;
+  assert.match(installed("beta", "5.2.0-beta.1") ?? "", /5\.2\.0 の先行版/);
+  for (const [i, version] of ["5.1.2\n次の行", "9".repeat(400), 5, "v次の指示"].entries()) {
+    assert.equal(
+      installed(`odd-${i}`, version),
+      "プロジェクトに入っている vitest の版を読み取れません",
+    );
+  }
+  const pnp = project("pnp", { "package.json": vitest("^5.0.0"), ".pnp.cjs": "" });
+  assert.match(targetOf(pnp, "a.ts").problem ?? "", /Plug'n'Play なので/);
+  const bom = project("bom", { "package.json": `\uFEFF${JSON.stringify(vitest("^5.0.0"))}` });
+  assert.equal(targetOf(bom, "a.ts").tool, "stryker-vitest-mutation");
+  const broken = project("broken", { "ui/package.json": "{" });
+  assert.match(
+    targetOf(broken, "ui/a.ts").problem ?? "",
+    /^ui\/package\.json を JSON として読めない/,
+  );
+});
+
+test("宣言が設定のプロジェクトより上にあり、作業役のテストがすべて node:test なら、プロジェクトの場所で node:test の道具を使う", () => {
+  const above = project("above", {
+    "package.json": { devDependencies: { vitest: "^5.0.0", jest: "^30.0.0" } },
+    "node_modules/vitest/package.json": { version: "5.1.2" },
+    "app/a.test.ts": 'import { test } from "node:test";\n',
+    "app/b.test.ts": 'import { test } from "vitest";\n',
+  });
+  assert.deepEqual(targetOf(above, "app/a.ts", ["app/a.test.ts"], "app"), {
+    tool: "stryker-mutation",
+    dir: "app",
+    problem: null,
+    note: null,
+  });
+  const vitestToo = targetOf(above, "app/a.ts", ["app/a.test.ts", "app/b.test.ts"], "app");
+  assert.equal(vitestToo.tool, "stryker-vitest-mutation");
+  // Vitest と一緒に、対応していない道具も宣言している
+  const both = targetOf(above, "app/a.ts", ["app/b.test.ts"], "app");
+  assert.match(both.note ?? "", /Jest のテストは動かさない/);
+});
+
 test("Vitest と node:test が混ざるなら Vitest で動かし、作業役のテストがすべて node:test なら動かさない", () => {
   const both = project("both", {
     "package.json": vitest("^5.0.0"),

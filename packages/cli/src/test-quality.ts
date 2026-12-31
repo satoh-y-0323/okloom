@@ -28,7 +28,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { type JudgedRepo, openJudgedRepo, type SetupState } from "./commit-view.ts";
 import {
   isE2eTestPath,
@@ -925,6 +925,7 @@ async function measure(
     deny: config.production.deny,
     sandbox: options.sandbox,
     isEvidence: (path) => isEvidencePath(config, options.projectDir, path),
+    evidence: config.e2e.evidence.map((path) => posix.join(project, path.replaceAll("\\", "/"))),
     isSecret: (path) => matchSecretPath(config.secrets, path, "tree") !== null,
   });
   return finish(tests, complexity, gitError, mutation, parameterize, links);
@@ -972,7 +973,7 @@ export function formatTestQualitySection(result: TestQualityResult): string {
   const lines = [
     "### テストの品質（硬いルール）",
     "",
-    `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${result.reason}）`}`,
+    `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${cell(result.reason)}）`}`,
     "",
     `- テストの数：${result.tests.notCounted === undefined ? "" : `未確認（${TESTS_NOT_COUNTED_LABELS[result.tests.notCounted]}）。数えた分は `}+${result.tests.added} / -${result.tests.removed}（変わったテストのファイル ${result.tests.files.length} 個）`,
   ];
@@ -1039,7 +1040,7 @@ function formatMutationLines(m: MutationResult): string[] {
   if (m.status === "no_files") return ["- ミューテーション：変異を作るコードの変更がありません"];
   const lines: string[] = [];
   if (m.status !== "measured") {
-    lines.push(`- ミューテーション：確かめられませんでした（${m.reason ?? m.status}）`);
+    lines.push(`- ミューテーション：確かめられませんでした（${cell(m.reason ?? m.status)}）`);
   } else {
     const tools = m.tools
       .map((t) => `${t.id}${t.version === null ? "" : ` ${t.version}`}`)

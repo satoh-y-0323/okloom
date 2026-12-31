@@ -5,7 +5,7 @@
  * ディレクトリに置くプロジェクトでも、写しの中のテストから依存が見つかるため。途中で止まって残ったものは、印の
  * ファイルと中身の名前で見分けて `okloom clean` が消す
  */
-import { lstatSync, mkdtempSync, readdirSync, statfsSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { isLink } from "./real-path.ts";
 import { writeInside } from "./safe-write.ts";
@@ -43,8 +43,12 @@ export function leftMutationScratch(worktreeDir: string): string[] {
     const dir = join(worktreeDir, name);
     if (isLink(dir) || lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() !== true)
       return false;
-    const entries = readdirSync(dir);
-    return entries.includes(MARK) && entries.every((entry) => ENTRIES.includes(entry));
+    const mark = join(dir, MARK);
+    const stat = lstatSync(mark, { throwIfNoEntry: false });
+    // 大きさから見て、ほかのファイルやリンクは読まない
+    if (stat?.isFile() !== true || isLink(mark) || stat.size !== MARK_TEXT.length) return false;
+    if (readFileSync(mark, "utf8") !== MARK_TEXT) return false;
+    return readdirSync(dir).every((entry) => ENTRIES.includes(entry));
   });
 }
 
