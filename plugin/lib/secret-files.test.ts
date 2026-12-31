@@ -70,12 +70,20 @@ test("読む場所は、絞り込みの前の部分・同じコマンドのほ�
     ["*.json", here(work, "--directory=../other")],
     ["*.json", here(work, "-C../other")],
     ["*.json", { cwds: [work, join(dir, "other")], words: [] }],
+    // 波かっこの中の場所
+    ["*.json", here(work, "{src,../other}")],
+    ["*.json", here(work, "{../other,src}/x/..")],
+    ["{src,../other}/*.json", here(work)],
     // `-C src` で移った先から見た `..`
     ["../../other/*.json", here(work, "-C", "src")],
   ];
   for (const [glob, places] of found)
     assert.equal(check(glob, places).kind, "found", `${glob} ${JSON.stringify(places)}`);
   assert.equal(check("*.json", here(work, "x", "src", "missing")).kind, "clear");
+  assert.equal(check("*.json", here(work, "{src,missing}")).kind, "clear");
+  // OS の形の絶対パス（Windows では `C:\\…\\src`）
+  assert.equal(check("*.json", here(work, join(work, "src"))).kind, "clear");
+  assert.equal(check("*.json", here(work, join(dir, "other"))).kind, "found");
   // まだない場所は、読むものがない
   assert.equal(check("dist/*.json", here(work)).kind, "clear");
   assert.equal(check("*.json", here(join(dir, "missing"))).kind, "clear");
@@ -91,37 +99,37 @@ test("場所を決められない・多すぎるときは、確かめられな�
     ["*.json", here("\0/a")],
     ["~other/*.json", here(dir)],
     ["*.json/**", here(dir)],
+    // ワイルドカードの後ろの `..` と、`..` にもなるワイルドカード
+    ["*/../../other/*.json", here(dir)],
+    [".?/*.json", here(dir)],
+    ["*.json", here(dir, ".*")],
+    ["*.json", here(dir, `{${Array.from({ length: 300 }, (_, i) => `d${i}`).join(",")}}`)],
+    ["*.json", { ...here(dir), undecided: "理由" }],
+    ["/proc/[0-9]*/*.json", { cwds: ["relative"], words: [] }],
     ["*.json", here(dir, ...Array.from({ length: 1001 }, (_, i) => `w${i}`))],
   ];
   for (const [glob, places] of unknown)
     assert.equal(check(glob, places).kind, "unverified", `${glob} ${JSON.stringify(places)}`);
   // Windows では、シェルの `/tmp` などがどこを指すかを決められない
   assert.equal(check("/tmp/*.json", here(dir), { platform: "win32" }).kind, "unverified");
+  assert.equal(check("*.json", here("/tmp/x"), { platform: "win32" }).kind, "unverified");
 
   assert.equal(check("*.json", here(dir), { maxEntries: 3 }).kind, "clear");
   const many = check("*.json", here(dir), { maxEntries: 2 });
   assert.ok(many.kind === "unverified" && many.reason.includes("2 件を超えて"), many.kind);
 });
 
-test("数の上限は、1 回の呼び出しの絞り込みで分け合う", () => {
-  const dir = makeDir("shared", ["a.json", "b.json"]);
+test("数の上限は 1 回の呼び出しで分け合い、同じ場所は 1 回だけ数える", () => {
+  const dir = makeDir("shared", ["one/a.json", "one/b.json", "two/c.json", "two/d.json"]);
   const checker = createGlobChecker({
     judge: () => null,
     platform: process.platform,
     maxEntries: 3,
   });
-  const places = here(dir);
-  assert.equal(checker(["*.json"], places).kind, "clear");
-  // 同じコマンドの同じ絞り込みは、たどり直さない
-  assert.equal(checker(["*.json"], places).kind, "clear");
-  assert.equal(checker(["*.yaml"], places).kind, "unverified");
-});
-
-test("/proc のすぐ下の名前は、カーネルが決めるので通す。その下は通さない", () => {
-  const dir = makeDir("proc", []);
-  for (const glob of ["/proc/[0-9]*", "/proc/*"])
-    assert.equal(check(glob, here(dir, glob)).kind, "clear", glob);
-  assert.equal(check("/proc/[0-9]*/*.json", here(dir), { platform: "win32" }).kind, "unverified");
+  // 違うコマンドが同じ場所を見ても、数は増えない
+  for (const glob of ["*.json", "*.yaml", "*.json"])
+    assert.equal(checker([glob], here(join(dir, "one"))).kind, "clear");
+  assert.equal(checker(["*.json"], here(join(dir, "two"))).kind, "unverified");
 });
 
 test("リンクの先も見る。リンクの輪でも終わる", () => {
@@ -170,4 +178,14 @@ test("読めないディレクトリがあれば、確かめられないとす�
   } finally {
     chmodSync(join(dir, "closed"), 0o700);
   }
+});
+
+test("文字にできないバイトのある名前のディレクトリがあれば、確かめられないとする", {
+  skip: process.platform !== "linux",
+}, () => {
+  const dir = makeDir("bytes", ["a.json"]);
+  const odd = Buffer.concat([Buffer.from(`${dir}/odd-`), Buffer.from([0xff])]);
+  mkdirSync(odd);
+  writeFileSync(Buffer.concat([odd, Buffer.from(`/${SECRET}`)]), "x\n");
+  assert.equal(check("*.json", here(dir)).kind, "unverified");
 });

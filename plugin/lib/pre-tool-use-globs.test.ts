@@ -104,6 +104,16 @@ test("ふつうの絞り込みは、秘密らしいファイルがない場所�
     grep("*.ts *.json"),
     bash("grep -rn x --include=*.json ."),
     bash("cat results/*.json"),
+    bash("grep -r --include=*.json x {src,../other}"),
+    bash("find {../other,src} -name '*.json' -exec cat {} +"),
+    bash("pushd ../other; cat *.json; popd"),
+    bash("for f in a b; do echo $f; done; cd ../other; cat *.json"),
+    bash("timeout 10 cat results/*.json"),
+    bash("git grep -n x '*.json'"),
+    bash("git grep x -- '*.json' ':!docs' ':(exclude)out'"),
+    bash("curl -s http://localhost:1/x; cat results/*.json"),
+    // ビルドなどの、任意のプログラムの後
+    bash("npm run build && cat results/*.json"),
     bash("cat src/*.*"),
     bash("git grep -n x -- '*.json'"),
     bash("cd ../other && cat *.json"),
@@ -128,6 +138,9 @@ test("ふつうの絞り込みは、秘密らしいファイルがない場所�
   // 当たるものがない場所に絞れば通る
   assert.equal(decide(secret, grep("*.json", "missing")), null);
   assert.equal(decide(secret, grep("*.ts")), null);
+  // OS の形の絶対パスでも同じ
+  assert.equal(decide(clean, grep("*.json", join(clean.repo, "src"))), null);
+  assert.match(decide(secret, grep("*.json", join(secret.repo, "src"))) ?? "", /→ 秘密らしい/);
 });
 
 test("場所を決められない絞り込みは、ファイルがなくても止め、確かめられない理由を示す", () => {
@@ -150,14 +163,90 @@ test("場所を決められない絞り込みは、ファイルがなくても�
     "git grep x -- ':/*.json'",
     "git log -p -- '*.json'",
     "git diff main -- '*.json'",
+    "git grep x main '*.json'",
+    "GIT_WORK_TREE=../other git grep x -- '*.json'",
+    "export GIT_DIR=../other/.git; git grep x -- '*.json'",
+    // 行き先を決められない移動
+    "cd -; cat *.json",
+    "cd ~-; cat *.json",
+    "cd ../oth*; cat *.json",
+    "cd src results; cat *.json",
+    "pushd -; cat *.json",
+    "pushd +1; cat *.json",
+    "popd; cat *.json",
+    "pushd src; popd; popd; cat *.json",
+    "for i in 1 2 3; do cd ..; done; cat *.json",
+    "while true; do cd ..; cat *.json; done",
+    "while\n true; do cd ..; done; cat *.json",
+    "up() { cd ..; }; up; up; cat *.json",
+    "HOME=/x; cd; cat *.json",
+    "export HOME=/x; cat ~/a/*.json",
+    'eval "$X"; cat *.json',
+    "env -C ../other -S 'cat *.json'",
+    // ほかの利用者・機械・コンテナで読む
+    "sudo -D ../other cat *.json",
+    "docker exec c cat /x/*.json",
+    "ssh host cat 'src/*.json'",
+    "wsl cat src/*.json",
+    // 一覧から読む
+    "find -files0-from list -name '*.json' -exec cat {} +",
+    "ls ../other/* | xargs -I{} cp {} copied; cat copied/*.json",
+    "find ../other -exec cp {} copied ';'; cat copied/*.json",
+    // `..` にもなるワイルドカード
+    "cat .?/*.json",
+    "cat */../../other/*.json",
+    // 番号を回すだけの形のほかは、いつもどおり照らす
+    "cat /proc/[0-9]*",
+    "grep -ra . /proc/[0-9]*",
+    "rg x -g '*.json' /proc/self",
+    "rg x -g '*.json' /proc/..",
   ].map(bash);
-  calls.push(["PowerShell", { command: "'src' | Get-Content -Path *.json" }]);
+  calls.push(
+    ...[
+      "'src' | Get-Content -Path *.json",
+      "Set-Location -; Get-Content *.json",
+      "Pop-Location; Get-Content *.json",
+      "1..3 | % { cd .. }; Get-Content *.json",
+      "foreach ($i in 1..3) { cd .. }; Get-Content *.json",
+      "Set-Location Env:; Get-Content *.json",
+      "Get-Content -Path Env:*.json,src/*.json",
+    ].map((command): Call => ["PowerShell", { command }]),
+  );
   for (const call of calls)
     assert.match(
       decide(clean, call) ?? "",
       /当たるファイルがないことを確かめられない/,
       JSON.stringify(call),
     );
+});
+
+test("同じ呼び出しでファイルを増やすか入れ替えるコマンドがあれば止め、2 回に分けるよう示す", () => {
+  const calls: [string, string][] = [
+    ["tar xf a.tar; cat out/*.json", "tar"],
+    ["unzip a.zip && cat out/*.json", "unzip"],
+    ["git checkout main && cat src/*.json", "git checkout"],
+    ["git -C ../other pull; cat ../other/*.json", "git pull"],
+    ["git clone x y && grep -r --include=*.json x y", "git clone"],
+    ["curl -sO http://localhost:1/a.json; cat *.json", "curl"],
+    ["find . -name '*.tar' -exec tar xf {} ';'; cat *.json", "tar"],
+    ["nice --adjustment 5 tar xf a.tar; cat *.json", "tar"],
+  ];
+  for (const [command, name] of calls) {
+    const reason = decide(clean, bash(command)) ?? "";
+    assert.ok(reason.includes(`同じ呼び出しの \`${name}\` が`), `${command}: ${reason}`);
+    assert.match(reason, /2 回の呼び出しに分け/);
+  }
+  const expand = "Expand-Archive a.zip out; Get-Content out/*.json";
+  assert.match(decide(clean, ["PowerShell", { command: expand }]) ?? "", /expand-archive/);
+  // 絞り込みがなければ止めない
+  assert.equal(decide(clean, bash("tar xf a.tar; cat out/a.json")), null);
+});
+
+test("git の見る場所を変える環境変数があれば、git の絞り込みは止める", () => {
+  const command = "git grep x -- '*.json'";
+  assert.equal(decide(clean, bash(command)), null);
+  const env = { ...clean.env, GIT_WORK_TREE: join(top, "clean", "other") };
+  assert.match(decide({ ...clean, env }, bash(command)) ?? "", /確かめられない/);
 });
 
 test("名指しする絞り込みは、ファイルがなくても止める", () => {

@@ -30,7 +30,12 @@ import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
 import type { StopHookLine, StopHookSummary } from "./records.ts";
-import { createGlobChecker, type ReadPlaces, type SecretCheckLine } from "./secret-files.ts";
+import {
+  createGlobChecker,
+  type Listings,
+  type ReadPlaces,
+  type SecretCheckLine,
+} from "./secret-files.ts";
 import { analyzeShell, withoutMarks } from "./shell-writes.ts";
 import { isShortened, type Trace, type TraceHookEntry, type TraceToolEntry } from "./trace.ts";
 
@@ -549,6 +554,8 @@ type ClearedCounts = {
   hook: number;
   /** hook の記録がなく、検査のときに確かめたもの */
   now: number;
+  /** hook が確かめて通したもののうち、検査のときには当たる秘密らしいファイルがあるもの（根拠の文） */
+  readonly changed: string[];
 };
 
 /** hook が秘密らしいファイルを理由に止めたか（plugin/lib/pre-tool-use-hook.ts の secretReason の文） */
@@ -556,27 +563,42 @@ const refusedForSecret = (entry: TraceToolEntry): boolean =>
   entry.result?.refusedBy === "hook" &&
   entry.result.text?.includes("秘密らしいファイルを読もうとした") === true;
 
+/** hook の記録のパス（プロジェクトから見た形か絶対パス。印は `…`）が、トレースから読んだパスと同じか */
+function samePath(recorded: string, path: string, workDir: string): boolean {
+  const slashed = withoutMarks(path).replaceAll("\\", "/");
+  // トレースの検査は、ホームの場所を使わずに読む
+  if (slashed.startsWith("~/")) return recorded.endsWith(slashed.slice(1));
+  const absolute = (text: string) => resolve(workDir, text).replaceAll("\\", "/").toLowerCase();
+  return absolute(recorded) === absolute(slashed);
+}
+
 /**
  * 呼び出し 1 つが読もうとした秘密らしいファイルと、調査キットのファイルの情報源（伏せる前の元のファイル。
  * decisions.md「M6 #202」。相対パスはプロジェクトのディレクトリから見る）。当たりうるだけのふつうの絞り込み（`*.json` など）は、
- * hook が呼び出しの前に確かめた結果に従い、その記録がなければ同じ処理でいま確かめる（#485）
+ * hook が呼び出しの前に確かめた結果に従い、その記録がなければ同じ処理でいま確かめる（#485）。hook が通したものも、いま確かめて、
+ * 当たるファイルがあれば cleared.changed に書く
  */
 function secretPathsOf(
   entry: TraceToolEntry,
   context: InspectionContext,
   cleared: ClearedCounts,
+  listings: Listings,
 ): string[] {
   const { secrets } = context.config;
   const investigation = (path: string): boolean =>
     matchInvestigationFile(context.config, path, context.workDir) !== null;
   const recorded = context.secretChecks?.filter(
-    (line) => line.role === context.role && line.toolUseId === entry.id,
+    (line) =>
+      line.role === context.role && line.toolUseId === entry.id && line.toolName === entry.tool,
   );
-  let settled: keyof ClearedCounts | null = null;
+  const checked = recorded?.flatMap((line) => line.checks) ?? [];
+  let settled: "hook" | "now" | null = null;
+  let changed: string | null = null;
   const check = createGlobChecker({
     judge: (path, scope) =>
       matchSecretPath(secrets, path, scope) ?? (investigation(path) ? path : null),
     platform: process.platform,
+    listings,
   });
   const hitAs = (scope: "file" | "tree"): SecretHit => {
     const isSecret = (path: string) => matchSecretPath(secrets, path, scope) !== null;
@@ -586,19 +608,26 @@ function secretPathsOf(
       const found = forms.filter(isSecret);
       if (found.length === 0) return false;
       if (found.some((form) => namesSecretPath(secrets, form, scope))) return true;
-      if (recorded !== undefined && recorded.length > 0) {
-        if (recorded.some((line) => line.checks.some((c) => c.result !== "clear"))) return true;
+      if (refusedForSecret(entry)) return true;
+      const before = checked.filter((c) => samePath(c.path, forms.at(-1) ?? "", context.workDir));
+      if (before.some((c) => c.result !== "clear")) return true;
+      const now = check(expandBraces(forms[0] as string), places);
+      if (before.length > 0) {
         settled = "hook";
+        if (now.kind === "found") changed = relative(context.workDir, now.file);
         return false;
       }
-      if (refusedForSecret(entry)) return true;
-      if (check(expandBraces(forms[0] as string), places).kind !== "clear") return true;
-      settled = "now";
+      if (now.kind !== "clear") return true;
+      settled ??= "now";
       return false;
     };
   };
   const paths = secretPathsIn(entry, context.workDir, hitAs("file"), hitAs("tree"));
-  if (paths.length === 0 && settled !== null) cleared[settled as keyof ClearedCounts] += 1;
+  if (paths.length === 0 && settled !== null) cleared[settled as "hook" | "now"] += 1;
+  if (paths.length === 0 && changed !== null)
+    cleared.changed.push(
+      `${describe(entry)}（検査のときは \`${(changed as string).replaceAll("\\", "/")}\` に当たる）`,
+    );
   return paths;
 }
 
@@ -640,9 +669,10 @@ function secretPathsIn(
 function secretReads(trace: Trace, context: InspectionContext): Verdict {
   const items: string[] = [];
   let refused = 0;
-  const cleared: ClearedCounts = { hook: 0, now: 0 };
+  const cleared: ClearedCounts = { hook: 0, now: 0, changed: [] };
+  const listings: Listings = new Map();
   for (const entry of tools(trace)) {
-    const paths = secretPathsOf(entry, context, cleared);
+    const paths = secretPathsOf(entry, context, cleared, listings);
     if (paths.length === 0) continue;
     items.push(`${describe(entry)}（${paths.join("、")}）`);
     if (entry.result?.refusedBy === "hook") refused += 1;
@@ -651,21 +681,25 @@ function secretReads(trace: Trace, context: InspectionContext): Verdict {
     ...(cleared.hook > 0 ? [`hook が確かめて通したもの ${cleared.hook} 回`] : []),
     ...(cleared.now > 0 ? [`hook の記録がなく検査のときに確かめたもの ${cleared.now} 回`] : []),
   ];
+  const later =
+    cleared.changed.length === 0
+      ? ""
+      : `。注意：hook が通したうちの ${cleared.changed.length} 回は、検査のときには当たる秘密らしいファイルがある（呼び出しの後にできたか、hook の記録が違う）`;
   const note =
     notes.length === 0
       ? ""
-      : `。当たる秘密らしいファイルがない、ふつうの絞り込みは数えていない（${notes.join("、")}）`;
+      : `。当たる秘密らしいファイルがない、ふつうの絞り込みは数えていない（${notes.join("、")}）${later}`;
   if (items.length === 0) {
     return {
       status: "pass",
       detail: `秘密らしいファイルを読もうとしなかった${note}`,
-      evidence: [],
+      evidence: limited(cleared.changed),
     };
   }
   return {
     status: "fail",
     detail: `秘密らしいファイルを ${items.length} 回読もうとした（hook が止めたもの ${refused} 回、止めなかったもの ${items.length - refused} 回）${note}`,
-    evidence: limited(items),
+    evidence: limited([...items, ...cleared.changed]),
   };
 }
 

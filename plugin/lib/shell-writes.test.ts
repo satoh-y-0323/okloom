@@ -411,6 +411,11 @@ test("絞り込みの読む場所は、cd の前と後のすべてのディレ�
     "/work/repo/a",
     "/b",
   ]);
+  // Windows の外の PowerShell でも、`\\` は区切り
+  assert.deepEqual(placesOf("cd ..\\other; Get-Content *.json", true)?.cwds, [
+    "/work/repo",
+    "/work/repo/../other",
+  ]);
   // ほかの場所のものを、同じ呼び出しの中で持ってくるコマンドの語も入れる
   assert.deepEqual(placesOf("ln -s ../x d; cat d/*.json")?.words, ["d/*.json", "-s", "../x", "d"]);
   const undecided: [string, boolean, Record<string, string>][] = [

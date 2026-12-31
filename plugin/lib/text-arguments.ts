@@ -456,7 +456,8 @@ export type TextArgumentOptions = {
 
 /**
  * `git grep` の引数が、作業ツリーのファイルだけを検索する形か。コミットを指定したものと `--cached` は、ディスクにない中身も
- * 出すので当てない。`--` の前の、検索語でない引数は、コミットかもしれないので当てない
+ * 出すので当てない。`--` の前の、検索語でない引数は、コミットかもしれないので当てない。ワイルドカードはコミットの名前に
+ * 使えない（https://git-scm.com/docs/git-check-ref-format 。2026-12-31 に確かめた）ので、それと、その後ろはファイル
  */
 export function searchesWorkTree(args: readonly string[], splits: readonly boolean[]): boolean {
   let at = 0;
@@ -467,8 +468,12 @@ export function searchesWorkTree(args: readonly string[], splits: readonly boole
   const read = readArguments(GIT.grep as Spec, rest, splits.slice(at + 1), true);
   if (read === null || rest.includes("--cached")) return false;
   const end = rest.indexOf("--");
-  const before = read.operands.filter((operand) => end === -1 || operand < end);
-  return before.every((operand) => operand === read.first);
+  const [next] = read.operands.filter(
+    (operand) => operand !== read.first && (end === -1 || operand < end),
+  );
+  return (
+    next === undefined || (end === -1 && /^[\w./-]*[*?][\w./*?-]*$/.test(rest[next] as string))
+  );
 }
 
 /** 秘密らしいファイルの読み取りに数えない引数（検索語・式・コミットのメッセージ・探す名前）の位置 */
