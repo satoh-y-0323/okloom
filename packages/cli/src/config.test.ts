@@ -14,6 +14,7 @@ import {
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
   expandBraces,
+  grepGlobNames,
   investigationCommandProblem,
   investigationCredentialNames,
   isBaselineCommand,
@@ -26,6 +27,7 @@ import {
   matchInvestigationFile,
   matchSecretPath,
   matchSecurityRecords,
+  namesSecretPath,
   parseConfig,
   projectCommandEnv,
   readConfigAtRef,
@@ -1164,6 +1166,40 @@ test("matchSecretPath：Windows・Linux・macOS のパスの書き方の違い�
   }
   // グロブは、見本に当たりうるだけでは外さない（.env.local にも当たりうる）
   assert.equal(matchSecretPath(defaultSecrets, ".env.ex*"), ".env.*");
+});
+
+test("namesSecretPath：当たりうるだけのふつうの絞り込みと、秘密らしいファイルを名指しするものを分ける（#485）", () => {
+  const ordinary = [
+    ...["*.json", "src/*.json", "**/*.json", "*.*", "[a-z]*.json", "[0-9]*", "?*.json"],
+    ...["*.{ts,json}", "/proc/[0-9]*", "conf/*.conf"],
+  ];
+  for (const path of ordinary) assert.equal(namesSecretPath(defaultSecrets, path), false, path);
+  const naming = [
+    ...[".env", ".env*", "id_rsa*", "application_default*.json", "a*.json", "*json", "*.pem"],
+    ...["*.p*", ".*", ".[e]nv", "*.{json,pem}", ".docker/*.json", ".ssh/*", "a/.aws/cred*"],
+  ];
+  for (const path of naming) {
+    assert.notEqual(matchSecretPath(defaultSecrets, path), null, path);
+    assert.equal(namesSecretPath(defaultSecrets, path), true, path);
+  }
+});
+
+test("grepGlobNames：Grep ツールの glob を、空白と波かっこの外の , で分け、分ける前の形も照らす（#485）", () => {
+  assert.deepEqual(grepGlobNames("*.ts"), ["*.ts"]);
+  assert.deepEqual(grepGlobNames("*.{ts,json}"), ["*.{ts,json}"]);
+  assert.deepEqual(grepGlobNames("*.{ts,js},*.md a"), [
+    "*.{ts,js},*.md a",
+    "*.{ts,js},*.md",
+    "*.{ts,js}",
+    "*.md",
+    "a",
+  ]);
+  // 多すぎるものは、どの名前にも当たりうるとする
+  assert.ok(
+    grepGlobNames(Array.from({ length: 300 }, (_, i) => `a${i}`).join(",")).some(
+      (name) => matchSecretPath(defaultSecrets, name) !== null,
+    ),
+  );
 });
 
 test("matchSecretPath：tree（ディレクトリとその下を読む）は、複数の区切りのパターンの途中とディレクトリのパターンにも当てる", () => {

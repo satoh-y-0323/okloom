@@ -3520,6 +3520,34 @@ export function braceListOverflows(word: string): boolean {
   return tooManyBraces(word, count) && groups.some((group) => group.commas.length > 0);
 }
 
+/** Grep ツールの glob を分けた数の上限。超えたら、何にでもなりうるとする */
+const MAX_GREP_GLOBS = 256;
+
+/**
+ * Grep ツールの glob を、照らす名前に分ける。Grep ツールは、空白と、波かっこの外の `,` で複数の glob に分ける（2026-12-31 に、
+ * 動かして確かめた）。分け方は版で変わりうるので、分ける前の形も照らす。何になるかを決められないものは、ANY_NAMES にする
+ */
+export function grepGlobNames(glob: string): string[] {
+  const names = new Set([glob]);
+  for (const part of glob.split(/\s+/)) {
+    names.add(part);
+    let depth = 0;
+    let from = 0;
+    for (let i = 0; i < part.length; i++) {
+      if (part[i] === "{") depth++;
+      else if (part[i] === "}") depth = Math.max(0, depth - 1);
+      else if (part[i] === "," && depth === 0) {
+        names.add(part.slice(from, i));
+        from = i + 1;
+      }
+    }
+    names.add(part.slice(from));
+  }
+  names.delete("");
+  if (names.size > MAX_GREP_GLOBS || [...names].some(braceListOverflows)) return [...ANY_NAMES];
+  return [...names];
+}
+
 /** 展開する波かっこを `*` にした語 */
 export function withoutBraces(word: string): string {
   let wild = "";
@@ -3599,6 +3627,11 @@ function matchesSequence<T>(
 
 /** グロブの区切り 1 つに、名前が当たるか。`*` は 0 文字以上、`?` と `[…]` は何かの 1 文字（閉じない `[` は文字のまま） */
 export function matchesGlobSegment(glob: string, name: string): boolean {
+  return globSegmentMatcher(glob)(name);
+}
+
+/** matchesGlobSegment の、同じグロブに多くの名前を当てるときの形 */
+export function globSegmentMatcher(glob: string): (name: string) => boolean {
   const parts: ("*" | ((c: string) => boolean))[] = [];
   const any = () => true;
   const lastClose = glob.lastIndexOf("]");
@@ -3613,7 +3646,7 @@ export function matchesGlobSegment(glob: string, name: string): boolean {
       i = end;
     } else parts.push((other) => other === c);
   }
-  return matchesSequence(parts, name);
+  return (name) => matchesSequence(parts, name);
 }
 
 /** パターンの区切りの、当たる名前の例（`*`・`?` を `x` にしたもの） */
@@ -3648,22 +3681,43 @@ function secretSegmentMatches(target: string, pattern: string): boolean {
 }
 
 /**
+ * 名前を示さない、ふつうの絞り込みの区切りか：`*`・`?`・2 文字以上の `[…]` だけのもの（`[0-9]*`・`*.*`）と、その後ろに文字だけの
+ * 拡張子が付いたもの（`*.json`・`[a-z]*.test.json`）。`a*.json`・`.e*`・`*.p*`・`*json` は、名前を示すものとして扱う
+ */
+const ORDINARY_GLOB =
+  /^(?:[*?]|\[[^\][]{2,}\])+(?:\.(?:[*?]|\[[^\][]{2,}\])+)*(?:\.[\p{L}\p{N}_-]+)*$/u;
+
+/**
+ * パターンの区切りに当たる target が、秘密らしいファイルを名指ししているか。ふつうの絞り込み（ORDINARY_GLOB）でも、当たる名前が
+ * すべてパターンに当たるもの（`*.pem` のパターンに対する `*.pem`）は名指しとする
+ */
+function namesSecret(target: string, pattern: string): boolean {
+  if (!ORDINARY_GLOB.test(target)) return true;
+  return hasGlob(pattern) && matchesGlobSegment(pattern, exampleOf(target));
+}
+
+/**
  * パスがパターン 1 つに当たるか。scope が file ならパスそのものを読む（Read・cat など）、tree ならパスとその下を
  * 読む（Grep のディレクトリ）。tree では、パスが複数の区切りのパターンの途中（`.aws/credentials` に対する `~/.aws`）でも当たる。
- * 1 つの区切りのファイル名のパターン（`.env` など）は、名指ししたときだけ当てる
+ * 1 つの区切りのファイル名のパターン（`.env` など）は、名指ししたときだけ当てる。named なら、当たった区切りのどれかが
+ * 秘密らしいファイルを名指ししているもの（namesSecret）だけを当てる
  */
 function matchesSecretPattern(
   path: readonly string[],
   pattern: string,
   scope: "file" | "tree",
+  named = false,
 ): boolean {
   const isDir = pattern.endsWith("/");
   const parts = secretSegments(pattern);
   if (parts.length === 0) return false;
-  const runAt = (start: number, length: number): boolean =>
-    parts
-      .slice(0, length)
-      .every((part, k) => secretSegmentMatches(path[start + k] as string, part));
+  const runAt = (start: number, length: number): boolean => {
+    const run = parts.slice(0, length);
+    return (
+      run.every((part, k) => secretSegmentMatches(path[start + k] as string, part)) &&
+      (!named || run.some((part, k) => namesSecret(path[start + k] as string, part)))
+    );
+  };
   for (let start = 0; start + parts.length <= path.length; start++) {
     if (!runAt(start, parts.length)) continue;
     // ディレクトリのパターンはその中のどこでも、ファイルのパターンはパスの末尾だけ
@@ -3698,19 +3752,39 @@ export function matchSecretPath(
   return null;
 }
 
-/** 1 つの層の判定（matchSecretPath）。upper は見ない */
+/**
+ * matchSecretPath が当てたパスが、秘密らしいファイルを名指ししているか（`.env*`・`*.pem`・`.docker/*.json`・ワイルドカードの
+ * ないもの）。false なら、`*.json`・`[0-9]*` のような、当たりうるだけのふつうの絞り込みで、実際のファイルで確かめる
+ * （secret-files.ts。docs/decisions.md「#485」）
+ */
+export function namesSecretPath(
+  secrets: SecretSettings,
+  path: string,
+  scope: "file" | "tree" = "file",
+): boolean {
+  return [secrets, ...(secrets.upper ?? [])].some(
+    (layer) => matchSecretPathInLayer(layer, path, scope, true) !== null,
+  );
+}
+
+/** 1 つの層の判定（matchSecretPath。named なら namesSecretPath）。upper は見ない */
 function matchSecretPathInLayer(
   secrets: SecretSettings,
   path: string,
   scope: "file" | "tree",
+  named = false,
 ): string | null {
-  const matches = (segments: readonly string[], pattern: string, scope: "file" | "tree") =>
-    expandBraces(pattern).some((form) => matchesSecretPattern(segments, form, scope));
+  const matches = (
+    segments: readonly string[],
+    pattern: string,
+    scope: "file" | "tree",
+    named = false,
+  ) => expandBraces(pattern).some((form) => matchesSecretPattern(segments, form, scope, named));
   // 展開した語のどれか 1 つでも、秘密らしいファイルに当たり許すものに当たらなければ、それを読む
   for (const form of expandBraces(path)) {
     const segments = secretSegments(form);
     if (segments.length === 0) continue;
-    const hit = secrets.paths.find((pattern) => matches(segments, pattern, scope));
+    const hit = secrets.paths.find((pattern) => matches(segments, pattern, scope, named));
     if (hit === undefined) continue;
     const literal = segments.every(
       (segment) => !hasGlob(segment) && !segment.includes(UNKNOWN_PART),

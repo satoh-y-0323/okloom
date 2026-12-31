@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_SECRET_ALLOW, DEFAULT_SECRET_PATHS, matchSecretPath } from "./config.ts";
 import { ANY, analyzeBash, analyzePowerShell, analyzeShell } from "./shell-writes.ts";
+import { callShape } from "./text-arguments.ts";
 
 // 一時ディレクトリの変数（#268）。hook の環境に値がないときの読み方を確かめる。
 
@@ -395,4 +396,72 @@ test("長いコマンドと閉じていないコマンドでも解析が終わ�
       command.slice(0, 40),
     );
   }
+});
+
+test("絞り込みの読む場所は、cd の前と後のすべてのディレクトリと、同じコマンドの語から決める（#485）", () => {
+  const placesOf = (command: string, powershell = false, env: Record<string, string> = {}) =>
+    analyzeShell(command, options(env), powershell).reads.find(({ path }) => /\*\.json$/.test(path))
+      ?.places;
+  assert.deepEqual(placesOf("grep -rn x --include=*.json src"), {
+    cwds: ["/work/repo"],
+    words: ["-rn", "--include=*.json", "src"],
+  });
+  assert.deepEqual(placesOf("cat *.json; cd a && ls; cd /b")?.cwds, [
+    "/work/repo",
+    "/work/repo/a",
+    "/b",
+  ]);
+  // ほかの場所のものを、同じ呼び出しの中で持ってくるコマンドの語も入れる
+  assert.deepEqual(placesOf("ln -s ../x d; cat d/*.json")?.words, ["d/*.json", "-s", "../x", "d"]);
+  const undecided: [string, boolean, Record<string, string>][] = [
+    // 値の分かる変数も、呼び出しの中で変わりうる
+    ["cat $D/*.json", false, { D: "src" }],
+    ["D=src; cat $D/*.json", false, {}],
+    ["cat *.json < list", false, {}],
+    ["cd a; cat *.json", false, { CDPATH: "/x" }],
+    [`${Array.from({ length: 8 }, (_, i) => `cd d${i};`).join("")} cat *.json`, false, {}],
+    ["Get-Content $env:D/*.json", true, { D: "src" }],
+    ["ls ../x | Get-Content -Path *.json", true, {}],
+  ];
+  for (const [command, powershell, env] of undecided)
+    assert.equal(placesOf(command, powershell, env), undefined, command);
+});
+
+test("callShape：決まった値だけを回す繰り返しを loop とし、読み方の決まらないものは other のまま（#485）", () => {
+  const shapes: Record<ReturnType<typeof callShape>, string[]> = {
+    plain: ["grep x a; ls", "git show HEAD:a | grep x"],
+    scripts: ['A=1; echo "$A"'],
+    loop: [
+      "for f in a b; do cat $f; done",
+      "for f in a b; do cat ${f}.txt; done | head",
+      'for f in src/*.ts; do cat "$f"; done',
+      "for f in a\ndo\n  cat $f\ndone\nls",
+      "for a in x y; do for b in 1 2; do cat $a/$b; done; done",
+    ],
+    other: [
+      // オプションになりうる値・展開・割れうる変数・zsh で意味の変わる書き方
+      "for f in -e a; do cat $f; done",
+      "for f in $X; do cat $f; done",
+      "for f in {a,b}; do cat $f; done",
+      "for f in src/*.ts; do cat $f; done",
+      "for f in a; do cat $f:h; done",
+      "for f in a; do cat $f[1]; done",
+      // ループの変数でないもの・代入・変数をコマンドにするもの
+      "for f in a; do cat $g; done",
+      'for f in a; do cat "$g"; done',
+      "cat $f; for f in a; do ls; done",
+      "for f in a; do f=b; cat $f; done",
+      "for f in a; do $f x; done",
+      // 閉じていないもの・ほかの構文
+      "for f in a; do cat $f",
+      "for f in a; cat $f; done",
+      "for f; do cat $f; done",
+      "done",
+      "for f in a; do cat $f; done > out",
+      "while read f; do cat $f; done",
+      "for IFS in a; do cat $IFS; done",
+    ],
+  };
+  for (const [shape, commands] of Object.entries(shapes))
+    for (const command of commands) assert.equal(callShape(command), shape, command);
 });

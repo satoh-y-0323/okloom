@@ -21,6 +21,7 @@ const SHARED_FILES: readonly (readonly [string, string])[] = [
   ["plugin/lib/production-commands.ts", "packages/cli/src/production-commands.ts"],
   ["plugin/lib/production-tools.ts", "packages/cli/src/production-tools.ts"],
   ["plugin/lib/production-tools.json", "packages/cli/src/production-tools.json"],
+  ["plugin/lib/secret-files.ts", "packages/cli/src/secret-files.ts"],
   ["plugin/lib/shell-writes.ts", "packages/cli/src/shell-writes.ts"],
   ["plugin/lib/text-arguments.ts", "packages/cli/src/text-arguments.ts"],
   ["LICENSE", "packages/cli/LICENSE"],

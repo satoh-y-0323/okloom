@@ -15,7 +15,8 @@
 // 設定の e2e.tests（E2E のテストの置き場所）の中は、評価役が enforce なら protectedPaths に当たっても止めない。
 // 足す・書き換える・消すのどれも通し、変わったファイルごとに評価役が判定する（decisions.md「M4 #88」）。
 // 秘密らしいファイル（設定の secrets。config.ts の matchSecretPath）を Read・Grep・Bash・PowerShell で読もうとしたら
-// 止める（decisions.md「M5 #179」）。調査キットのファイルの情報源（M6 #202）と、セキュリティ事案の記録
+// 止める（decisions.md「M5 #179」）。当たりうるだけのふつうの絞り込み（`*.json` など）は、読む場所の下を実際に見て決め、
+// 確かめた結果を secret-checks.jsonl に残す（secret-files.ts。decisions.md「#485」）。調査キットのファイルの情報源（M6 #202）と、セキュリティ事案の記録
 // （git の共通ディレクトリの下の okloom/security/。M6 #219・#440）も同じく止める。事案の修正と下書きの実行には、自分の
 // 実行の置き場所だけを読ませる。
 // 評価役（環境変数 OKLOOM_EVALUATOR_RUN_ID）には、この判定だけをする。
@@ -31,18 +32,19 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import {
   ALWAYS_PROTECTED_PATHS,
-  ANY_NAMES,
-  braceListOverflows,
   CONFIG_FILE,
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
+  expandBraces,
+  grepGlobNames,
   type Mode,
   matchesGlobSegment,
   matchInvestigationFile,
   matchSecretPath,
   matchSecurityRecords,
+  namesSecretPath,
   type OkloomConfig,
   outerStackFiles,
   REPO_PROTECTED_PATHS,
@@ -63,6 +65,12 @@ import {
   type WorkerEnv,
 } from "./hook-common.ts";
 import { launchedCommands, productionCommands } from "./production-commands.ts";
+import {
+  createGlobChecker,
+  type GlobCheck,
+  SECRET_CHECK_FILE,
+  type SecretCheckLine,
+} from "./secret-files.ts";
 import {
   ANY,
   type AnalyzeOptions,
@@ -117,6 +125,10 @@ export type SecretRead = {
   readonly source: string;
   /** 当たった秘密らしいファイルのパターン（設定の secrets）。 */
   readonly pattern: string;
+  /** ふつうの絞り込みに当たった、実際にあるファイル（#485） */
+  readonly file?: string;
+  /** ふつうの絞り込みに当たるファイルがあるかを、確かめられなかった理由（#485） */
+  readonly unverified?: string;
 };
 
 /** 作業役に許さないコマンド 1 つ。 */
@@ -437,8 +449,9 @@ function targetsOf(
     if (path !== undefined) reads.push({ path, cwd, source: "Grep", scope: "tree" });
     if (glob !== undefined) {
       const base = (path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "");
-      for (const name of braceListOverflows(glob) ? ANY_NAMES : [glob])
-        reads.push({ path: `${base}/${name}`, cwd, source: "Grep の glob", scope: "file" });
+      const places = { cwds: [cwd], words: [path ?? "."] };
+      for (const name of grepGlobNames(glob))
+        reads.push({ path: `${base}/${name}`, cwd, source: "Grep の glob", scope: "file", places });
     }
     return { ...none, reads };
   }
@@ -475,48 +488,86 @@ function secretsOf(loaded: LoadedConfig): SecretSettings {
 
 /**
  * 読もうとした場所のうち、秘密らしいファイルか、調査キットのファイルの情報源（設定の investigation。伏せる前の元の
- * ファイル。decisions.md「M6 #202」）に当たるもの。パスは cwd から見た形と、実体（リンク・短い名前）の形の両方で照らす
+ * ファイル。decisions.md「M6 #202」）に当たるもの。パスは cwd から見た形と、実体（リンク・短い名前）の形の両方で照らす。
+ * 当たりうるだけのふつうの絞り込みは、実際のファイルで確かめる（#485）。checks は、その結果
  */
 function findSecretReads(
   reads: readonly ReadPlace[],
   loaded: LoadedConfig,
   projectRoot: string,
   guard: Pick<GuardEnv, "securityId" | "runId">,
-): SecretRead[] {
+  platform: string,
+): { secrets: SecretRead[]; checks: SecretCheckLine["checks"] } {
   const secrets = secretsOf(loaded);
   const own =
     guard.securityId === null ? null : { securityId: guard.securityId, runId: guard.runId };
   const found: SecretRead[] = [];
+  const checks: { path: string; result: GlobCheck["kind"] }[] = [];
   let commonDir: string | undefined;
+  /** 秘密らしいファイルのほかの、読ませないもの（調査キットの情報源と、セキュリティ事案の記録）に当たるか */
+  const matchRecords = (forms: Iterable<string>, scope: "file" | "tree"): string | null => {
+    const { config } = loaded;
+    for (const form of forms) {
+      const source = config && matchInvestigationFile(config, form, projectRoot);
+      if (source !== null) return source;
+    }
+    // セキュリティ事案の記録（M6 #219・#440）。共通ディレクトリは読む場所があるときだけ git に聞く
+    commonDir ??= commonDirOf(projectRoot);
+    for (const form of commonDir === "" ? [] : forms) {
+      const record = matchSecurityRecords(form, commonDir, scope, own);
+      if (record !== null) return record;
+    }
+    return null;
+  };
+  // 実際のファイルは数が多いので、ほかの読ませないものに当たりうるパスだけを照らす
+  const sources = loaded.config?.investigation?.sources.some((source) => source.kind === "file");
+  const records = sources === true ? /^/ : /okloom[\\/]+security/i;
+  const check = createGlobChecker({
+    judge: (path, scope) =>
+      matchSecretPath(secrets, path, scope) ??
+      (records.test(path) ? matchRecords([path], scope) : null),
+    platform,
+  });
   for (const read of reads) {
     const lexical = lexicalAbsolute(read.path, read.cwd);
-    let pattern: string | null = null;
-    for (const form of new Set([read.path, lexical, realAbsolute(lexical)])) {
-      pattern = matchSecretPath(secrets, form, read.scope);
-      if (pattern !== null) break;
-    }
-    if (pattern === null && loaded.config !== null) {
-      for (const form of new Set([lexical, realAbsolute(lexical)])) {
-        pattern = matchInvestigationFile(loaded.config, form, projectRoot);
-        if (pattern !== null) break;
+    const absolutes = new Set([lexical, realAbsolute(lexical)]);
+    const forms = [...new Set([read.path, ...absolutes])];
+    const secretOf = (paths: readonly string[]): string | null => {
+      for (const path of paths) {
+        const hit = matchSecretPath(secrets, path, read.scope);
+        if (hit !== null) return hit;
       }
-    }
-    if (pattern === null) {
-      // セキュリティ事案の記録（M6 #219・#440）。共通ディレクトリは読む場所があるときだけ git に聞く
-      commonDir ??= commonDirOf(projectRoot);
-      if (commonDir !== "") {
-        for (const form of new Set([lexical, realAbsolute(lexical)])) {
-          pattern = matchSecurityRecords(form, commonDir, read.scope, own);
-          if (pattern !== null) break;
-        }
+      return null;
+    };
+    let pattern = secretOf(forms);
+    let checked: Pick<SecretRead, "file" | "unverified"> = {};
+    const path = displayPath(lexical, projectRoot);
+    if (pattern === null) pattern = matchRecords(absolutes, read.scope);
+    else if (!forms.some((form) => namesSecretPath(secrets, form, read.scope))) {
+      const record = matchRecords(absolutes, read.scope);
+      if (record !== null) pattern = record;
+      else {
+        // 波かっこを展開した形のうち、当たりうるものだけを確かめる
+        const globs = expandBraces(read.path);
+        const hits = globs.filter((glob) => {
+          const full = lexicalAbsolute(glob, read.cwd);
+          return secretOf([glob, full, realAbsolute(full)]) !== null;
+        });
+        const result = check(hits.length === 0 ? globs : hits, read.places);
+        if (!checks.some((c) => c.path === path && c.result === result.kind))
+          checks.push({ path, result: result.kind });
+        if (result.kind === "clear") continue;
+        if (result.kind === "found") {
+          pattern = result.pattern;
+          checked = { file: displayPath(result.file, projectRoot) };
+        } else checked = { unverified: result.reason };
       }
     }
     if (pattern === null) continue;
-    const path = displayPath(lexical, projectRoot);
     if (!found.some((f) => f.path === path && f.source === read.source))
-      found.push({ path, source: read.source, pattern });
+      found.push({ path, source: read.source, pattern, ...checked });
   }
-  return found;
+  return { secrets: found, checks };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -812,6 +863,9 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
 const SECRET_GUIDANCE =
   "秘密らしいファイル（鍵・トークン・パスワードが入りやすいファイル）は、作業役も評価役も読めません。値が要るなら、`.env.example` などの見本や、変数の名前だけを使って進めてください。秘密の値がないと完了条件を満たせないと判断したら、読まずに、その理由を最後の応答に書いてください（コミットがなければ人に回ります）。検索語・式・コミットのメッセージとして書いたなら、変数・代入・ほかのコマンドの中に入れず、そのコマンドだけを、1 行で、行末の `\\` を付けずに、単独で呼び出してください。PowerShell ではどう書いても止まるので、Bash のツールがあれば、そちらで検索かコミットをしてください。Bash のツールがなければ、検索は Grep のツールでしてください。xargs や find -exec の検索は、git grep か grep -r に書き直してください。秘密ではないファイルを誤って止めたと思うなら、okloomReports で報告してください。";
 
+const GLOB_GUIDANCE =
+  "ふつうの絞り込み（`*.json` など）は、読む場所の下に秘密らしいファイルがなければ止まりません。変数・`xargs`・パイプを使わずに、探すディレクトリをそのままのパスで書き、秘密らしいファイルのないディレクトリに絞ってください。";
+
 const INVESTIGATION_GUIDANCE =
   "調査キットの情報源のファイルは、個人情報と秘密を伏せる前の元の記録なので、作業役も評価役も読めません。Okloom が伏せて切り詰めた写し（プロンプトの「調査キットで集めた記録」のディレクトリの `<id>.txt`）を読んでください。";
 
@@ -837,9 +891,16 @@ function secretReason(secrets: readonly SecretRead[]): string[] {
         ? `- \`${s.path}\`（${s.source}）→ 調査キットの情報源の元のファイル（${s.pattern}）`
         : isSecurityHit(s)
           ? `- \`${s.path}\`（${s.source}）→ セキュリティ事案の記録（${s.pattern}）`
-          : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
+          : s.unverified !== undefined
+            ? `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\` に当たりうるが、当たるファイルがないことを確かめられない（${withoutMarks(s.unverified)}）`
+            : s.file !== undefined
+              ? `- \`${s.path}\`（${s.source}）→ 秘密らしいファイル \`${s.file}\`（パターン \`${s.pattern}\`）に当たる`
+              : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
     ),
     "",
+    ...(secrets.some((s) => s.file !== undefined || s.unverified !== undefined)
+      ? [GLOB_GUIDANCE]
+      : []),
     ...(investigation ? [INVESTIGATION_GUIDANCE] : []),
     ...(security ? [SECURITY_GUIDANCE] : []),
     ...(plain ? [SECRET_GUIDANCE] : []),
@@ -1022,7 +1083,7 @@ export function runPreToolUseHook(
     secrets,
     problems,
   });
-  const writeRecord = (line: PreToolUseEvent) => {
+  const writeRecord = (line: PreToolUseEvent | SecretCheckLine, file = RECORD_FILE) => {
     try {
       appendRecord(
         stateDirOf(
@@ -1035,7 +1096,7 @@ export function runPreToolUseHook(
           guard.firstE2e,
           guard.hookRecords,
         ),
-        RECORD_FILE,
+        file,
         line,
       );
     } catch {
@@ -1061,7 +1122,13 @@ export function runPreToolUseHook(
 
   if (analysisError !== null) return stop(analysisError, [], [], [], [analysisError]);
 
-  const secrets = findSecretReads(reads, loaded, projectRootOf(repoRoot, guard), guard);
+  const projectRoot = projectRootOf(repoRoot, guard);
+  const { secrets, checks } = findSecretReads(reads, loaded, projectRoot, guard, platform);
+  if (checks.length > 0) {
+    const toolUseId = typeof record.tool_use_id === "string" ? record.tool_use_id : "";
+    const time = now().toISOString();
+    writeRecord({ time, role: guard.role, toolName, toolUseId, checks }, SECRET_CHECK_FILE);
+  }
   if (evaluator) {
     if (secrets.length === 0) return {};
     const problems =

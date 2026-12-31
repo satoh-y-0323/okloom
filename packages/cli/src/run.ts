@@ -246,6 +246,7 @@ import {
   type RunRecord,
   type RunStatus,
   readRunRecords,
+  readSecretCheckLines,
   readStopHookLines,
   runsDirOf,
   type SkippedRecord,
@@ -3015,6 +3016,7 @@ async function runAttempts(
         evidenceFiles,
         workerChanged,
         ...(role === "worker" ? { stopHook } : {}),
+        secretChecks: readSecretCheckLines(runDir),
       });
       inspections = [...inspections, ...results];
       const failed = results.filter((r) => r.status === "fail");
