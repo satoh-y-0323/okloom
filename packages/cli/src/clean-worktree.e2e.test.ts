@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { cleanRun } from "./clean.ts";
+import { makeMutationScratch } from "./mutation-scratch.ts";
 import type { RunRecord } from "./records.ts";
 import { type CliRun, runCli } from "./testing/cli-run.ts";
 import { LINK_KINDS, linkTarget, makeOutside } from "./testing/outside-link.ts";
@@ -103,12 +104,23 @@ test("Okloom のブランチの worktree を 1 つだけ片付ける。変更が
   outside.assertKept();
 });
 
-test("Okloom の置き場所の中なら、ブランチのない worktree も片付ける", () => {
+test("Okloom の置き場所の中なら、ブランチのない worktree も片付ける。途中で止まったミューテーションの作業用の場所だけなら、先に消す", () => {
   const s = setup("home");
   const worktree = s.add("home/repos/repo-1/worktrees/1-perf-base", "--detach");
+  // 作業用の場所の中のリンクはたどらない（#486）
+  const outside = makeOutside(join(s.root, "outside"), { "keep.txt": "外\n" });
+  const scratch = makeMutationScratch(worktree);
+  write(scratch, { "tmp/sandbox/a.txt": "写し" });
+  symlinkSync(outside.dir, join(scratch, "tmp", "node_modules"), "junction");
+  write(worktree, { "new.txt": "" });
+  const refused = s.clean("--worktree", worktree);
+  assert.equal(refused.status, 1, refused.detail);
+  assert.ok(existsSync(scratch));
+  rmSync(join(worktree, "new.txt"));
   const done = s.clean("--worktree", worktree);
   assert.equal(done.status, 0, done.detail);
   assert.ok(!existsSync(worktree));
+  outside.assertKept();
 });
 
 test("利用者の worktree・リポジトリの本体・worktree でない場所・ロックしたものは、--force でも消さない", () => {

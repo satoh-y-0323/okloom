@@ -10,7 +10,10 @@
  * パラメータ化（道具を使わない）も同じ写しにかけ、定数だけが違うテストを足すと候補に出て、形の違うテストでは出ないことを
  * 確かめる（同梱のスタックパックの字句の知識が、本物のサンプルのテストのファイルで効くか）。
  *
- * lizard は uvx、Stryker は npx、mutmut は uv で取ってきて動かすので、uv・npm とネットが要る。そのため環境変数 OKLOOM_TEST_QUALITY_SAMPLES にサンプルの
+ * ビルドの出力のような git の管理外の大きなファイルを置き、道具の写しに入らないことを、テストの中から確かめる。Vitest の
+ * プロジェクトは、ほかの言語のルートの下に置いた小さなもので確かめる（#486。api-ts と一緒に動かす）。
+ *
+ * lizard は uvx、Stryker は npm、mutmut は uv で取ってきて動かすので、uv・npm とネットが要る。そのため環境変数 OKLOOM_TEST_QUALITY_SAMPLES にサンプルの
  * 名前（カンマ区切り）があるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
  *   OKLOOM_TEST_QUALITY_SAMPLES=api-ts,cli-py node --import ./scripts/test-env.ts --test packages/cli/src/test-quality.samples.e2e.test.ts
@@ -28,6 +31,8 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  truncateSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -35,7 +40,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "./config.ts";
 import { deniedHost, openSandbox } from "./sandbox.ts";
-import { loadPacks } from "./stack-pack.ts";
+import { BUNDLED_PACKS_DIR, loadPacks } from "./stack-pack.ts";
 import { runTestQuality, type TestQualityOptions } from "./test-quality.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
@@ -78,6 +83,10 @@ async function measureQuality(options: Omit<TestQualityOptions, "sandbox">) {
   });
   try {
     assert.equal(sandbox.status, "active", JSON.stringify(sandbox.record(), null, 2));
+    // okloom run と同じく、setup の範囲で依存のキャッシュの「元」を作ってから始める（setup はもう外で動かしてある）
+    const setup = sandbox.scope("base-setup");
+    (await setup.wrapper("setup", options.worktreeDir)?.wrap("true"))?.finish();
+    setup.release();
     const result = await runTestQuality({ ...options, sandbox });
     const { commands } = sandbox.record();
     const detail = JSON.stringify({ commands, result }, null, 2);
@@ -174,6 +183,13 @@ function copySample(sample: string, name: string): string {
   return dir;
 }
 
+/** 大きなビルドの出力の代わり（.gitignore にある置き場所に書く） */
+function writeBigOutput(path: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "");
+  truncateSync(path, 200 * 1024 * 1024);
+}
+
 for (const sample of ["api-ts", "cli-py"] as const) {
   describe(sample, { skip: !selected.includes(sample) }, () => {
     const s = SAMPLES[sample];
@@ -247,8 +263,9 @@ for (const sample of ["api-ts", "cli-py"] as const) {
     });
 
     /** 写しで setup を動かしてから、files を足したコミットを作り、ミューテーションまで測る */
-    async function mutate(name: string, files: Readonly<Record<string, string>>) {
+    async function mutate(name: string, files: Readonly<Record<string, string>>, big?: string) {
       const dir = copySample(sample, name);
+      if (big !== undefined) writeBigOutput(join(dir, big));
       for (const command of config.setup) {
         const setup = spawnSync(command, {
           cwd: dir,
@@ -302,13 +319,18 @@ for (const sample of ["api-ts", "cli-py"] as const) {
 
     if (sample === "api-ts") {
       test("作業役の変異を通るのに何も見つけないテストのファイルが候補に出て、確かめるテストは候補に出ない", async () => {
-        const result = await mutate("api_ts_mutation", {
+        const files = {
           "src/notes.ts":
             "\nexport function doubleOrZero(n: number): number {\n  if (n < 0) return 0;\n  return n * 2;\n}\n",
           "src/double.test.ts": [
             'import assert from "node:assert/strict";',
+            'import { existsSync } from "node:fs";',
             'import { test } from "node:test";',
             'import { doubleOrZero } from "./notes.ts";',
+            "",
+            'test("ビルドの出力は写っていない", () => {',
+            '  assert.ok(!existsSync(new URL("../e2e-results/big.bin", import.meta.url)));',
+            "});",
             "",
             'test("doubleOrZero は 2 倍にし、負の数は 0 にする", () => {',
             "  assert.equal(doubleOrZero(3), 6);",
@@ -326,9 +348,15 @@ for (const sample of ["api-ts", "cli-py"] as const) {
             "});",
             "",
           ].join("\n"),
-        });
+        };
+        const result = await mutate("api_ts_mutation", files, "e2e-results/big.bin");
         const m = result.mutation;
         assert.equal(m.status, "measured", JSON.stringify(m, null, 2));
+        assert.deepEqual(m.excluded, {
+          count: 1,
+          examples: ["e2e-results"],
+          copiedOnRetry: false,
+        });
         assert.equal(m.tools[0]?.id, "stryker-mutation");
         assert.ok(m.counts.total > 0, JSON.stringify(m.counts));
         assert.ok(m.counts.detected > 0, JSON.stringify(m.counts));
@@ -342,6 +370,85 @@ for (const sample of ["api-ts", "cli-py"] as const) {
           m.tests.effective.some((t) => t.file === "src/double.test.ts"),
           JSON.stringify(m.tests, null, 2),
         );
+      });
+    }
+
+    if (sample === "api-ts") {
+      test("ほかの言語のルートの下の Vitest のプロジェクトで、作業役の行の変異の結果がテスト 1 つずつ出る", async () => {
+        const dir = join(workDir, "vitest_mutation");
+        const ui = join(dir, "ui");
+        const write = (path: string, text: string): void => {
+          mkdirSync(dirname(join(dir, path)), { recursive: true });
+          writeFileSync(join(dir, path), text);
+        };
+        write("Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\n');
+        write(".gitignore", "target/\nnode_modules/\n");
+        // 版を決めた Vitest を、同梱の lock ファイルで入れる。道具はプロジェクトの側に残さない
+        for (const name of ["package.json", "package-lock.json"]) {
+          write(`ui/${name}`, readFileSync(join(BUNDLED_PACKS_DIR, "tools/stryker", name), "utf8"));
+        }
+        write("ui/src/sign.ts", "export const zero = 0;\n");
+        const setup = spawnSync("npm ci --ignore-scripts --no-audit --no-fund", {
+          cwd: ui,
+          shell: true,
+          encoding: "utf8",
+          timeout: 600_000,
+        });
+        assert.equal(setup.status, 0, `${setup.stdout}\n${setup.stderr}`);
+        rmSync(join(ui, "node_modules", "@stryker-mutator"), { recursive: true });
+        writeBigOutput(join(dir, "target", "big.bin"));
+        writeBigOutput(join(ui, "target", "big.bin"));
+        git(["init", "--quiet", "--initial-branch=main"], dir);
+        git(["config", "user.name", "okloom-test"], dir);
+        git(["config", "user.email", "okloom-test@example.invalid"], dir);
+        git(["add", "-A"], dir);
+        git(["commit", "--quiet", "-m", "base"], dir);
+        const baseRef = git(["rev-parse", "HEAD"], dir).trim();
+        appendFileSync(
+          join(ui, "src", "sign.ts"),
+          '\nexport function sign(n: number): string {\n  if (n < 0) return "minus";\n  return "plus";\n}\n',
+        );
+        write(
+          "ui/src/sign.test.ts",
+          [
+            'import { existsSync } from "node:fs";',
+            'import { expect, test } from "vitest";',
+            'import { sign } from "./sign.ts";',
+            "",
+            'test("符号", () => {',
+            '  expect(existsSync("target")).toBe(false);',
+            '  expect([sign(-1), sign(0), sign(1)]).toEqual(["minus", "plus", "plus"]);',
+            "});",
+            "",
+            'test("呼ぶだけ", () => {',
+            "  sign(1);",
+            "});",
+            "",
+          ].join("\n"),
+        );
+        git(["add", "-A"], dir);
+        git(["commit", "--quiet", "-m", "sign"], dir);
+        const { mutation: m } = await measureQuality({
+          worktreeDir: dir,
+          baseRef,
+          headCommit: git(["rev-parse", "HEAD"], dir).trim(),
+          projectDir: ".",
+          config: { ...config, tests: ["ui/src/**/*.test.ts"] },
+          outDir: join(workDir, "vitest_mutation-out"),
+          env: realEnv,
+        });
+        const detail = JSON.stringify(m, null, 2);
+        assert.equal(m.status, "measured", detail);
+        assert.equal(m.tools[0]?.id, "stryker-vitest-mutation", detail);
+        assert.deepEqual(m.excluded, { count: 1, examples: ["target"], copiedOnRetry: false });
+        assert.ok(m.counts.detected > 0, detail);
+        assert.equal(m.tests.unit, "test", detail);
+        assert.deepEqual(
+          m.tests.candidates.map((t) => t.name),
+          ["呼ぶだけ"],
+          detail,
+        );
+        assert.equal(git(["status", "--porcelain"], dir), "", detail);
       });
     }
 

@@ -101,7 +101,8 @@ export type MutationTestUnit = (typeof MUTATION_TEST_UNITS)[number];
  *
  * 文字列の中の置き換えの印：`{configFile}`（configFile を書いたファイルの絶対パス）・`{reportFile}`（結果を書かせる
  * ファイルの絶対パス）・`{tempDir}`（道具の作業用の一時ディレクトリの絶対パス）。configFile の中で、値がちょうど
- * `{mutate}` の配列の要素は、作業役が足した行の範囲（mutateRange の形）の並びに置き換える
+ * `{mutate}` の配列の要素は、作業役が足した行の範囲（mutateRange の形）の並びに、`{exclude}` の要素は、写させない
+ * パス（exclude の形）の並びに置き換える
  */
 export type MutationToolSpec = {
   /** command の後ろに足す引数 */
@@ -113,6 +114,11 @@ export type MutationToolSpec = {
    * null なら範囲を絞れない道具で、全体に変異を作り、結果を作業役が足した行で絞る
    */
   readonly mutateRange: string | null;
+  /**
+   * プロジェクトを写して動かす道具に、写させないものの渡し方（docs/decisions.md「#486」）。何を写させないかは git の
+   * 管理外の一覧から決め、ここには書かない。null なら、写すものを自分で絞る道具
+   */
+  readonly exclude: MutationExcludeSpec | null;
   /** 結果の形と置き場所（プロジェクトのディレクトリからの相対か `{reportFile}`） */
   readonly report: { readonly format: MutationReportFormat; readonly path: string };
   /** 道具ができること。killers：変異ごとに見つけたテストを出すか。testUnit：テストの単位 */
@@ -121,6 +127,47 @@ export type MutationToolSpec = {
   readonly outputs: readonly string[];
   /** プロジェクトごとの道具の設定をどこに書くか（道具が落ちたときに、足りないものとして示す） */
   readonly projectSettings: string;
+};
+
+/**
+ * - pattern：1 つのパスの書き方（`{path}` を、動かすディレクトリからの相対のパスに置き換える）
+ * - escape：パスの中で、前に \ を付けて文字どおりに読ませる文字
+ * - neverCopied：渡さなくても道具が写さない名前。大きさにも、外したものの数にも入れない
+ * - trialFailures：変異を作る前の試し実行で落ちたときに、道具が出す文
+ */
+export type MutationExcludeSpec = {
+  readonly pattern: string;
+  readonly escape: string;
+  readonly neverCopied: readonly string[];
+  readonly trialFailures: readonly string[];
+};
+
+/**
+ * 道具を起動ごとの一時的な場所に入れる用意（docs/decisions.md「#486」）。files は、版を固定した一覧と lock ファイルを
+ * 置いた、packs/ からのディレクトリ。その中のファイルを写した場所で command を動かす。道具の command の `{toolDir}` は、
+ * その場所の絶対パスに置き換える
+ */
+export type ToolPrepare = { readonly files: string; readonly command: readonly string[] };
+
+/** この道具を選ぶ、テストの道具。dependencies のどれかを宣言し、入っている版が range に入るときに使う */
+export type ToolTestTool = { readonly dependencies: readonly string[]; readonly range: string };
+
+/**
+ * プロジェクトが使うテストの道具の見分け方（docs/decisions.md「#486」）
+ * - manifest：依存を宣言するファイル（JSON）と、依存の名前をキーに持つ項目
+ * - installed：入っている依存の版を書いた JSON の場所（`{name}` を依存の名前に置き換える）
+ * - undeclared：依存に宣言しないテストの道具と、それを使うテストのファイルに出る文字
+ * - unsupported：対応するミューテーションの道具がないテストの道具
+ */
+export type PackTestTools = {
+  readonly manifest: { readonly file: string; readonly keys: readonly string[] };
+  readonly installed: string;
+  readonly undeclared: { readonly name: string; readonly text: string };
+  readonly unsupported: readonly {
+    readonly name: string;
+    readonly dependencies: readonly string[];
+  }[];
+  readonly sources: readonly Source[];
 };
 
 /**
@@ -141,6 +188,10 @@ export type QualityTool = {
   readonly mutation: MutationToolSpec | null;
   /** サンドボックスの中で動かすときの知識。書かなければ null（設定の sandbox の許可だけで動かす） */
   readonly sandbox: PackToolSandbox | null;
+  /** 道具を入れる用意。書かなければ null（command だけで取ってきて動く） */
+  readonly prepare: ToolPrepare | null;
+  /** この道具を選ぶテストの道具。null なら、テストの道具を宣言していないプロジェクトで使う */
+  readonly testTool: ToolTestTool | null;
   /** 道具に測らせないコメントの字句。書かなければ null */
   readonly suppressions: ToolSuppressions | null;
 };
@@ -373,6 +424,8 @@ export type StackPack = {
   readonly scaffold: PackScaffold | null;
   /** テストの品質を測る道具（#347）。書かなければ空 */
   readonly tools: readonly QualityTool[];
+  /** テストの道具の見分け方（#486）。null なら、見分けずに拡張子だけで道具を選ぶ */
+  readonly testTools: PackTestTools | null;
   /** テストの宣言の見分け方（#347）。書かなければ空 */
   readonly testDeclarations: readonly TestDeclaration[];
   /** サンドボックスで許すレジストリ（#348）。書かなければ null */
@@ -785,7 +838,61 @@ function readPackSandbox(value: unknown, path: string): PackSandbox | null {
   };
 }
 
-function readTool(value: unknown, path: string): QualityTool {
+/** パックやプロジェクトのディレクトリの中の、/ で区切った相対のパス */
+function relativePath(value: unknown, path: string): string {
+  const found = text(value, path);
+  if (/^(\/|[A-Za-z]:)|\\/.test(found) || found.split("/").includes("..")) {
+    fail(path, `中の相対パスではありません（${found}）`);
+  }
+  return found;
+}
+
+function readPrepare(value: unknown, path: string): ToolPrepare | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  return {
+    files: relativePath(value.files, `${path}.files`),
+    command: textList(value.command, `${path}.command`),
+  };
+}
+
+function readToolTestTool(value: unknown, path: string, ecosystem: Ecosystem): ToolTestTool | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const range = text(value.range, `${path}.range`);
+  if (parseRange(range, ecosystem) === null) {
+    fail(`${path}.range`, `版の範囲として読めません（${range}）`);
+  }
+  return { dependencies: textList(value.dependencies, `${path}.dependencies`), range };
+}
+
+function readTestTools(value: unknown, path: string): PackTestTools | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const { manifest, undeclared } = value;
+  if (!isObject(manifest)) fail(`${path}.manifest`, "オブジェクトではありません");
+  if (!isObject(undeclared)) fail(`${path}.undeclared`, "オブジェクトではありません");
+  const installed = relativePath(value.installed, `${path}.installed`);
+  if (!installed.includes("{name}")) fail(`${path}.installed`, "{name} がありません");
+  return {
+    manifest: {
+      file: relativePath(manifest.file, `${path}.manifest.file`),
+      keys: textList(manifest.keys, `${path}.manifest.keys`),
+    },
+    installed,
+    undeclared: {
+      name: text(undeclared.name, `${path}.undeclared.name`),
+      text: text(undeclared.text, `${path}.undeclared.text`),
+    },
+    unsupported: objectList(value.unsupported, `${path}.unsupported`).map((item, i) => ({
+      name: text(item.name, `${path}.unsupported[${i}].name`),
+      dependencies: textList(item.dependencies, `${path}.unsupported[${i}].dependencies`),
+    })),
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
+function readTool(value: unknown, path: string, ecosystem: Ecosystem): QualityTool {
   if (!isObject(value)) fail(path, "オブジェクトではありません");
   const kind = value.kind as QualityToolKind;
   if (!QUALITY_TOOL_KINDS.includes(kind)) {
@@ -795,7 +902,9 @@ function readTool(value: unknown, path: string): QualityTool {
   if (exactVersion(version) === null)
     fail(`${path}.version`, `1 つに決まった版ではありません（${version}）`);
   const command = textList(value.command, `${path}.command`);
-  if (!command.some((arg) => arg.includes(version))) {
+  const prepare = readPrepare(value.prepare, `${path}.prepare`);
+  // 用意のある道具の版は、同梱の lock ファイルで決まる（mutation.test.ts が食い違いを見つける）
+  if (!command.some((arg) => arg.includes(prepare === null ? version : "{toolDir}"))) {
     fail(`${path}.command`, `版（${version}）を固定した起動のしかたではありません`);
   }
   const extensions = readExtensions(value.extensions, `${path}.extensions`);
@@ -813,6 +922,8 @@ function readTool(value: unknown, path: string): QualityTool {
     sources: readSources(value.sources, `${path}.sources`),
     mutation: kind === "mutation" ? readMutationSpec(value.mutation, `${path}.mutation`) : null,
     sandbox: readToolSandbox(value.sandbox, `${path}.sandbox`),
+    prepare,
+    testTool: readToolTestTool(value.testTool, `${path}.testTool`, ecosystem),
     suppressions: readSuppressions(value.suppressions, `${path}.suppressions`),
   };
 }
@@ -838,6 +949,19 @@ function readMutationSpec(value: unknown, path: string): MutationToolSpec {
       if (!mutateRange.includes(mark))
         fail(`${path}.mutateRange`, `${mark} がありません（${mutateRange}）`);
     }
+  }
+  let exclude: MutationExcludeSpec | null = null;
+  if (value.exclude !== undefined && value.exclude !== null) {
+    const item = value.exclude;
+    if (!isObject(item)) fail(`${path}.exclude`, "オブジェクトではありません");
+    const pattern = text(item.pattern, `${path}.exclude.pattern`);
+    if (!pattern.includes("{path}")) fail(`${path}.exclude.pattern`, "{path} がありません");
+    exclude = {
+      pattern,
+      escape: text(item.escape, `${path}.exclude.escape`),
+      neverCopied: textList(item.neverCopied, `${path}.exclude.neverCopied`),
+      trialFailures: textList(item.trialFailures, `${path}.exclude.trialFailures`),
+    };
   }
   if (!isObject(value.report)) fail(`${path}.report`, "オブジェクトではありません");
   const format = value.report.format as MutationReportFormat;
@@ -868,6 +992,7 @@ function readMutationSpec(value: unknown, path: string): MutationToolSpec {
     arguments: args,
     configFile,
     mutateRange,
+    exclude,
     report: { format, path: text(value.report.path, `${path}.report.path`) },
     capabilities: { killers: value.capabilities.killers, testUnit },
     outputs,
@@ -958,7 +1083,9 @@ export function parseStackPack(value: unknown): Result<StackPack> {
     const notes = value.notes.map((n, i) => readNote(n, `notes[${i}]`, ecosystem));
     if (value.tools !== undefined && !Array.isArray(value.tools))
       fail("tools", "配列ではありません");
-    const tools = (value.tools ?? []).map((t: unknown, i: number) => readTool(t, `tools[${i}]`));
+    const tools = (value.tools ?? []).map((t: unknown, i: number) =>
+      readTool(t, `tools[${i}]`, ecosystem),
+    );
     if (value.testDeclarations !== undefined && !Array.isArray(value.testDeclarations))
       fail("testDeclarations", "配列ではありません");
     const testDeclarations = (value.testDeclarations ?? []).map((d: unknown, i: number) =>
@@ -993,6 +1120,7 @@ export function parseStackPack(value: unknown): Result<StackPack> {
         notes,
         scaffold: readScaffold(value.scaffold, "scaffold"),
         tools,
+        testTools: readTestTools(value.testTools, "testTools"),
         testDeclarations,
         sandbox: readPackSandbox(value.sandbox, "sandbox"),
       },

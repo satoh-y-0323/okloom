@@ -32,8 +32,10 @@ import { dirname, join } from "node:path";
 import { type JudgedRepo, openJudgedRepo, type SetupState } from "./commit-view.ts";
 import {
   isE2eTestPath,
+  isEvidencePath,
   isTestPath,
   type Mode,
+  matchSecretPath,
   type OkloomConfig,
   type TestQualitySettings,
 } from "./config.ts";
@@ -41,6 +43,7 @@ import {
   describeMutant,
   emptyMutation,
   type MutationResult,
+  mutationNotes,
   runMutation,
   summarizeMutation,
 } from "./mutation.ts";
@@ -921,6 +924,8 @@ async function measure(
     logDir: join(outDir, "logs"),
     deny: config.production.deny,
     sandbox: options.sandbox,
+    isEvidence: (path) => isEvidencePath(config, options.projectDir, path),
+    isSecret: (path) => matchSecretPath(config.secrets, path, "tree") !== null,
   });
   return finish(tests, complexity, gitError, mutation, parameterize, links);
 }
@@ -1071,6 +1076,7 @@ function formatMutationLines(m: MutationResult): string[] {
       );
     }
   }
+  lines.push(...mutationNotes(m).map((note) => `- ${cell(note)}`));
   if (m.tests.unverified !== null) lines.push(`- ${m.tests.unverified}`);
   if (m.unmeasured.length > 0) {
     lines.push(

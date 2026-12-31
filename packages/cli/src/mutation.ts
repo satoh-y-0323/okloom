@@ -1,8 +1,8 @@
 /**
  * テストの品質の硬いルールのうち、ミューテーションテスト（docs/decisions.md「#347」、docs/architecture.md 8 章）。
  *
- * 作業役の差分で変わったコードのファイル（テストのファイルを除く）を、スタックパックの kind が mutation の道具で
- * 拡張子ごとに選び、作業役の worktree（①② の setup 済み）のプロジェクトのディレクトリで動かす。数えるのは作業役が
+ * 作業役の差分で変わったコードのファイル（テストのファイルを除く）に、スタックパックの kind が mutation の道具を
+ * 拡張子とテストの道具で選び（mutation-target.ts）、作業役の worktree（①② の setup 済み）で動かす。数えるのは作業役が
  * 変えたものだけ：
  *
  * - 変異は、作業役が足した行にかかるものだけを数える（道具が範囲を絞れれば足した行にだけ作らせ、絞れなければ全体に
@@ -19,22 +19,37 @@
  * 道具は、ゲートのコマンドと同じ封じた環境で起動し（quality-tool-run.ts）、本番に触れるコマンドの判定
  * （production-commands.ts と設定の production.deny）を当てる。動かした後は、道具が書いた出力（パックの outputs）を
  * 消し、worktree が動かす前と違えば HEAD に戻す（作業役のコミットは HEAD にあるので、戻して失うものはない）
+ *
+ * プロジェクトを写して動かす道具には、git の管理外のものを写させない（docs/decisions.md「#486」）。そのせいで変異を作る前の
+ * 試し実行が落ちたら、証拠のほかを写させて 1 回だけ動かし直す。写す先の空きが足りなければ、動かさずに理由を出す
  */
 
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
 import { type SetupState, writeSetupState } from "./commit-view.ts";
 import type { LeftoverProcess } from "./leftover-processes.ts";
-import { productionCommandsIn } from "./production-commands.ts";
-import { runQualityTool } from "./quality-tool-run.ts";
-import { staysInside } from "./real-path.ts";
-import type { SandboxSession } from "./sandbox.ts";
 import {
+  copiedBytes,
+  excludePattern,
+  formatBytes,
+  freeBytes,
+  makeMutationScratch,
+  SCRATCH,
+  saysNoSpace,
+} from "./mutation-scratch.ts";
+import { type MutationTarget, mutationTargets } from "./mutation-target.ts";
+import { productionCommandsIn } from "./production-commands.ts";
+import { runQualityTool, type ToolRunResult } from "./quality-tool-run.ts";
+import { staysInside } from "./real-path.ts";
+import { copyInside, makeDirInside, writeInside } from "./safe-write.ts";
+import type { SandboxSession } from "./sandbox.ts";
+import { removeTree } from "./sandbox-cache.ts";
+import {
+  BUNDLED_PACKS_DIR,
   type JsonValue,
   type MutationReportFormat,
   type MutationTestUnit,
-  qualityToolsFor,
+  type MutationToolSpec,
   type StackPack,
 } from "./stack-pack.ts";
 import { runGit } from "./worktree-guard.ts";
@@ -135,6 +150,15 @@ export type MutationRestore = {
   readonly error: string | null;
 };
 
+/** 道具に写させなかった git の管理外のもの。名前は代表だけを残す */
+export type MutationExcluded = {
+  readonly count: number;
+  /** 数の多い所を除いた代表の名前（秘密らしい名前は入れない） */
+  readonly examples: readonly string[];
+  /** 外したままでは試し実行が落ちたので、写させて動かし直した */
+  readonly copiedOnRetry: boolean;
+};
+
 export type MutationResult = {
   readonly status: MutationStatus;
   /** 確かめられなかった理由。measured・no_files・disabled なら null */
@@ -144,6 +168,10 @@ export type MutationResult = {
   readonly files: readonly string[];
   /** 変わったコードのファイルのうち、合う道具がなく変異を作っていないもの */
   readonly unmeasured: readonly string[];
+  /** 写させなかったもの。なければ null */
+  readonly excluded: MutationExcluded | null;
+  /** 結果を読むときに知っておくこと（動かしたテストの範囲など） */
+  readonly notes: readonly string[];
   /** 作業役が足した行にかかる変異の数 */
   readonly counts: {
     readonly total: number;
@@ -192,6 +220,8 @@ export function emptyMutation(
     tools: [],
     files: [],
     unmeasured,
+    excluded: null,
+    notes: [],
     counts: { total: 0, detected: 0, survived: 0, other: 0, statuses: {} },
     survivors: [],
     tests: EMPTY_TESTS,
@@ -236,6 +266,7 @@ type Marks = {
   readonly reportFile: string;
   readonly tempDir: string;
   readonly mutate: readonly string[];
+  readonly exclude: readonly string[];
 };
 
 function substitute(text: string, marks: Marks): string {
@@ -245,12 +276,16 @@ function substitute(text: string, marks: Marks): string {
     .replaceAll("{tempDir}", marks.tempDir);
 }
 
-/** パックの道具の設定の雛形の置き換えの印を埋める。配列の要素がちょうど `{mutate}` なら範囲の並びに広げる */
+/** パックの道具の設定の雛形の置き換えの印を埋める。配列の要素がちょうど `{mutate}`・`{exclude}` なら、範囲・写させないものの並びに広げる */
 export function fillTemplate(value: JsonValue, marks: Marks): JsonValue {
   if (typeof value === "string") return substitute(value, marks);
   if (Array.isArray(value)) {
     return (value as readonly JsonValue[]).flatMap((item) =>
-      item === "{mutate}" ? [...marks.mutate] : [fillTemplate(item, marks)],
+      item === "{mutate}"
+        ? [...marks.mutate]
+        : item === "{exclude}"
+          ? [...marks.exclude]
+          : [fillTemplate(item, marks)],
     );
   }
   if (value !== null && typeof value === "object") {
@@ -585,16 +620,315 @@ export type MutationOptions = {
   readonly deny: readonly string[];
   /** 道具を包むサンドボックス（docs/decisions.md「#372」）。null なら包まない */
   readonly sandbox: SandboxSession | null;
+  /** 証拠の置き場所の中か（リポジトリのルートから）。試し実行をやり直すときも写させない */
+  readonly isEvidence?: (path: string) => boolean;
+  /** 秘密らしいファイルか（リポジトリのルートから）。写させなかったものの代表に名前を出さない */
+  readonly isSecret?: (path: string) => boolean;
+  /** 空きの読み方。テストが差し替える */
+  readonly freeBytes?: (dir: string) => number;
 };
+
+type Stop = { readonly status: MutationStatus; readonly reason: string };
+
+/** dir（リポジトリのルートから）の中の、git の一覧。パスは dir からの相対で、まとめたディレクトリの末尾の / は外す */
+function listedIn(
+  worktreeDir: string,
+  dir: string,
+  what: readonly string[],
+): readonly string[] | { readonly error: string } {
+  const listed = git(
+    ["ls-files", "-z", ...what, "--", dir === "" ? "." : `:(top,literal)${dir}/`],
+    worktreeDir,
+  );
+  if (!listed.ok) return listed;
+  return listed.out
+    .split("\0")
+    .filter((path) => path !== "")
+    .map((path) => (dir === "" ? path : path.slice(dir.length + 1)).replace(/\/$/, ""));
+}
+
+const EXCLUDED_EXAMPLES = 3;
+
+/** 写させないものの代表。上の階層の名前が同じものからは 1 つだけ選ぶ */
+function examplesOf(paths: readonly string[], hidden: (path: string) => boolean): string[] {
+  const byTop = new Map<string, string>();
+  for (const path of paths) {
+    const top = path.split("/")[0] ?? path;
+    if (!hidden(path) && !byTop.has(top)) byTop.set(top, path);
+  }
+  return [...byTop.values()].slice(0, EXCLUDED_EXAMPLES);
+}
+
+function describeExcluded(excluded: MutationExcluded): string {
+  const examples = excluded.examples.length === 0 ? "" : `（${excluded.examples.join("、")} など）`;
+  return `git の管理外の ${excluded.count} 件${examples}`;
+}
+
+type Attempt = {
+  readonly stop: Stop | null;
+  /** 変異を作る前の試し実行で落ちた */
+  readonly trialFailed: boolean;
+  readonly report: ParsedMutationReport | null;
+  readonly leftovers: readonly LeftoverProcess[];
+};
+
+type Launch = {
+  readonly target: MutationTarget;
+  readonly spec: MutationToolSpec;
+  readonly use: MutationToolUse;
+  readonly ranges: readonly string[];
+  /** 写させないもの（動かすディレクトリからの相対） */
+  readonly exclude: readonly string[];
+  readonly logName: string;
+};
+
+/** 作業用の場所を作って道具を 1 回動かし、結果を読んで片付ける */
+async function launchTool(options: MutationOptions, launch: Launch): Promise<Attempt> {
+  const { worktreeDir, env } = options;
+  const { target, spec, use, ranges, exclude, logName } = launch;
+  const { tool, dir } = target;
+  const cwd = join(worktreeDir, dir);
+  const toRepo = (path: string): string => {
+    const clean = path.replace(/^\.\//, "");
+    return dir === "" ? clean : `${dir}/${clean}`;
+  };
+  const leftovers: LeftoverProcess[] = [];
+  const stopped = (status: MutationStatus, reason: string, trialFailed = false): Attempt => ({
+    stop: { status, reason },
+    trialFailed,
+    report: null,
+    leftovers,
+  });
+  const free = (options.freeBytes ?? freeBytes)(worktreeDir);
+  const noSpace = (where: string): Attempt =>
+    stopped(
+      "failed",
+      `一時ディレクトリの容量が足りません（worktree の ${where}に写すか書く途中。動かす前の空き ${formatBytes(free)}）`,
+    );
+  let scratch: string;
+  try {
+    scratch = makeMutationScratch(worktreeDir);
+  } catch (error) {
+    if (!saysNoSpace(String(error))) throw error;
+    return noSpace("ルートの直下");
+  }
+  const shown = basename(scratch);
+  const attempt = async (): Promise<Attempt> => {
+    const marks: Marks = {
+      configFile: join(scratch, SCRATCH.config, spec.configFile?.name ?? "config.json"),
+      reportFile: join(scratch, SCRATCH.report),
+      tempDir: join(scratch, SCRATCH.tmp),
+      mutate: spec.mutateRange === null ? [] : ranges,
+      exclude:
+        spec.exclude === null
+          ? []
+          : [...exclude, ...(dir === "" ? [shown] : [])].map((path) =>
+              excludePattern(spec.exclude as NonNullable<typeof spec.exclude>, path),
+            ),
+    };
+    if (spec.configFile !== null) {
+      writeInside(
+        scratch,
+        marks.configFile,
+        `${JSON.stringify(fillTemplate(spec.configFile.content, marks), null, 2)}\n`,
+      );
+    }
+    const toolDir = join(scratch, SCRATCH.tool);
+    const argv = [...use.command, ...spec.arguments].map((arg) =>
+      substitute(arg, marks).replaceAll("{toolDir}", () => toolDir),
+    );
+    // 起動のしかたを差し替えたときは、道具を入れない
+    const prepare = use.origin === "pack" ? tool.prepare : null;
+    const production = [...(prepare === null ? [] : [prepare.command]), argv].flatMap((command) =>
+      productionCommandsIn(
+        command.map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg)).join(" "),
+        options.deny,
+      ),
+    );
+    if (production.length > 0) {
+      return stopped(
+        "refused",
+        `ミューテーションの道具のコマンドが本番に触れるコマンドに当たったので動かしませんでした: ${production.map((hit) => `${hit.command}（${hit.rule}）`).join("、")}`,
+      );
+    }
+    const run = async (command: readonly string[], at: string, name: string) => {
+      const logPath = join(options.logDir, name);
+      const result = await runQualityTool(command, {
+        cwd: at,
+        env,
+        timeoutMs: options.deadline - Date.now(),
+        logPath,
+        cleanupDirs: [worktreeDir],
+        sandbox:
+          options.sandbox?.wrapper("mutation", at, {
+            hosts: tool.sandbox?.registries ?? [],
+            toolCacheEnv: tool.sandbox?.cacheEnv ?? [],
+          }) ?? null,
+        explain: options.sandbox?.failureNote,
+      });
+      leftovers.push(...result.leftoverProcesses);
+      return { result, log: result.kind === "failed" ? readFileSync(logPath, "utf8") : "" };
+    };
+    /** 容量不足で落ちたなら、道具の長い出力の代わりに出す文 */
+    const spaceProblem = (result: ToolRunResult, log: string): Attempt | null =>
+      result.kind === "failed" && saysNoSpace(log) ? noSpace(`${shown}/`) : null;
+    if (prepare !== null) {
+      makeDirInside(scratch, toolDir);
+      const from = join(BUNDLED_PACKS_DIR, prepare.files);
+      for (const name of readdirSync(from)) copyInside(toolDir, name, join(from, name));
+      const { result, log } = await run(prepare.command, toolDir, `${logName}-prepare.log`);
+      if (result.kind !== "ok") {
+        return (
+          spaceProblem(result, log) ??
+          stopped(
+            result.kind === "failed" ? "unavailable" : result.kind,
+            `${tool.name} を入れられませんでした: ${result.reason}`,
+          )
+        );
+      }
+    }
+    const { result, log } = await run(argv, cwd, `${logName}.log`);
+    const projectSettings = `足りないかもしれないもの：${spec.projectSettings}`;
+    if (result.kind !== "ok") {
+      // 中では動かないと分かっているもので落ちたなら、道具の設定のせいではない（#426）
+      const generic = result.kind === "failed" && result.sandboxUnsupported !== true;
+      return (
+        spaceProblem(result, log) ??
+        stopped(
+          result.kind,
+          generic ? `${result.reason}。${projectSettings}` : result.reason,
+          generic &&
+            result.sandboxDenied !== true &&
+            spec.exclude?.trialFailures.some((text) => log.includes(text)) === true,
+        )
+      );
+    }
+    const report = readReport(spec.report, cwd, marks, toRepo);
+    if ("error" in report) return stopped("failed", `${report.error}。${projectSettings}`);
+    return { stop: null, trialFailed: false, report, leftovers };
+  };
+  let done: Attempt;
+  const problems: string[] = [];
+  try {
+    done = await attempt();
+  } catch (error) {
+    // 道具が使い切ると、Okloom の側のログや設定も書けない。作業用の場所を消せば空くので、ここで止めずに理由を出す
+    if (!saysNoSpace(String(error))) throw error;
+    done = noSpace(`${shown}/`);
+  } finally {
+    for (const output of spec.outputs) {
+      const path = join(cwd, ...output.split("/"));
+      if (staysInside(worktreeDir, dirname(path))) {
+        rmSync(path, { recursive: true, force: true });
+      } else {
+        problems.push(
+          `ミューテーションの道具の出力の置き場所（${output}）の途中がリンクになっていて、片付けられませんでした`,
+        );
+      }
+    }
+    try {
+      removeTree(scratch);
+    } catch (error) {
+      problems.push(
+        `ミューテーションの作業用の場所（${shown}/）を片付けられませんでした: ${(error as Error).message}`,
+      );
+    }
+  }
+  return problems.length === 0 ? done : stopped("failed", problems.join("。"));
+}
+
+/** 1 つの道具とディレクトリで動かす。写させなかったせいで試し実行が落ちたら、1 回だけ写させて動かし直す */
+async function runTarget(
+  options: MutationOptions,
+  launch: Omit<Launch, "exclude">,
+): Promise<Attempt & { readonly excluded: MutationExcluded | null }> {
+  const { worktreeDir } = options;
+  const { target, spec, logName } = launch;
+  const failed = (reason: string) => ({
+    stop: { status: "failed" as const, reason },
+    trialFailed: false,
+    report: null,
+    leftovers: [],
+    excluded: null,
+  });
+  if (spec.exclude === null) {
+    return { ...(await launchTool(options, { ...launch, exclude: [] })), excluded: null };
+  }
+  const { neverCopied } = spec.exclude;
+  const cwd = join(worktreeDir, target.dir);
+  const tracked = listedIn(worktreeDir, target.dir, []);
+  if ("error" in tracked) return failed(tracked.error);
+  const others = listedIn(worktreeDir, target.dir, [
+    "--others",
+    "--directory",
+    "--no-empty-directory",
+  ]);
+  if ("error" in others) return failed(others.error);
+  const inRepo = (path: string): string => (target.dir === "" ? path : `${target.dir}/${path}`);
+  const left = others.filter((path) => !path.split("/").some((part) => neverCopied.includes(part)));
+  const excluded: MutationExcluded | null =
+    left.length === 0
+      ? null
+      : {
+          count: left.length,
+          examples: examplesOf(left, (path) => options.isSecret?.(inRepo(path)) === true),
+          copiedOnRetry: false,
+        };
+  /** 写す大きさが空きに入らなければ、その文 */
+  const shortage = (paths: readonly string[]): string | null => {
+    const need = copiedBytes(cwd, paths, neverCopied);
+    const free = (options.freeBytes ?? freeBytes)(worktreeDir);
+    return need <= free
+      ? null
+      : `一時ディレクトリの容量が足りません（worktree のあるディスクの空き ${formatBytes(free)}、写すもの ${formatBytes(need)}）`;
+  };
+  const short = shortage(tracked);
+  if (short !== null) return failed(short);
+  const first = await launchTool(options, { ...launch, exclude: left });
+  if (!first.trialFailed || first.stop === null || excluded === null) {
+    return { ...first, excluded };
+  }
+  const evidence = left.filter((path) => options.isEvidence?.(inRepo(path)) === true);
+  const back = left.filter((path) => !evidence.includes(path));
+  const because = (note: string) => ({
+    ...first,
+    stop: { ...(first.stop as Stop), reason: `${first.stop?.reason}。${note}` },
+    excluded,
+  });
+  if (back.length === 0) return because(`写していないもの：${describeExcluded(excluded)}`);
+  const noRoom = shortage([...tracked, ...back]);
+  if (noRoom !== null) {
+    return because(
+      `${describeExcluded(excluded)}を写していないせいかもしれませんが、写すと${noRoom}`,
+    );
+  }
+  // 1 回目の結果は使わない
+  const second = await launchTool(options, {
+    ...launch,
+    exclude: evidence,
+    logName: `${logName}-retry`,
+  });
+  return {
+    ...second,
+    leftovers: [...first.leftovers, ...second.leftovers],
+    excluded: { ...excluded, copiedOnRetry: true },
+  };
+}
 
 /** 作業役の差分にミューテーションテストを当てる */
 export async function runMutation(options: MutationOptions): Promise<MutationResult> {
-  const { worktreeDir, project, codeFiles, env } = options;
+  const { worktreeDir, project, codeFiles, env, workerTestFiles } = options;
   if (codeFiles.length === 0) return emptyMutation("no_files", null);
-  const chosen = qualityToolsFor("mutation", codeFiles, options.packs);
-  const measuredPaths = new Set(chosen.flatMap((c) => c.paths));
+  const targets = mutationTargets({
+    worktreeDir,
+    project,
+    files: codeFiles,
+    packs: options.packs,
+    workerTestFiles,
+  });
+  const measuredPaths = new Set(targets.flatMap((target) => target.paths));
   const unmeasured = codeFiles.filter((path) => !measuredPaths.has(path));
-  if (chosen.length === 0) {
+  if (targets.length === 0) {
     return emptyMutation(
       "unavailable",
       "変わったファイルに合うミューテーションの道具が、スタックパックにありません",
@@ -602,11 +936,6 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
     );
   }
   const replaced = mutationCommandFromEnv(env);
-  const projectCwd = project === "" ? worktreeDir : join(worktreeDir, ...project.split("/"));
-  const toRepo = (path: string): string =>
-    project === "" ? path.replace(/^\.\//, "") : `${project}/${path.replace(/^\.\//, "")}`;
-  const toProject = (path: string): string =>
-    project === "" ? path : path.slice(project.length + 1);
 
   const before = worktreeState(worktreeDir);
   if (!before.ok) return emptyMutation("failed", before.error, unmeasured);
@@ -616,125 +945,89 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
   const reportMutants: Mutant[] = [];
   const reportTests: ReportTest[] = [];
   const leftovers: LeftoverProcess[] = [];
-  let stopped: { status: MutationStatus; reason: string } | null = null;
+  const excluded: MutationExcluded[] = [];
+  const stops: Stop[] = [];
 
-  for (const [index, group] of chosen.entries()) {
-    const tool = group.tool;
+  for (const [index, target] of targets.entries()) {
+    const { tool, dir } = target;
     const spec = tool.mutation;
     if (spec === null) continue;
+    const where = targets.length === 1 ? "" : `${dir === "" ? "ルート" : dir}：`;
+    if (target.problem !== null) {
+      stops.push({ status: "unavailable", reason: `${where}${target.problem}` });
+      continue;
+    }
+    const ranges = target.paths.flatMap((path) =>
+      lineRanges(options.addedLines.get(path) ?? new Set()).map((range) =>
+        (spec.mutateRange ?? "{path}:{start}-{end}")
+          .replaceAll("{path}", () => (dir === "" ? path : path.slice(dir.length + 1)))
+          .replaceAll("{start}", String(range.start))
+          .replaceAll("{end}", String(range.end)),
+      ),
+    );
     const use: MutationToolUse = {
       id: tool.id,
       version: replaced === null ? tool.version : null,
       command: replaced ?? tool.command,
       origin: replaced === null ? "pack" : "env",
-      packId: group.packId,
+      packId: target.packId,
       format: spec.report.format,
       killers: spec.capabilities.killers,
       testUnit: spec.capabilities.testUnit,
       projectSettings: spec.projectSettings,
     };
     tools.push(use);
-    const ranges = group.paths.flatMap((path) =>
-      lineRanges(options.addedLines.get(path) ?? new Set()).map((range) =>
-        (spec.mutateRange ?? "{path}:{start}-{end}")
-          .replaceAll("{path}", toProject(path))
-          .replaceAll("{start}", String(range.start))
-          .replaceAll("{end}", String(range.end)),
-      ),
-    );
     if (ranges.length === 0) continue; // 足した行がない（消しただけ）
-    const scratch = mkdtempSync(join(tmpdir(), "okloom-mutation-"));
-    try {
-      const marks: Marks = {
-        configFile: join(scratch, spec.configFile?.name ?? "config.json"),
-        reportFile: join(scratch, "report.json"),
-        tempDir: join(scratch, "tmp"),
-        mutate: spec.mutateRange === null ? [] : ranges,
-      };
-      if (spec.configFile !== null) {
-        writeFileSync(
-          marks.configFile,
-          `${JSON.stringify(fillTemplate(spec.configFile.content, marks), null, 2)}\n`,
-        );
-      }
-      const argv = [...use.command, ...spec.arguments.map((arg) => substitute(arg, marks))];
-      const production = productionCommandsIn(
-        argv.map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg)).join(" "),
-        options.deny,
-      );
-      if (production.length > 0) {
-        stopped = {
-          status: "refused",
-          reason: `ミューテーションの道具のコマンドが本番に触れるコマンドに当たったので動かしませんでした: ${production.map((hit) => `${hit.command}（${hit.rule}）`).join("、")}`,
-        };
-        break;
-      }
-      const run = await runQualityTool(argv, {
-        cwd: projectCwd,
-        env,
-        timeoutMs: options.deadline - Date.now(),
-        logPath: join(options.logDir, `mutation-${index}.log`),
-        cleanupDirs: [worktreeDir, scratch],
-        sandbox:
-          options.sandbox?.wrapper("mutation", projectCwd, {
-            hosts: tool.sandbox?.registries ?? [],
-            toolCacheEnv: tool.sandbox?.cacheEnv ?? [],
-          }) ?? null,
-        explain: options.sandbox?.failureNote,
-      });
-      leftovers.push(...run.leftoverProcesses);
-      if (run.kind !== "ok") {
-        stopped = {
-          status: run.kind,
-          // 中では動かないと分かっているもので落ちたなら、道具の設定のせいではない（#426）
-          reason:
-            run.kind === "failed" && run.sandboxUnsupported !== true
-              ? `${run.reason}。足りないかもしれないもの：${spec.projectSettings}`
-              : run.reason,
-        };
-        break;
-      }
-      const report = readReport(spec.report, projectCwd, marks, toRepo);
-      if ("error" in report) {
-        stopped = {
-          status: "failed",
-          reason: `${report.error}。足りないかもしれないもの：${spec.projectSettings}`,
-        };
-        break;
-      }
-      const inGroup = new Set(group.paths);
-      files.push(...group.paths);
-      reportMutants.push(...report.mutants.filter((m) => inGroup.has(m.file)));
-      reportTests.push(...report.tests);
-    } finally {
-      for (const output of spec.outputs) {
-        const path = join(projectCwd, ...output.split("/"));
-        if (staysInside(worktreeDir, dirname(path))) {
-          rmSync(path, { recursive: true, force: true });
-        } else {
-          stopped = {
-            status: "failed",
-            reason: `ミューテーションの道具の出力の置き場所（${output}）の途中がリンクになっていて、片付けられませんでした`,
-          };
-        }
-      }
-      rmSync(scratch, { recursive: true, force: true });
+    const run = await runTarget(options, {
+      target,
+      spec,
+      use,
+      ranges,
+      logName: `mutation-${index}`,
+    });
+    leftovers.push(...run.leftovers);
+    if (run.excluded !== null) excluded.push(run.excluded);
+    if (run.stop !== null) {
+      stops.push({ ...run.stop, reason: `${where}${run.stop.reason}` });
+      // ほかのディレクトリでも同じになるもの
+      if (run.stop.status === "timeout" || run.stop.status === "refused") break;
+      continue;
     }
+    const inGroup = new Set(target.paths);
+    files.push(...target.paths);
+    // 別のディレクトリの結果と、テストの id が重ならないようにする
+    const own = (id: string): string => `${index}:${id}`;
+    reportMutants.push(
+      ...(run.report?.mutants ?? [])
+        .filter((m) => inGroup.has(m.file))
+        .map((m) => ({
+          ...m,
+          coveredBy: m.coveredBy?.map(own) ?? null,
+          killedBy: m.killedBy?.map(own) ?? null,
+        })),
+    );
+    reportTests.push(...(run.report?.tests ?? []).map((t) => ({ ...t, id: own(t.id) })));
   }
 
   const restore = restoreWorktree(worktreeDir, before.out, options.setupState);
-  if (stopped === null && !restore.restored) {
-    stopped = {
+  if (stops.length === 0 && !restore.restored) {
+    stops.push({
       status: "failed",
       reason: `ミューテーションの道具が書き換えた worktree を元に戻せませんでした: ${restore.error ?? ""}`,
-    };
+    });
   }
-  // 作業役のテストのファイルは、拡張子で選んだ道具が見つけたテストを出すときだけ判定する（パックの capabilities）
+  // 作業役のテストのファイルは、選んだ道具が見つけたテストを出すときだけ判定する（パックの capabilities）
   const judged: string[] = [];
   const unjudged: string[] = [];
   const units = new Set<MutationTestUnit>();
-  for (const file of options.workerTestFiles) {
-    const [found] = qualityToolsFor("mutation", [file], options.packs);
+  for (const file of workerTestFiles) {
+    const [found] = mutationTargets({
+      worktreeDir,
+      project,
+      files: [file],
+      packs: options.packs,
+      workerTestFiles: [],
+    });
     const spec = found?.tool.mutation ?? null;
     if (spec?.capabilities.killers === true) {
       judged.push(file);
@@ -754,11 +1047,23 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
     true,
   );
   return {
-    status: stopped?.status ?? "measured",
-    reason: stopped?.reason ?? null,
+    status: stops[0]?.status ?? "measured",
+    reason: stops.length === 0 ? null : stops.map((stop) => stop.reason).join("。"),
     tools,
     files,
     unmeasured,
+    excluded:
+      excluded.length === 0
+        ? null
+        : {
+            count: excluded.reduce((sum, item) => sum + item.count, 0),
+            examples: [...new Set(excluded.flatMap((item) => item.examples))].slice(
+              0,
+              EXCLUDED_EXAMPLES,
+            ),
+            copiedOnRetry: excluded.some((item) => item.copiedOnRetry),
+          },
+    notes: targets.flatMap((target) => (target.note === null ? [] : [target.note])),
     counts: attributed.counts,
     survivors: attributed.survivors,
     tests: {
@@ -791,6 +1096,18 @@ function readReport(
     return { error: `道具の結果（${path}）を JSON として読めません: ${(error as Error).message}` };
   }
   return parseMutationTestingReport(value, toRepo);
+}
+
+/** 写させなかったものと、結果を読むときに知っておくこと */
+export function mutationNotes(result: MutationResult): string[] {
+  const { excluded } = result;
+  if (excluded === null) return [...result.notes];
+  return [
+    ...result.notes,
+    excluded.copiedOnRetry
+      ? `${describeExcluded(excluded)}を写さないとテストが動かなかったので、証拠のほかを写して動かし直しました`
+      : `${describeExcluded(excluded)}は、写さずに動かしました。これがないと自分で飛ばすテストがあれば、その分の変異は生き残りに出ます`,
+  ];
 }
 
 /** 1 行の要約 */

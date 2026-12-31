@@ -26,7 +26,7 @@
  * ステージングの段で片付けが落ちたか、片付けの前に止まった実行は、`--staging` を付けたときだけ片付けをやり直す（staging-cleanup.ts。
  * docs/decisions.md「#311」）。付けなければ、片付けが残っている実行と、やり直し方を示すだけにする。
  */
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
@@ -34,6 +34,7 @@ import type { Output } from "./cli.ts";
 import { isEvidencePath, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
+import { leftMutationScratch } from "./mutation-scratch.ts";
 import { staysInside } from "./real-path.ts";
 import {
   evalsDirOf,
@@ -74,7 +75,7 @@ export const CLEAN_HELP = `使い方: okloom clean [オプション]
 終わった okloom run の worktree を片付ける。対象は、git の共通ディレクトリの下の okloom/runs/ に
 実行記録があり、終わった（実行中でない）実行。実行記録・リモートのブランチ・PR・Issue には触れない。
 コミットされていない変更や、追跡していないファイル（.gitignore で除いたものと、E2E の証拠の置き場所の
-中のものは除く）が残る worktree は、消さずに理由を出す。
+中のもの、途中で止まったミューテーションテストの作業用の場所は除く）が残る worktree は、消さずに理由を出す。
 
 消すと決めた worktree の中で起動されたまま残ったプロセス（テストが起動したサーバーなど）は、消す前に止める。
 
@@ -155,27 +156,37 @@ export type CleanResult = {
 };
 
 /**
- * worktree に残っているのが証拠の置き場所の中の管理外のファイルだけなら、消してよい置き場所を返す。
- * 何も残っていない・ほかの変更がある・設定を読めないなら空（変更があれば assertRemovable が断る）
+ * worktree に残っているのが、証拠の置き場所の中の管理外のファイルと、途中で止まったミューテーションテストの作業用の
+ * 場所（mutation-scratch.ts）だけなら、消してよい置き場所を返す。何も残っていない・ほかの変更がある・設定を
+ * 読めないなら空（変更があれば assertRemovable が断る）。run が null（記録を読めない）なら、証拠は見分けない
  */
-function leftoverEvidence(
-  run: RunRecord,
-  configOf: () => OkloomConfig = () =>
-    readConfigAtRef({
-      repoDir: checkedCwd(run.worktree),
-      ref: run.base.commit,
-      projectDir: run.projectDir,
-    }),
+function removableLeftovers(
+  worktree: string,
+  run: RunRecord | null,
+  configOf?: () => OkloomConfig,
 ): string[] {
-  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], run.worktree);
+  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktree);
   if (!status.ok || status.out === "") return [];
+  const scratch = leftMutationScratch(worktree);
+  const entries = status.out
+    .split("\0")
+    .filter((entry) => entry !== "")
+    .filter((entry) => !scratch.some((name) => entry.startsWith(`?? ${name}/`)));
+  const scratchPaths = scratch.map((name) => join(worktree, name));
+  if (entries.length === 0) return scratchPaths;
+  if (run === null) return [];
   let config: OkloomConfig;
   try {
-    config = configOf();
+    config =
+      configOf?.() ??
+      readConfigAtRef({
+        repoDir: checkedCwd(run.worktree),
+        ref: run.base.commit,
+        projectDir: run.projectDir,
+      });
   } catch {
     return [];
   }
-  const entries = status.out.split("\0").filter((entry) => entry !== "");
   const onlyEvidence = entries.every(
     (entry) => entry.startsWith("?? ") && isEvidencePath(config, run.projectDir, entry.slice(3)),
   );
@@ -185,12 +196,15 @@ function leftoverEvidence(
     staysInside(run.worktree, dirname(join(run.worktree, run.projectDir, path)));
   if (!config.e2e.evidence.every(inside)) return [];
   // 末尾の / を外し、置き場所がリンクならリンクだけを外す
-  return config.e2e.evidence.map((path) => resolve(run.worktree, run.projectDir, path));
+  return [
+    ...scratchPaths,
+    ...config.e2e.evidence.map((path) => resolve(run.worktree, run.projectDir, path)),
+  ];
 }
 
 /**
  * 終わった実行の worktree に、コミットしていない変更がないかを確かめる。あれば WorktreeRemovalError を投げる。証拠の置き場所の
- * 出力だけなら、その置き場所を返す。configOf は、置き場所を決める設定（省略時はベースのコミットのもの）
+ * 出力とミューテーションテストの作業用の場所だけなら、その置き場所を返す。configOf は、置き場所を決める設定（省略時はベースのコミットのもの）
  */
 export function assertUnchanged(
   repoDir: string,
@@ -205,9 +219,9 @@ export function assertUnchanged(
       next: "force",
     });
   }
-  const evidence = record === null ? [] : leftoverEvidence(record, configOf);
-  assertRemovable(repoDir, worktree, { force: false, ignoreChanges: evidence.length > 0 });
-  return evidence;
+  const leftovers = removableLeftovers(worktree, record, configOf);
+  assertRemovable(repoDir, worktree, { force: false, ignoreChanges: leftovers.length > 0 });
+  return leftovers;
 }
 
 /** 片付ける worktree とブランチ。record は、証拠の置き場所を決めるのに使う実行記録 */
@@ -240,7 +254,7 @@ async function cleanTarget(
     const label = present
       ? `worktree ${run.worktree}`
       : `worktree の登録 ${run.worktree}（ディレクトリはもうない）`;
-    /** 消してよいかを確かめ、先に消す証拠の置き場所を返す。何も変えない */
+    /** 消してよいかを確かめ、先に消す置き場所（証拠など）を返す。何も変えない */
     const check = (): string[] => {
       const here = canonical(repoDir);
       const root = canonical(run.worktree);
@@ -251,12 +265,12 @@ async function cleanTarget(
       }
       // 登録・ロック・.git の確かめは、--force でも同じ。worktree の中で git を動かさない
       assertRemovable(repoDir, run.worktree, { force: true });
-      let evidence: string[] = [];
+      let leftovers: string[] = [];
       if (present && !options.force && !isEmptyDir(run.worktree)) {
         // --force は中を見ない
-        evidence = assertUnchanged(repoDir, run.worktree, run.record);
+        leftovers = assertUnchanged(repoDir, run.worktree, run.record);
       } else assertRemovable(repoDir, run.worktree, { force: options.force });
-      return evidence;
+      return leftovers;
     };
     try {
       check();
@@ -273,7 +287,7 @@ async function cleanTarget(
         const text = formatSweep(sweep, "実行");
         if (text !== null) processes.push(...text.split("\n"));
         // 止めるまでの間に、プロセスが何か書いたかもしれない
-        for (const path of check()) rmSync(path, { recursive: true, force: true });
+        for (const path of check()) removeTree(path);
         removeWorktree(repoDir, run.worktree, { force: options.force, keepForRetry: true });
       }
       removed.push(label);
