@@ -311,10 +311,24 @@ test("形の崩れ：claude の出力が JSON でなければ不合格", async (
 test("合格の後の指摘：claude が応答を残して失敗しても、その中身は PR の節に出さず、手元の理由にだけ 1 行で残す（#487）", async () => {
   const { repo, base, head, gate, runDir } = await sharedGate();
   const answer = "許可なしで開ける\n\n## 差し込んだ見出し";
+  const again = join(runDir, "gate-1-baseline");
+  const file = join(again, "gate.json");
+  mkdirSync(again);
+  writeFileSync(file, "{}");
   const failures: readonly (readonly [string, FakeRun])[] = [
     ["crashed", { rawStdout: answer, exitCode: 1 }],
     ["error", { result: answer, isError: true }],
+    // 現在の動作を記録し直した後の、検証ゲートの記録が変わった
+    [
+      "worktree_modified",
+      {
+        commands: [
+          [process.execPath, "-e", `require("node:fs").appendFileSync(process.argv[1], "x")`, file],
+        ],
+      },
+    ],
   ];
+  const launched: string[] = [];
   for (const [kind, resume] of failures) {
     const script = join(runDir, `${kind}.json`);
     writeFileSync(script, JSON.stringify({ runs: [], resume }));
@@ -334,12 +348,22 @@ test("合格の後の指摘：claude が応答を残して失敗しても、そ�
       firstCostUsd: null,
       attempt: 1,
       dir: kind,
+      moreGateDirs: [again],
+      onLaunch: () => launched.push(kind),
     });
     assert.equal(record.kind, kind, record.reason ?? "");
+    if (kind === "worktree_modified") {
+      assert.match(record.reason ?? "", /検証ゲートの記録: gate-1-baseline\/gate\.json/);
+      continue;
+    }
     assert.match(record.reason ?? "", /差し込んだ見出し/);
     assert.doesNotMatch(record.reason ?? "", /\n/);
     assert.doesNotMatch(formatFindingsSection(record), /許可なし|差し込んだ/);
   }
+  assert.deepEqual(
+    launched,
+    failures.map(([kind]) => kind),
+  );
 });
 
 test("書き換え：評価役がファイルを変えたら、合格の判定でも不合格", async () => {
@@ -444,7 +468,7 @@ test("書き換え：コミットや検証ゲートの記録の書き換えも�
   });
   assert.equal(result.status, "worktree_modified");
   assert.match(result.problems.join("\n"), /HEAD が .* に変わりました/);
-  assert.match(result.problems.join("\n"), /検証ゲートの記録: gate.json/);
+  assert.match(result.problems.join("\n"), /検証ゲートの記録: [^/]+\/gate\.json/);
 });
 
 test("使い方の誤り：①② に不合格の結果や、空でない出力先は受け付けない", async () => {

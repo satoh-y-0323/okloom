@@ -11,7 +11,12 @@
  * - 聞くのは `okloom run`・`okloom retry` と `okloom security --fix`（PR と端末には件数だけ）。採点・PoC・骨組み・最初の E2E では聞かない
  */
 import { type BudgetStatus, exceededBy } from "./budget.ts";
-import { type ContinuedEvaluation, continueEvaluation, type EvaluateOptions } from "./evaluator.ts";
+import {
+  type ContinuedEvaluation,
+  continueEvaluation,
+  type EvaluateOptions,
+  type RestoredFiles,
+} from "./evaluator.ts";
 import { createTextCleaner, inert } from "./outgoing.ts";
 import { codePath } from "./rewrites.ts";
 
@@ -53,7 +58,7 @@ export type ReviewFindingsRecord = {
   /** 起動の記録とトレースの置き場所（実行記録の置き場所から）。起動しなければ null */
   readonly dir: string | null;
   readonly durationMs: number;
-  /** 続きの分だけの費用（USD）。claude が返さなければ null */
+  /** 続きの分だけの費用（USD）。claude が返さなければ null。dir があって null なら、費用は分からない */
   readonly costUsd: number | null;
   /** 影響の重い順 */
   readonly findings: readonly ReviewFinding[];
@@ -207,6 +212,9 @@ export async function askFindings(
     readonly dir: string;
     /** worktree にあるはずのコミット。判定したコミットか、その上に現在の動作の記録を足したもの */
     readonly worktreeCommit: string;
+    /** 現在の動作を記録し直したときの、検証ゲートの記録の置き場所 */
+    readonly moreGateDirs: readonly string[];
+    readonly onLaunch: () => void;
   },
 ): Promise<{
   readonly record: ReviewFindingsRecord;
@@ -236,6 +244,50 @@ export async function askFindings(
   };
 }
 
+export type AskedFindings = {
+  readonly record: ReviewFindingsRecord;
+  /** 起動しなければ null */
+  readonly continued: ContinuedEvaluation | null;
+};
+
+/**
+ * 指摘を聞く。聞く準備や記録の失敗は「聞けなかった」とし、合格のまま進む。先に進んではいけない例外（isSafetyError）は投げる。
+ * ask は、claude を起動する直前に launching を呼ぶ。restored は、聞く間に書き換わって戻したファイル
+ */
+export async function askKeepingPass(options: {
+  readonly attempt: number;
+  readonly ask: (launching: (dir: string) => void) => Promise<AskedFindings>;
+  /** worktree を判定したコミットの中身に戻し、戻したファイルを返す */
+  readonly returnToJudged: () => Promise<readonly string[]>;
+  readonly isSafetyError: (error: unknown) => boolean;
+  readonly clean: (text: string) => string;
+}): Promise<AskedFindings & { readonly restored: RestoredFiles | null }> {
+  await options.returnToJudged();
+  let launched: { readonly dir: string; readonly atMs: number } | null = null;
+  try {
+    const asked = await options.ask((dir) => {
+      launched = { dir, atMs: Date.now() };
+    });
+    return { ...asked, restored: asked.continued?.restored ?? null };
+  } catch (error) {
+    if (options.isSafetyError(error)) throw error;
+    // claude を動かした後に失敗したかもしれないので、書き換えがあれば人に回す
+    const differed = await options.returnToJudged();
+    const reason = options.clean(error instanceof Error ? error.message : String(error));
+    const ran = launched as { readonly dir: string; readonly atMs: number } | null;
+    return {
+      record: unavailable(
+        options.attempt,
+        "exception",
+        reason,
+        ran === null ? {} : { dir: ran.dir, durationMs: Date.now() - ran.atMs },
+      ),
+      continued: null,
+      restored: differed.length === 0 ? null : { overlapping: [], differed, others: [] },
+    };
+  }
+}
+
 /** 続きの分だけの費用。claude が返す合計は最初の起動の分を含む。含まない版なら、最初より小さくなるので、そのまま使う */
 export function continuedCostUsd(total: number | null, first: number | null): number | null {
   if (total === null) return null;
@@ -257,15 +309,20 @@ const LOCAL_NOTE = "手元の `run.json` の `reviewFindings` にあります";
 const cut = (text: string, max: number): string =>
   text.length > max ? `${text.slice(0, max).replace(/[\ud800-\udbff]$/, "")}…` : text;
 
+/** 幅のない空白。GitHub は `\#9` も `\$x\$` もリンクと数式にするので、`\` で止まらないものはこれで離す（2027-01-01 に変換の API で確認） */
+const BREAK = "\u200b";
+
 /**
- * 指摘の文を、Markdown と HTML の書き方が働かない文字にする。`\` を挟むと、メンションや Issue を閉じる語を見分けにくくなるので、
- * それらは先に直す
+ * 指摘の文を、Markdown と HTML の書き方・Issue やコミットへのリンク・数式が働かない文字にする。`\` を挟むと、メンションや Issue を
+ * 閉じる語を見分けにくくなるので、それらは先に直す
  */
 const plain = (text: string): string =>
   inert(cut(text, SHOWN_TEXT_CHARS).replaceAll("`", "'"))
     .replace(/[\\*_[\]<>~|&]/g, "\\$&")
     .replace(/:(?=\/\/)/g, "\\:")
-    .replace(/\bwww\./gi, (found) => `${found.slice(0, -1)}\\.`);
+    .replace(/\bwww\./gi, (found) => `${found.slice(0, -1)}\\.`)
+    .replace(/[#@](?=\w)|!(?=\d)|\bGH-(?=\d)|\/(?:issues|pull|discussions)\/(?=\d)/gi, `$&${BREAK}`)
+    .replaceAll("$", `${BREAK}$$${BREAK}`);
 
 /** 並びを上限まで出し、残りは数を書く */
 function shownItems(
@@ -283,7 +340,10 @@ const place = (code: string): string => codePath(cut(code, SHOWN_CODE_CHARS));
 export function formatFindingsSection(record: ReviewFindingsRecord): string {
   const head = ["### 合格の後の指摘（合否には使っていません）", ""];
   if (record.status === "unavailable") {
-    const why = UNAVAILABLE_TEXTS[record.kind ?? ""] ?? "理由は手元の `run.json` にあります";
+    const kind = record.kind ?? "";
+    const why = Object.hasOwn(UNAVAILABLE_TEXTS, kind)
+      ? UNAVAILABLE_TEXTS[kind]
+      : "理由は手元の `run.json` にあります";
     return [...head, `聞けませんでした（${why}）。検証の合格には関わりません。`].join("\n");
   }
   const open = record.findings.filter((f) => f.impact !== "guard");

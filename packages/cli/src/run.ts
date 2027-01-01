@@ -97,15 +97,12 @@ import {
 } from "./config.ts";
 import { sendRowsAfterRun } from "./dashboard-send.ts";
 import {
-  type ContinuedEvaluation,
   EVALUATOR_TRACE_FILE,
   type EvaluateOptions,
   type EvaluationResult,
   evaluate,
   evaluatorEnv,
   formatEvaluationFeedback,
-  mergeRestored,
-  type RestoredFiles,
   restoredToReview,
   unlinkedTests,
 } from "./evaluator.ts";
@@ -288,11 +285,12 @@ import {
   pullRequestTitle,
 } from "./report.ts";
 import {
+  type AskedFindings,
   askFindings,
+  askKeepingPass,
   enoughLeft,
   FINDINGS_TIMEOUT_MS,
   findingsOutput,
-  type ReviewFindingsRecord,
   unavailable,
 } from "./review-findings.ts";
 import {
@@ -3170,11 +3168,9 @@ async function runAttempts(
     const askInSession = async (
       input: EvaluateOptions,
       first: EvaluationResult,
-      worktreeCommit: string,
-    ): Promise<{
-      readonly record: ReviewFindingsRecord;
-      readonly continued: ContinuedEvaluation | null;
-    }> => {
+      at: { readonly worktreeCommit: string; readonly moreGateDirs: readonly string[] },
+      launching: (dir: string) => void,
+    ): Promise<AskedFindings> => {
       const skip = (kind: string, reason: string) => ({
         record: unavailable(attempt, kind, reason),
         continued: null,
@@ -3206,38 +3202,11 @@ async function runAttempts(
         firstCostUsd: first.costUsd,
         attempt,
         dir,
-        worktreeCommit,
+        ...at,
+        onLaunch: () => launching(dir),
       });
       budget.add(asked.record.costUsd);
       return asked;
-    };
-    /**
-     * 指摘を聞く。聞く準備や記録の失敗は「聞けなかった」とし、合格のまま進む。worktree・git・claude の場所の安全に関わる例外は投げる。
-     * restored は、聞く間に書き換わって戻したファイル
-     */
-    const askAfterPass = async (
-      input: EvaluateOptions,
-      first: EvaluationResult,
-      worktreeCommit: string,
-    ): Promise<
-      Awaited<ReturnType<typeof askInSession>> & { readonly restored: RestoredFiles | null }
-    > => {
-      const setupChanges = setupChangesOf(setupState);
-      await returnToJudged(worktree, worktreeCommit, setupChanges);
-      try {
-        const asked = await askInSession(input, first, worktreeCommit);
-        return { ...asked, restored: asked.continued?.restored ?? null };
-      } catch (error) {
-        if (isWorktreeSafetyError(error)) throw error;
-        // claude を動かした後に失敗したかもしれないので、書き換えがあれば人に回す
-        const differed = await returnToJudged(worktree, worktreeCommit, setupChanges);
-        const reason = createTextCleaner({ cwd: worktree, env })(messageOf(error));
-        return {
-          record: unavailable(attempt, "exception", reason),
-          continued: null,
-          restored: differed.length === 0 ? null : { overlapping: [], differed, others: [] },
-        };
-      }
     };
     const stopBeforeGate = stopIfSignaled(
       "gate",
@@ -3987,11 +3956,26 @@ async function runAttempts(
         ) {
           const stopBeforeFindings = stopIfSignaled("review_findings");
           if (stopBeforeFindings !== undefined) return stopBeforeFindings;
+          const input = evaluatorInput;
+          const first = evaluation;
+          const at = {
+            worktreeCommit: passedCommit,
+            moreGateDirs: finalGate.outDir === gate.outDir ? [] : [finalGate.outDir],
+          };
           const {
             record: asked,
             continued,
             restored,
-          } = await askAfterPass(evaluatorInput, evaluation, passedCommit);
+          } = await askKeepingPass({
+            attempt,
+            ask: (launching) => askInSession(input, first, at, launching),
+            returnToJudged: () =>
+              returnToJudged(worktree, passedCommit, setupChangesOf(setupState)),
+            isSafetyError: isWorktreeSafetyError,
+            clean: createTextCleaner({ cwd: worktree, env }),
+          });
+          // 起動した後に例外で終わった。費用は分からない
+          if (continued === null && asked.dir !== null) budget.add(null);
           log.update({ reviewFindings: asked });
           output.stdout(findingsOutput(asked, context.reviewFindings === "local"));
           if (continued !== null) {
@@ -4013,14 +3997,8 @@ async function runAttempts(
             }
           }
           if (restored !== null) {
-            // 動かし直したテストの書き換えは、最初の判定の間のものと同じに扱う（files_rewritten）
-            evaluation = {
-              ...evaluation,
-              restored: mergeRestored(
-                evaluation.restored ?? { overlapping: [], differed: [], others: [] },
-                restored,
-              ),
-            };
+            // 最初の判定の間のものと同じに、承認判定の files_rewritten で扱う
+            evaluation = { ...evaluation, restoredAfterPass: restored };
           }
         }
         // PR の本文に載せる前に、遅れて届く記録を待つ

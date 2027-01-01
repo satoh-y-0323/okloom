@@ -51,7 +51,7 @@ test("E2E が変更に含まれないファイルを書き換えたら、ベー�
     "E2E: app/gen2.txt（ベースのコミットの E2E では変わらないファイル）",
     // 評価役の後の中身が、検証ゲートの記録と違う（#469）。gen2.txt は、合格の後の指摘を聞く間（#487）
     "評価役: app/gen.txt（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）",
-    "評価役: app/gen2.txt（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）",
+    "評価役: app/gen2.txt（合格の後の指摘を聞く間に、検証ゲートのときと違う中身に書き換わったファイル）",
   ]);
   const { baseRewrites } = runOf(f, 1);
   assert.deepEqual([baseRewrites?.e2e?.paths, baseRewrites?.e2e?.reason], [[], null]);

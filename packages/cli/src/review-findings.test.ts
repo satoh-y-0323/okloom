@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Budget } from "./budget.ts";
 import {
+  askKeepingPass,
   continuedCostUsd,
   enoughLeft,
   FINDINGS_SHOWN,
@@ -106,6 +107,10 @@ test("聞けなかったときの PR の文は、種類ごとに決めた文だ�
   assert.match(formatFindingsSection(record), /聞けませんでした（claude が異常終了しました）/);
   assert.match(findingsOutput(record, false), /守りの中身/);
   assert.match(findingsOutput(record, true), /合格のまま進みます/);
+  assert.match(
+    formatFindingsSection({ ...record, kind: "constructor" }),
+    /聞けませんでした（理由は手元の/,
+  );
   // 知らない種類（新しい版の記録）でも、理由も種類も書かない
   const unknown = { ...record, kind: secret };
   for (const text of [
@@ -123,7 +128,10 @@ test("PR の節では、指摘の文の HTML・画像・リンク・強調を文
     asked(
       finding({
         what: "<details><img src=x> ![a](https://example.invalid/a) **強い** `対にならない @someone",
-        steps: ["a_b_c | www.example.invalid", "fixes #3"],
+        steps: [
+          "a_b_c | www.example.invalid",
+          "fixes #3、o/r#4、GH-5、$x$、https://example.invalid/issues/6",
+        ],
         code: ["src/`a`_b_*.ts:1", "<b>"],
         chosen: "docs/a_b.md:2",
       }),
@@ -137,8 +145,44 @@ test("PR の節では、指摘の文の HTML・画像・リンク・強調を文
   );
   assert.doesNotMatch(section, /@someone/);
   assert.match(line("起こし方"), /a\\_b\\_c \\\| www\\\.example/);
+  // GitHub は \ で逃がした # と $ もリンクと数式にするので、幅のない空白で離す
+  assert.match(
+    line("起こし方"),
+    /#\u200b3、o\/r#\u200b4、GH-\u200b5、\u200b\$\u200bx\u200b\$\u200b、https\\:\/\/example\.invalid\/issues\/\u200b6$/,
+  );
   assert.match(line("コードの場所"), /：``src\/`a`_b_\*\.ts:1``、`<b>`$/);
   assert.match(line("選んだ動き"), /：`docs\/a_b\.md:2`$/);
+});
+
+test("聞く間の例外は、合格のまま「聞けなかった」にして、書き換えを戻す。先に進んではいけない例外は投げ直す", async () => {
+  class Unsafe extends Error {}
+  const run = async (error: Error, launch: boolean) => {
+    let returned = 0;
+    const result = await askKeepingPass({
+      attempt: 2,
+      ask: async (launching) => {
+        if (launch) launching("findings-2");
+        throw error;
+      },
+      // 聞く前は違いがなく、例外の後に書き換えが見つかる
+      returnToJudged: async () => (++returned === 2 && launch ? ["src/a.txt"] : []),
+      isSafetyError: (e) => e instanceof Unsafe,
+      clean: (text) => text.replaceAll("秘密", "***"),
+    });
+    return { ...result, returned };
+  };
+  const before = await run(new Error("秘密を\n書けない"), false);
+  assert.deepEqual(
+    [before.record.kind, before.record.reason, before.record.dir, before.restored],
+    ["exception", "***を 書けない", null, null],
+  );
+  // claude を動かした後：置き場所を残し、費用は分からないまま。戻した書き換えは人に回す側に入れる
+  const after = await run(new Error("書けない"), true);
+  assert.deepEqual([after.record.dir, after.record.costUsd], ["findings-2", null]);
+  assert.deepEqual(after.restored, { overlapping: [], differed: ["src/a.txt"], others: [] });
+  assert.equal(after.returned, 2);
+  const unsafe = new Unsafe("設定が変わった");
+  await assert.rejects(run(unsafe, true), (error) => error === unsafe);
 });
 
 test("続きの費用は、合計から最初の分を引く。残りが最初の分より少なければ起動しない", () => {

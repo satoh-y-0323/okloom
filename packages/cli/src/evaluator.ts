@@ -30,7 +30,7 @@
  */
 
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, type ClaudeRun, runClaude } from "./claude.ts";
 import { contentMarkOf, judgedPatch, returnToJudged } from "./commit-view.ts";
@@ -350,23 +350,20 @@ export type RestoredFiles = {
   readonly others: readonly string[];
 };
 
-/** 最初の判定と、合格の後の指摘を聞く間に戻したファイルを合わせる（#487）。どちらかで違う中身だったものは differed に入れる */
-export function mergeRestored(a: RestoredFiles, b: RestoredFiles): RestoredFiles {
-  const both = (key: keyof RestoredFiles): string[] => [...new Set([...a[key], ...b[key]])].sort();
-  const differed = both("differed");
-  return {
-    overlapping: both("overlapping"),
-    differed,
-    others: both("others").filter((path) => !differed.includes(path)),
-  };
-}
-
 /** 承認判定で人に回す、評価役の後に戻したファイル（1 行ずつ）。差分に含まれるものは、検証ゲートの記録から人に回る */
 export function restoredToReview(evaluation: EvaluationResult | null): string[] {
-  return (evaluation?.restored?.differed ?? []).map(
-    (path) =>
-      `評価役: ${visiblePath(path)}（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）`,
-  );
+  const during = evaluation?.restored?.differed ?? [];
+  const after = (evaluation?.restoredAfterPass?.differed ?? []).filter((p) => !during.includes(p));
+  return [
+    ...during.map(
+      (path) =>
+        `評価役: ${visiblePath(path)}（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）`,
+    ),
+    ...after.map(
+      (path) =>
+        `評価役: ${visiblePath(path)}（合格の後の指摘を聞く間に、検証ゲートのときと違う中身に書き換わったファイル）`,
+    ),
+  ];
 }
 
 export type EvaluationResult = {
@@ -383,6 +380,8 @@ export type EvaluationResult = {
   readonly problems: readonly string[];
   /** 評価役が動かし直したテストが書き換え、判定するコミットの中身に戻したファイル（#469）。なければ省略 */
   readonly restored?: RestoredFiles;
+  /** 合格の後の指摘を聞く間に書き換わって、戻したファイル（#487）。判定の後なので、判定には関わらない */
+  readonly restoredAfterPass?: RestoredFiles;
   /**
    * 紐づかないテストを不合格に数えたか（modes.testQuality が enforce で testQuality.links が true。#347 の 4 つ目）。
    * この項目を足す前の記録にはない
@@ -1343,7 +1342,11 @@ function listTree(root: string, dir = root, out = new Map<string, string>()): Ma
   return out;
 }
 
-function snapshot(worktreeDir: string, gateOutDir: string, headCommit: string): Snapshot {
+function snapshot(
+  worktreeDir: string,
+  gateOutDirs: readonly string[],
+  headCommit: string,
+): Snapshot {
   return {
     head: git(["rev-parse", "HEAD"], worktreeDir).trim(),
     status: [
@@ -1354,7 +1357,11 @@ function snapshot(worktreeDir: string, gateOutDir: string, headCommit: string): 
         ...worktreeContentStatus(worktreeDir, headCommit),
       ]),
     ],
-    gateFiles: listTree(gateOutDir),
+    gateFiles: new Map(
+      gateOutDirs.flatMap((dir) =>
+        [...listTree(dir)].map(([path, stat]) => [`${basename(dir)}/${path}`, stat] as const),
+      ),
+    ),
   };
 }
 
@@ -1503,6 +1510,10 @@ async function launchEvaluator(
     readonly resume?: string;
     /** worktree にあるはずのコミット。省けば判定するコミット */
     readonly worktreeCommit?: string;
+    /** 前後で変わっていないかを一緒に確かめる、ほかの検証ゲートの記録の置き場所 */
+    readonly moreGateDirs?: readonly string[];
+    /** claude を起動する直前に呼ぶ */
+    readonly onLaunch?: () => void;
   },
 ): Promise<{
   readonly run: ClaudeRun;
@@ -1517,12 +1528,20 @@ async function launchEvaluator(
   const fromSetup = options.gate.rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
   await returnToJudged(worktreeDir, worktreeCommit, fromSetup);
   const look = (): Snapshot =>
-    withoutEvidence(snapshot(worktreeDir, gateOutDir, worktreeCommit), options.gate);
+    withoutEvidence(
+      snapshot(
+        worktreeDir,
+        [gateOutDir, ...(launch.moreGateDirs ?? []).map((dir) => resolve(dir))],
+        worktreeCommit,
+      ),
+      options.gate,
+    );
   const before = look();
   const prompt = launch.prompt();
 
   // 検証のコマンドの後にも、利用者の clone の参照が想定のとおりかを確かめる（#446）
   assertRefsExpected(worktreeDir, worktreeCommit);
+  launch.onLaunch?.();
   const run = await runClaude({
     cwd: resolve(worktreeDir, options.projectDir),
     prompt,
@@ -1599,6 +1618,8 @@ export async function continueEvaluation(
     readonly sessionId: string;
     readonly prompt: string;
     readonly worktreeCommit: string;
+    readonly moreGateDirs?: readonly string[];
+    readonly onLaunch?: () => void;
   },
 ): Promise<ContinuedEvaluation> {
   prepareOutDir(resolve(options.outDir), resolve(options.worktreeDir));
@@ -1606,6 +1627,8 @@ export async function continueEvaluation(
     prompt: () => options.prompt,
     resume: options.sessionId,
     worktreeCommit: options.worktreeCommit,
+    ...(options.moreGateDirs === undefined ? {} : { moreGateDirs: options.moreGateDirs }),
+    ...(options.onLaunch === undefined ? {} : { onLaunch: options.onLaunch }),
   });
   const answer = run.output?.structuredOutput;
   return {
@@ -1805,10 +1828,10 @@ export function describeTestLink(link: TestLink): string {
 /** 判定を、PR の本文に載せる Markdown にする */
 export function formatEvaluationReport(result: EvaluationResult): string {
   const lines = [`### 評価役：${STATUS_LABELS[result.status]}`, ""];
-  const { restored } = result;
+  const { restored, restoredAfterPass } = result;
+  const names = (paths: readonly string[]): string =>
+    `${paths.slice(0, REWRITES_SHOWN).map(codePath).join("、")}${paths.length > REWRITES_SHOWN ? ` ほか ${paths.length - REWRITES_SHOWN} 件` : ""}`;
   if (restored !== undefined) {
-    const names = (paths: readonly string[]): string =>
-      `${paths.slice(0, REWRITES_SHOWN).map(codePath).join("、")}${paths.length > REWRITES_SHOWN ? ` ほか ${paths.length - REWRITES_SHOWN} 件` : ""}`;
     lines.push(
       "評価役が動かし直したテストが次のファイルを書き換えたので、コミットの中身に戻しました。",
       "",
@@ -1823,6 +1846,13 @@ export function formatEvaluationReport(result: EvaluationResult): string {
             `- 検証ゲートのときと違う中身になったファイル: ${names(restored.differed)}（評価役は、書き換わった後の中身を読んで判定したかもしれません）`,
           ]),
       ...(restored.others.length === 0 ? [] : [`- ほかのファイル: ${names(restored.others)}`]),
+      "",
+    );
+  }
+  if (restoredAfterPass !== undefined) {
+    const { overlapping, differed, others } = restoredAfterPass;
+    lines.push(
+      `合格の後の指摘を聞く間に次のファイルが書き換わったので、コミットの中身に戻しました。判定の後なので、判定には関わりません: ${names([...new Set([...overlapping, ...differed, ...others])])}`,
       "",
     );
   }
