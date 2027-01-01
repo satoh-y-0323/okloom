@@ -241,7 +241,10 @@
       "packages/cli/src/liveness.ts",
       "packages/cli/src/forge-writes.ts",
       "packages/cli/src/windows-powershell.ts",
-      "packages/cli/src/evidence-files.ts"
+      "packages/cli/src/evidence-files.ts",
+      "packages/cli/src/review-findings.ts",
+      "packages/cli/src/mutation-scratch.ts",
+      "packages/cli/packs/tools/"
     ]
   },
   "incident": {

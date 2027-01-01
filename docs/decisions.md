@@ -3924,6 +3924,18 @@ Okloom 自身の `protectedPaths` に足すことは、2026-12-31、satoh-y-0323
 - 評価役の合否を変えずに見つける力を足すには、判定の後に聞く形だけが残った
 - この先：PR で見せた指摘を人がどれだけ直したかを見てから、続けるか・既定を変えるかを決める
 
+## 2027-01-01（0.4.5 Okloom 自身の守る一覧）
+
+`packages/cli/src/` の `review-findings.ts`・`mutation-scratch.ts` と `packages/cli/packs/tools/` を、`.okloom/config.json` の「変えたら人に回す」一覧（`approval.escalatePaths`）に足した。satoh-y-0323 が選んだ。
+
+| 足したもの | 理由 |
+|---|---|
+| `review-findings.ts` | 合格の後の指摘のうち、守りが破れるという指摘を件数だけにして PR に出す所（#487） |
+| `mutation-scratch.ts` | worktree の直下に作業用の場所を作り、消す所（#486） |
+| `packs/tools/` | 利用者の手元で動かす道具の、依存の版を決める lock ファイル（#486） |
+
+機能を足すときに直すことがあるので、作業役が変えることは止めず、人が見る。
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）
