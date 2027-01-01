@@ -1230,6 +1230,15 @@ export function etimeSeconds(text: string): number | null {
   return ((days ?? 0) * 24 + (hours ?? 0)) * 3600 + (minutes ?? 0) * 60 + (seconds ?? 0);
 }
 
+/** 動いている子を、親子でたどれる子孫ごと止める（Windows） */
+function killTree(child: ChildProcess): void {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+    windowsHide: true,
+    timeout: PROBE_TIMEOUT_MS,
+  });
+}
+
 /** pids のうち、startedAt（ミリ秒）より前から動いているものと、開始時刻を読めないものを除く */
 export function startedSince(pids: readonly number[], startedAt: number): number[] {
   if (pids.length === 0) return [];
@@ -1300,8 +1309,8 @@ type ShellOptions = { readonly cwd: string; readonly env: NodeJS.ProcessEnv };
 export type CommandGuard = {
   /** コマンドをシェルで起動する。started は呼ばなくてよい */
   readonly spawnShell: (command: string, options: ShellOptions) => ChildProcess;
-  /** シェルを通さずに起動した直後に、起動したプロセスの PID を渡す */
-  readonly started: (pid: number | undefined) => void;
+  /** シェルを通さずに起動した直後に、起動したプロセスを渡す */
+  readonly started: (child: ChildProcess) => void;
   readonly bounds: Pick<Bounds, "killAll" | "stopRest" | "confirmEnd" | "gate">;
   /** 見張り役のプロセス（Windows でジョブを使うときだけ） */
   readonly keeperPid: number | undefined;
@@ -1372,6 +1381,13 @@ export async function guardCommand(cwd: string, tie?: CommandTie): Promise<Comma
   let assigned: Promise<string | null> = Promise.resolve("起動していません");
   let open: () => void = () => {};
   let gated = false;
+  /** 動き始めた後にジョブに入れたもの。入れる前に起動された子孫は、ジョブの外にいる */
+  let late: ChildProcess | null = null;
+  const assignLate = (child: ChildProcess): void => {
+    if (job === null || child.pid === undefined) return;
+    late = child;
+    assigned = job.assign(child.pid);
+  };
   const startedAt = Date.now();
   const shell = process.env.comspec ?? "";
   return {
@@ -1383,7 +1399,7 @@ export async function guardCommand(cwd: string, tie?: CommandTie): Promise<Comma
         command.length > GATED_COMMAND_MAX
       ) {
         const child = spawnShell(command, options);
-        if (job !== null && child.pid !== undefined) assigned = job.assign(child.pid);
+        assignLate(child);
         return child;
       }
       const env = { ...options.env, [GATED_COMMAND_ENV]: command };
@@ -1394,14 +1410,17 @@ export async function guardCommand(cwd: string, tie?: CommandTie): Promise<Comma
       open = () => void child.stdin?.end("\r\n");
       return child;
     },
-    started: (pid) => {
-      if (job !== null && pid !== undefined) assigned = job.assign(pid);
-    },
+    started: assignLate,
     bounds: {
       ...(job === null
         ? {}
         : {
-            killAll: async () => (await assigned) === null && (await job.kill()),
+            killAll: async () => {
+              if ((await assigned) !== null) return false;
+              // ジョブを先に止めると親がいなくなり、ジョブの外の子孫を親子でたどれなくなる
+              if (late !== null) killTree(late);
+              return job.kill();
+            },
             // ジョブに入っていないコマンドは、見張り役が落ちても止められない
             confirmEnd: async () => (await assigned) !== null || (await job.alive()),
             // 入れられなくても、コマンドは動かす（止めるときは taskkill /T を使う）

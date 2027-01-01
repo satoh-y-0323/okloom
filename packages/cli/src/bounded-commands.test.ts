@@ -14,6 +14,7 @@ import {
   etimeSeconds,
   GATED_COMMAND_MAX,
   guardCommand,
+  spawnShell,
   startedSince,
   waitForExit,
 } from "./leftover-processes.ts";
@@ -320,7 +321,7 @@ function shellsFrom(root: number): StopTarget[] {
   return found;
 }
 
-test("Windows：時間切れ・量の上限・止める合図のどれでも、外側と内側のシェルが残らない。長いコマンドも同じ", {
+test("Windows：時間切れ・量の上限・止める合図のどれでも、外側と内側のシェルが残らない。長いコマンドと、動き始めた後にジョブに入れたものも同じ", {
   skip: process.platform !== "win32" ? "シェルを重ねるのは Windows だけ" : false,
 }, async () => {
   const cwd = worktree("shells");
@@ -333,11 +334,12 @@ console.log("up");
 setInterval(() => { if (existsSync(${JSON.stringify(release)})) process.stdout.write("x".repeat(5000)); }, 50);
 `,
   );
-  for (const kind of ["timeout", "overflow", "abort", "long"] as const) {
+  for (const kind of ["timeout", "overflow", "abort", "long", "late"] as const) {
     rmSync(release, { force: true });
     const padding = kind === "long" ? ` ${"a".repeat(GATED_COMMAND_MAX)}` : "";
     const guard = await guardCommand(cwd);
-    const child = guard.spawnShell(`node "${script}"${padding}`, { cwd, env: process.env });
+    const spawnIn = kind === "late" ? spawnShell : guard.spawnShell;
+    const child = spawnIn(`node "${script}"${padding}`, { cwd, env: process.env });
     assert.ok(child.pid !== undefined);
     const stopper = new AbortController();
     let up: () => void = () => {};
@@ -352,10 +354,12 @@ setInterval(() => { if (existsSync(${JSON.stringify(release)})) process.stdout.w
       onStdout: () => up(),
     });
     await returns(ready);
+    // 中の node が動いてからジョブに入れるので、node はジョブの外にいる
+    if (kind === "late") guard.started(child);
     const shells = shellsFrom(child.pid);
-    assert.equal(shells.length, kind === "long" ? 1 : 3, kind);
+    assert.equal(shells.length, kind === "long" || kind === "late" ? 1 : 3, kind);
     if (kind === "overflow") writeFileSync(release, "");
-    if (kind === "abort" || kind === "long") stopper.abort();
+    if (kind === "abort" || kind === "long" || kind === "late") stopper.abort();
     const end = await returns(ending);
     guard.release();
     assert.notEqual(end.exitCode, 0, kind);

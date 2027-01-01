@@ -372,7 +372,7 @@ export async function runSourceCommand(
     detached: process.platform !== "win32",
     windowsHide: true,
   });
-  guard.started(child.pid);
+  guard.started(child);
   let errorCode: string | null = null;
   child.on("error", (error: NodeJS.ErrnoException) => {
     errorCode = error.code ?? null;
