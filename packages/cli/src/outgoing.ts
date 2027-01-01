@@ -281,7 +281,7 @@ function inertCode(text: string): string {
 }
 
 /** 文のすべての書き方を直す */
-function inert(text: string): string {
+export function inert(text: string): string {
   return inertCode(text)
     .replace(/(?<![A-Za-z0-9])@(?=[A-Za-z0-9_/])/g, `@${BREAK}`)
     .replace(/<(?=[!?])/g, `<${BREAK}`)

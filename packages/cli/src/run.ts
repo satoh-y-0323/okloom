@@ -104,6 +104,8 @@ import {
   evaluate,
   evaluatorEnv,
   formatEvaluationFeedback,
+  mergeRestored,
+  type RestoredFiles,
   restoredToReview,
   unlinkedTests,
 } from "./evaluator.ts";
@@ -196,7 +198,12 @@ import {
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { describedE2eCommands } from "./mobile-platforms.ts";
 import { openForge, parseRemoteUrl } from "./open-forge.ts";
-import { type UnsafeCommitMessage, unsafeCommitMessages, unsafeReasons } from "./outgoing.ts";
+import {
+  createTextCleaner,
+  type UnsafeCommitMessage,
+  unsafeCommitMessages,
+  unsafeReasons,
+} from "./outgoing.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { buildPackSkillsPlugin, PACK_SKILLS_PLUGIN } from "./pack.ts";
 import {
@@ -1607,6 +1614,15 @@ type IssueRunResult = { readonly exitCode: number; readonly record: RunRecord | 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+/** worktree・git・claude の場所の安全に関わる例外か。先に進まず、人に回す */
+function isWorktreeSafetyError(error: unknown): error is Error {
+  return (
+    error instanceof WorktreeChangedError ||
+    error instanceof GitObjectError ||
+    error instanceof ClaudePlaceError
+  );
+}
+
 /** ランナーが利用者に理由を示して止まる失敗（git・gh・設定）か */
 function isRunnerError(error: unknown): error is Error {
   return (
@@ -2468,11 +2484,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     }
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す。claude が記録を書く場所が
     // 置き換わっていたら、claude を起動せずに人に回す（docs/decisions.md「#441」）
-    if (
-      error instanceof WorktreeChangedError ||
-      error instanceof GitObjectError ||
-      error instanceof ClaudePlaceError
-    ) {
+    if (isWorktreeSafetyError(error)) {
       return context.outlet.handOff(error.message);
     }
     // PR を作った後の失敗は、取り込む前に戻す理由にしない
@@ -3142,11 +3154,7 @@ async function runAttempts(
     const notFinished =
       (gate: AttemptRecord["gate"], evaluator: AttemptRecord["evaluator"] = null) =>
       (error: unknown): never => {
-        if (
-          error instanceof ClaudePlaceError ||
-          error instanceof WorktreeChangedError ||
-          error instanceof GitObjectError
-        ) {
+        if (isWorktreeSafetyError(error)) {
           blocked(gate, evaluator, error.message)();
         }
         throw error;
@@ -3159,9 +3167,10 @@ async function runAttempts(
       own: readonly string[] = [],
     ): Promise<void> => settle(stage, own).catch(notFinished(gate, evaluator));
     /** 合格した評価役の会話の続きで、指摘を聞く（review-findings.ts）。起動しなければ continued は null */
-    const askAfterPass = async (
+    const askInSession = async (
       input: EvaluateOptions,
       first: EvaluationResult,
+      worktreeCommit: string,
     ): Promise<{
       readonly record: ReviewFindingsRecord;
       readonly continued: ContinuedEvaluation | null;
@@ -3191,14 +3200,44 @@ async function runAttempts(
         sandbox: wrapper,
         loginRefreshed: login !== null && login.record.status !== "skipped",
         outDir: join(runDir, dir),
+        // --max-budget-usd が見るのは続きの分だけ（費用の合計とは違う）なので、残りをそのまま渡す
         ...launchLimits(budget.status(), FINDINGS_TIMEOUT_MS),
         sessionId: first.sessionId,
         firstCostUsd: first.costUsd,
         attempt,
         dir,
+        worktreeCommit,
       });
       budget.add(asked.record.costUsd);
       return asked;
+    };
+    /**
+     * 指摘を聞く。聞く準備や記録の失敗は「聞けなかった」とし、合格のまま進む。worktree・git・claude の場所の安全に関わる例外は投げる。
+     * restored は、聞く間に書き換わって戻したファイル
+     */
+    const askAfterPass = async (
+      input: EvaluateOptions,
+      first: EvaluationResult,
+      worktreeCommit: string,
+    ): Promise<
+      Awaited<ReturnType<typeof askInSession>> & { readonly restored: RestoredFiles | null }
+    > => {
+      const setupChanges = setupChangesOf(setupState);
+      await returnToJudged(worktree, worktreeCommit, setupChanges);
+      try {
+        const asked = await askInSession(input, first, worktreeCommit);
+        return { ...asked, restored: asked.continued?.restored ?? null };
+      } catch (error) {
+        if (isWorktreeSafetyError(error)) throw error;
+        // claude を動かした後に失敗したかもしれないので、書き換えがあれば人に回す
+        const differed = await returnToJudged(worktree, worktreeCommit, setupChanges);
+        const reason = createTextCleaner({ cwd: worktree, env })(messageOf(error));
+        return {
+          record: unavailable(attempt, "exception", reason),
+          continued: null,
+          restored: differed.length === 0 ? null : { overlapping: [], differed, others: [] },
+        };
+      }
     };
     const stopBeforeGate = stopIfSignaled(
       "gate",
@@ -3901,38 +3940,6 @@ async function runAttempts(
         output.stdout(
           `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
         );
-        // 合格の後の指摘（decisions.md「#487」）。合格はもう記録したので、ここから先の結果で合否は変わらない
-        if (
-          context.reviewFindings !== undefined &&
-          config.reviewFindings.enabled &&
-          evaluatorInput !== null &&
-          evaluation?.passed === true
-        ) {
-          const stopBeforeFindings = stopIfSignaled("review_findings");
-          if (stopBeforeFindings !== undefined) return stopBeforeFindings;
-          const { record: asked, continued } = await askAfterPass(evaluatorInput, evaluation);
-          log.update({ reviewFindings: asked });
-          output.stdout(findingsOutput(asked, context.reviewFindings === "local"));
-          if (continued !== null) {
-            saveSandbox();
-            reportSweep(output, attempt, "評価役（合格の後の指摘）", continued.leftoverProcesses);
-            addTrace("evaluator", `${asked.dir}/${EVALUATOR_TRACE_FILE}`, continued.trace, null);
-            const { attempts } = log.record;
-            const last = attempts.at(-1);
-            if (last !== undefined) {
-              // 続きの間の hook の記録も、この試行のものとして監査ログに載せる
-              log.update({
-                attempts: [...attempts.slice(0, -1), { ...last, ...timing(), traces, inspections }],
-              });
-            }
-            if (continued.changes.length > 0) {
-              return handOff(
-                `合格の後の指摘を聞く間に、worktree か検証ゲートの記録が変わり、元に戻せなかったので、PR を作りませんでした（${continued.changes.length} 件。手元の run.json の reviewFindings にあります）。`,
-              );
-            }
-          }
-          if (gate.baselineChanges.length > 0) await settle(null, []);
-        }
         const rewrites = combineRewrites([...gate.rewrites, ...laterRewrites]);
         let finalGate: GateResult = { ...gate, rewrites };
         let baselineUpdate: BaselineUpdate | null = null;
@@ -3969,12 +3976,58 @@ async function runAttempts(
           announce(updated.gate.rewrites);
           baselineUpdate = updated.update;
         }
+        const passedCommit = baselineUpdate?.commit ?? headCommit;
+        // 合格の後の指摘（decisions.md「#487」）。合格はもう記録したので、ここから先の結果で合否は変わらない。使った時間が記録し直しの
+        // 確かめに響かないよう、記録し直した後に聞く
+        if (
+          context.reviewFindings !== undefined &&
+          config.reviewFindings.enabled &&
+          evaluatorInput !== null &&
+          evaluation?.passed === true
+        ) {
+          const stopBeforeFindings = stopIfSignaled("review_findings");
+          if (stopBeforeFindings !== undefined) return stopBeforeFindings;
+          const {
+            record: asked,
+            continued,
+            restored,
+          } = await askAfterPass(evaluatorInput, evaluation, passedCommit);
+          log.update({ reviewFindings: asked });
+          output.stdout(findingsOutput(asked, context.reviewFindings === "local"));
+          if (continued !== null) {
+            saveSandbox();
+            reportSweep(output, attempt, "評価役（合格の後の指摘）", continued.leftoverProcesses);
+            addTrace("evaluator", `${asked.dir}/${EVALUATOR_TRACE_FILE}`, continued.trace, null);
+            const { attempts } = log.record;
+            const last = attempts.at(-1);
+            if (last !== undefined) {
+              // 続きの間の hook の記録も、この試行のものとして監査ログに載せる
+              log.update({
+                attempts: [...attempts.slice(0, -1), { ...last, ...timing(), traces, inspections }],
+              });
+            }
+            if (continued.changes.length > 0) {
+              return handOff(
+                `合格の後の指摘を聞く間に、worktree か検証ゲートの記録が変わり、元に戻せなかったので、PR を作りませんでした（${continued.changes.length} 件。手元の run.json の reviewFindings にあります）。`,
+              );
+            }
+          }
+          if (restored !== null) {
+            // 動かし直したテストの書き換えは、最初の判定の間のものと同じに扱う（files_rewritten）
+            evaluation = {
+              ...evaluation,
+              restored: mergeRestored(
+                evaluation.restored ?? { overlapping: [], differed: [], others: [] },
+                restored,
+              ),
+            };
+          }
+        }
         // PR の本文に載せる前に、遅れて届く記録を待つ
         await sandbox.settle();
         // 承認判定は、ここで書いた記録で決める。最後に書き直す run.json も同じ値にする（docs/decisions.md「#461」）
         sandbox.decideLost();
         saveSandbox();
-        const passedCommit = baselineUpdate?.commit ?? headCommit;
         await returnToJudged(worktree, passedCommit, setupChangesOf(setupState));
         return await context.outlet.passed({
           headCommit: passedCommit,

@@ -20,6 +20,7 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as Evaluator from "./evaluator.ts";
 import type * as Gate from "./gate.ts";
+import type * as ReviewFindings from "./review-findings.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
@@ -38,6 +39,9 @@ const {
   EVALUATION_RESULT_FILE,
   EVALUATOR_RECORD_FILE,
 }: typeof Evaluator = await import(pathToFileURL(join(packageDir, "dist", "evaluator.js")).href);
+const { askFindings, formatFindingsSection }: typeof ReviewFindings = await import(
+  pathToFileURL(join(packageDir, "dist", "review-findings.js")).href
+);
 
 // node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
 const { NODE_TEST_CONTEXT: _, ...env } = process.env;
@@ -302,6 +306,40 @@ test("形の崩れ：claude の出力が JSON でなければ不合格", async (
   assert.equal(result.status, "claude_failed");
   assert.equal(result.claudeFailure, "invalid_output");
   assert.equal(result.passed, false);
+});
+
+test("合格の後の指摘：claude が応答を残して失敗しても、その中身は PR の節に出さず、手元の理由にだけ 1 行で残す（#487）", async () => {
+  const { repo, base, head, gate, runDir } = await sharedGate();
+  const answer = "許可なしで開ける\n\n## 差し込んだ見出し";
+  const failures: readonly (readonly [string, FakeRun])[] = [
+    ["crashed", { rawStdout: answer, exitCode: 1 }],
+    ["error", { result: answer, isError: true }],
+  ];
+  for (const [kind, resume] of failures) {
+    const script = join(runDir, `${kind}.json`);
+    writeFileSync(script, JSON.stringify({ runs: [], resume }));
+    const { record } = await askFindings({
+      sandbox: null,
+      issue,
+      sections,
+      worktreeDir: repo,
+      baseRef: base,
+      headCommit: head,
+      worktreeCommit: head,
+      projectDir: "app",
+      gate,
+      outDir: join(runDir, kind),
+      env: { ...env, OKLOOM_CLAUDE: fakeClaude, OKLOOM_FAKE_CLAUDE_SCRIPT: script },
+      sessionId: "00000000-0000-4000-8000-000000000487",
+      firstCostUsd: null,
+      attempt: 1,
+      dir: kind,
+    });
+    assert.equal(record.kind, kind, record.reason ?? "");
+    assert.match(record.reason ?? "", /差し込んだ見出し/);
+    assert.doesNotMatch(record.reason ?? "", /\n/);
+    assert.doesNotMatch(formatFindingsSection(record), /許可なし|差し込んだ/);
+  }
 });
 
 test("書き換え：評価役がファイルを変えたら、合格の判定でも不合格", async () => {

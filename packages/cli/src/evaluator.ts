@@ -350,6 +350,17 @@ export type RestoredFiles = {
   readonly others: readonly string[];
 };
 
+/** 最初の判定と、合格の後の指摘を聞く間に戻したファイルを合わせる（#487）。どちらかで違う中身だったものは differed に入れる */
+export function mergeRestored(a: RestoredFiles, b: RestoredFiles): RestoredFiles {
+  const both = (key: keyof RestoredFiles): string[] => [...new Set([...a[key], ...b[key]])].sort();
+  const differed = both("differed");
+  return {
+    overlapping: both("overlapping"),
+    differed,
+    others: both("others").filter((path) => !differed.includes(path)),
+  };
+}
+
 /** 承認判定で人に回す、評価役の後に戻したファイル（1 行ずつ）。差分に含まれるものは、検証ゲートの記録から人に回る */
 export function restoredToReview(evaluation: EvaluationResult | null): string[] {
   return (evaluation?.restored?.differed ?? []).map(
@@ -1487,7 +1498,12 @@ function askedOf(options: EvaluateOptions) {
 async function launchEvaluator(
   options: EvaluateOptions,
   asked: ReturnType<typeof askedOf>,
-  launch: { readonly prompt: () => string; readonly resume?: string },
+  launch: {
+    readonly prompt: () => string;
+    readonly resume?: string;
+    /** worktree にあるはずのコミット。省けば判定するコミット */
+    readonly worktreeCommit?: string;
+  },
 ): Promise<{
   readonly run: ClaudeRun;
   readonly changes: readonly string[];
@@ -1497,15 +1513,16 @@ async function launchEvaluator(
   const outDir = resolve(options.outDir);
   const gateOutDir = resolve(options.gate.outDir);
   const { headCommit } = options;
+  const worktreeCommit = launch.worktreeCommit ?? headCommit;
   const fromSetup = options.gate.rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
-  await returnToJudged(worktreeDir, headCommit, fromSetup);
+  await returnToJudged(worktreeDir, worktreeCommit, fromSetup);
   const look = (): Snapshot =>
-    withoutEvidence(snapshot(worktreeDir, gateOutDir, headCommit), options.gate);
+    withoutEvidence(snapshot(worktreeDir, gateOutDir, worktreeCommit), options.gate);
   const before = look();
   const prompt = launch.prompt();
 
   // 検証のコマンドの後にも、利用者の clone の参照が想定のとおりかを確かめる（#446）
-  assertRefsExpected(worktreeDir, headCommit);
+  assertRefsExpected(worktreeDir, worktreeCommit);
   const run = await runClaude({
     cwd: resolve(worktreeDir, options.projectDir),
     prompt,
@@ -1545,8 +1562,8 @@ async function launchEvaluator(
       changes.length === 0 ? null : restorableChanges(worktreeDir, before, after, options.gate);
     if (restored === null) return { run, changes, restored };
     // 評価役が動かし直したテストの書き換え。戻した後に、HEAD・参照・git の設定も含めて、前と同じになったことを確かめる
-    await returnToJudged(worktreeDir, headCommit, fromSetup);
-    assertRefsExpected(worktreeDir, headCommit);
+    await returnToJudged(worktreeDir, worktreeCommit, fromSetup);
+    assertRefsExpected(worktreeDir, worktreeCommit);
     return { run, changes: compareSnapshots(before, look()), restored };
   } catch (error) {
     const changes = [
@@ -1566,6 +1583,8 @@ export type ContinuedEvaluation = {
   readonly totalCostUsd: number | null;
   /** 起動の前後で変わって、戻せなかったもの。なければ空 */
   readonly changes: readonly string[];
+  /** 動かし直したテストが書き換え、戻したファイル。なければ null */
+  readonly restored: RestoredFiles | null;
   readonly trace: Trace | null;
   readonly leftoverProcesses: LeftoverSweep | null;
   readonly durationMs: number;
@@ -1576,12 +1595,17 @@ export type ContinuedEvaluation = {
  * 最初の起動と同じにし、最初の起動と同じ確かめを通す。応答は summary の欄だけを返す
  */
 export async function continueEvaluation(
-  options: EvaluateOptions & { readonly sessionId: string; readonly prompt: string },
+  options: EvaluateOptions & {
+    readonly sessionId: string;
+    readonly prompt: string;
+    readonly worktreeCommit: string;
+  },
 ): Promise<ContinuedEvaluation> {
   prepareOutDir(resolve(options.outDir), resolve(options.worktreeDir));
-  const { run, changes } = await launchEvaluator(options, askedOf(options), {
+  const { run, changes, restored } = await launchEvaluator(options, askedOf(options), {
     prompt: () => options.prompt,
     resume: options.sessionId,
+    worktreeCommit: options.worktreeCommit,
   });
   const answer = run.output?.structuredOutput;
   return {
@@ -1589,6 +1613,7 @@ export async function continueEvaluation(
     text: isRecord(answer) ? answer.summary : null,
     totalCostUsd: run.output?.costUsd ?? null,
     changes,
+    restored,
     trace: run.trace,
     leftoverProcesses: run.record.leftoverProcesses,
     durationMs: run.record.durationMs,

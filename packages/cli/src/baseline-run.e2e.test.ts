@@ -440,6 +440,13 @@ test("okloom run：判定の後にプロジェクトのコマンドが index に
     ["現在の動作の記録し直し: cli/app.mjs（この変更に含まれるファイル）"],
     result.detail,
   );
+  // 合格の後の指摘は、使った時間が記録し直しの確かめに響かないよう、後に聞く（#487）
+  assert.match(
+    result.stdout,
+    /記録し直したコミットで、検証ゲートをもう一度回します[\s\S]*合格の後に、評価役に指摘を聞きます/,
+    result.detail,
+  );
+  assert.equal(run.reviewFindings.status, "asked", result.detail);
   const pr = s.state().pullRequests?.[0];
   assert.ok(pr, result.detail);
   assert.ok(pr.labels?.includes("okloom:needs-review"), result.detail);

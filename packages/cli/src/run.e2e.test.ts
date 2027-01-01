@@ -332,7 +332,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   const section = /### 合格の後の指摘[\s\S]*?\n### /.exec(pr.body)?.[0] ?? "";
   assert.match(section, /1\. \*\*保存したデータや入れた内容が失われる・壊れる\*\*/, result.detail);
   assert.match(section, /起こし方：保存する → 同時にもう一度保存する/);
-  assert.match(section, /選んだ動きだと書いています：app\/README\.md:3/);
+  assert.match(section, /選んだ動きだと書いています：`app\/README\.md:3`/);
   assert.match(section, /秘密の守りが破れるという指摘が 1 件あります/);
   assert.match(section, /読めなかった指摘が 1 件/);
   assert.doesNotMatch(section, /@someone|Closes #3/);
@@ -397,6 +397,13 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(s.state().pullRequests?.length, 1);
 });
 
+/** 評価役の中で動かす。合格の後の指摘の出力先に、先にファイルを置く */
+const BLOCK_FINDINGS = `const { mkdirSync, writeFileSync } = require("node:fs");
+const git = require("node:child_process").execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+const dir = git + "/okloom/runs/" + process.env.OKLOOM_EVALUATOR_RUN_ID + "/findings-2";
+mkdirSync(dir);
+writeFileSync(dir + "/x", "");`;
+
 test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる。okloom:no-auto-merge などのラベルがあれば、effort を上げて並列せず、自動マージせずに人に回す（#288）。差分に見えない文字を足せば、場所と番号を載せて人に回す（#481）", () => {
   const labels = ["okloom", "example:app", "security", "okloom:no-auto-merge"];
   const retried = worker("ok", [
@@ -426,12 +433,9 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
         ],
         result: "あ\ufe01\u{e0101} を足しました",
       },
-      evaluator(true),
+      // 合格の後の指摘の出力先を、使えない状態にする（#487）
+      { ...evaluator(true), commands: [[process.execPath, "-e", BLOCK_FINDINGS]] },
     ],
-    {},
-    "app",
-    {},
-    { subtype: "error_max_budget_usd", errors: ["上限に達した"] },
   );
   // --no-merge を付けない。ラベルがなければ自動マージに進む変更でも、マージしない
   const result = s.run();
@@ -481,11 +485,13 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   );
   assert.match(pr.body, /\| 2 \| 完了 `[0-9a-f]{7}` \| 合格 \| 合格 \| 合格 \|/);
   assert.match(pr.body, /2 回目で合格/);
-  // 合格の後の指摘を聞けなくても、合格のまま理由を残す（#487）
-  assert.equal(s.resumes().length, 1, result.detail);
+  // 合格の後の指摘を聞く準備が失敗しても、合格のまま PR まで進み、理由は手元にだけ残す（#487）
+  assert.equal(s.resumes().length, 0, result.detail);
   assert.equal(summary.reviewFindings.status, "unavailable");
-  assert.equal(summary.reviewFindings.kind, "error");
-  assert.match(pr.body, /聞けませんでした（claude が失敗を返しました（error_max_budget_usd/);
+  assert.equal(summary.reviewFindings.kind, "exception");
+  assert.match(summary.reviewFindings.reason, /findings-2/);
+  assert.match(pr.body, /聞けませんでした（聞く準備か記録で失敗しました）/);
+  assert.doesNotMatch(pr.body, /findings-2/);
   assert.equal(pr.headCommit, git(["rev-parse", "HEAD"], summary.worktree));
   // 人が付けたラベルは Okloom が外さない
   assert.deepEqual(s.issue(7)?.labels, labels);

@@ -95,11 +95,50 @@ test("PR の節は最大の件数までを出して残りの件数を書き、�
   assert.match(formatFindingsSection(asked()), /指摘はありません/);
 });
 
-test("聞けなかったときは理由を書く。件数だけの行には理由も書かない", () => {
-  const record = unavailable(1, "timeout", "時間の上限を超えた");
-  assert.match(formatFindingsSection(record), /聞けませんでした（時間の上限を超えた）/);
+test("聞けなかったときの PR の文は、種類ごとに決めた文だけにする。理由は 1 行にして手元に残し、quiet なら端末にも出さない", () => {
+  const secret = "守りの中身";
+  const record = unavailable(
+    1,
+    "crashed",
+    `異常終了: ${secret}\n\n## 見出し\u001b[2J${"あ".repeat(2000)}`,
+  );
+  assert.match(record.reason ?? "", /^異常終了: 守りの中身 ## 見出し \[2Jあ+…（以下省略）$/);
+  assert.match(formatFindingsSection(record), /聞けませんでした（claude が異常終了しました）/);
+  assert.match(findingsOutput(record, false), /守りの中身/);
   assert.match(findingsOutput(record, true), /合格のまま進みます/);
-  assert.doesNotMatch(findingsCountLine(record), /時間/);
+  // 知らない種類（新しい版の記録）でも、理由も種類も書かない
+  const unknown = { ...record, kind: secret };
+  for (const text of [
+    formatFindingsSection(record),
+    formatFindingsSection(unknown),
+    findingsOutput(record, true),
+    findingsCountLine(record),
+  ]) {
+    assert.doesNotMatch(text, /守り|見出し/);
+  }
+});
+
+test("PR の節では、指摘の文の HTML・画像・リンク・強調を文字にし、場所は囲みの壊れないコードにする", () => {
+  const section = formatFindingsSection(
+    asked(
+      finding({
+        what: "<details><img src=x> ![a](https://example.invalid/a) **強い** `対にならない @someone",
+        steps: ["a_b_c | www.example.invalid", "fixes #3"],
+        code: ["src/`a`_b_*.ts:1", "<b>"],
+        chosen: "docs/a_b.md:2",
+      }),
+    ),
+  );
+  const line = (label: string): string =>
+    section.split("\n").find((text) => text.includes(label)) ?? "";
+  assert.match(
+    line("そのほか"),
+    /：\\<details\\>\\<img src=x\\> !\\\[a\\\]\(https\\:\/\/example\.invalid\/a\) \\\*\\\*強い\\\*\\\* '対にならない @\S/,
+  );
+  assert.doesNotMatch(section, /@someone/);
+  assert.match(line("起こし方"), /a\\_b\\_c \\\| www\\\.example/);
+  assert.match(line("コードの場所"), /：``src\/`a`_b_\*\.ts:1``、`<b>`$/);
+  assert.match(line("選んだ動き"), /：`docs\/a_b\.md:2`$/);
 });
 
 test("続きの費用は、合計から最初の分を引く。残りが最初の分より少なければ起動しない", () => {

@@ -885,11 +885,12 @@ If your dependencies include a private git repository and setup fails, use an SS
 After the evaluator passes a change, Okloom asks the same evaluator once more to look for bugs in situations the tests do not cover (overlapping events, ordering, restarts, edge values and so on) and for rules that disappeared in the diff. The result appears in the PR body under 「合格の後の指摘（合否には使っていません）」 (findings after the pass, not used for the verdict).
 
 - It is material for the reader. It is not used for the verdict, the approval decision or auto-merge. Findings can be wrong, so a person reads them and decides whether to fix them
-- Up to 5 findings are listed, most serious impact first, with the number of the rest. If a document or comment in the same change says the behavior was chosen, its location is added
+- Up to 5 findings are listed, most serious impact first, with the number of the rest. Long sentences are cut; the longer text is in `reviewFindings` of `run.json` in the run record. If a document or comment in the same change says the behavior was chosen, its location is added
 - For findings that break permissions, authentication, privileges or the protection of secrets, the PR shows only the number. Read the details in the terminal that ran Okloom, or in `reviewFindings` of `run.json` in the run record
   - The evaluator decides the kind of impact. If it picks the wrong one, details of a security weakness can appear in the PR. If a repository must not show weaknesses in public PRs, turn this off with the setting below
   - If the terminal output goes to a public CI log, the details appear in that log
-- When the question could not be asked (a failure, a timeout, or not enough cost or time left), the change stays passed and the reason is kept in the PR and the run record
+- When the question could not be asked (a failure, a timeout, or not enough cost or time left), the change stays passed. The PR shows only the kind of reason; the details are kept in the terminal and the run record
+- When files are rewritten while the question is asked, Okloom treats it the same as during the evaluation: it restores them and, depending on what was rewritten, hands the PR to a person
 
 This adds cost and time. In our trials the cost was 40 to 80 percent of the first evaluation, and it took about 2 minutes. Both count toward the limits per Issue (3.5), and the question is skipped when less is left than the first evaluation used. If large Issues keep showing that it could not be asked, raise `budget`.
 

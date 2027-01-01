@@ -5,13 +5,15 @@
  * 結果は人が読むためのもので、合否・承認判定・終了コードには使わない。応答の形は最初の判定と同じなので（違うとキャッシュが
  * 効かない）、判定の欄も返るが、`continueEvaluation` は summary の欄だけを返し、ここでもほかを読まない。
  *
- * - 聞けなければ（失敗・時間切れ・上限・形の崩れ）、合格のまま理由を `run.json` の `reviewFindings` と PR に残す
+ * - 聞けなければ（失敗・時間切れ・上限・形の崩れ）、合格のまま進む。理由は `run.json` の `reviewFindings` だけに残し、PR には種類ごとに
+ *   決めた文を出す（理由には claude の出力が入ることがあるため）
  * - 影響が「守り」の指摘は、PR には件数だけを出し、中身は手元の記録と端末に出す
  * - 聞くのは `okloom run`・`okloom retry` と `okloom security --fix`（PR と端末には件数だけ）。採点・PoC・骨組み・最初の E2E では聞かない
  */
 import { type BudgetStatus, exceededBy } from "./budget.ts";
 import { type ContinuedEvaluation, continueEvaluation, type EvaluateOptions } from "./evaluator.ts";
-import { createTextCleaner } from "./outgoing.ts";
+import { createTextCleaner, inert } from "./outgoing.ts";
+import { codePath } from "./rewrites.ts";
 
 /** 影響の種類。重い順 */
 export const FINDING_IMPACTS = ["guard", "data_loss", "irreversible", "other"] as const;
@@ -42,8 +44,9 @@ export type ReviewFinding = {
 export type ReviewFindingsRecord = {
   /** asked：聞けた。unavailable：聞けなかった（kind と reason に理由） */
   readonly status: "asked" | "unavailable";
-  /** 聞けなかった種類（claude.ts の失敗の種類か、no_session・budget・not_logged_in・invalid_answer）。聞けたら null */
+  /** 聞けなかった種類（UNAVAILABLE_TEXTS のキー）。聞けたら null */
   readonly kind: string | null;
+  /** 聞けなかった理由。claude の出力が入ることがあるので、手元の記録と端末だけに出す */
   readonly reason: string | null;
   /** 合格した試行 */
   readonly attempt: number;
@@ -62,10 +65,32 @@ export type ReviewFindingsRecord = {
 export const FINDINGS_TIMEOUT_MS = 15 * 60_000;
 /** PR に出す件数の上限 */
 export const FINDINGS_SHOWN = 5;
-/** 残す件数と、1 つの文の長さの上限 */
+/** PR の節の指摘の長さの上限。本文の上限（report.ts）で、後ろの節や証拠の表が削られないようにする */
+const SECTION_MAX_CHARS = 8_000;
+/** PR に出す 1 つの文・1 つの場所の長さと、並びの数の上限 */
+const SHOWN_TEXT_CHARS = 300;
+const SHOWN_CODE_CHARS = 120;
+const SHOWN_ITEMS = 5;
+/** run.json に残す件数・並びの数と、1 つの文の長さの上限 */
 const FINDINGS_MAX = 50;
 const TEXT_MAX_CHARS = 1_000;
 const ITEMS_MAX = 20;
+
+/** PR に出す、聞けなかった理由。kind から選ぶ */
+const UNAVAILABLE_TEXTS: Readonly<Record<string, string>> = {
+  no_session: "評価役の会話の続きを始められませんでした",
+  budget: "費用か時間の上限までの残りが足りませんでした",
+  not_found: "claude を起動できませんでした",
+  not_logged_in: "claude にログインしていませんでした",
+  plugin_outdated: "okloom のプラグインが古いままでした",
+  timeout: "時間の上限までに終わりませんでした",
+  crashed: "claude が異常終了しました",
+  invalid_output: "claude の出力を読み取れませんでした",
+  error: "claude が失敗を返しました",
+  invalid_answer: "応答から指摘の一覧を読めませんでした",
+  worktree_modified: "聞く間に、worktree か検証ゲートの記録が変わりました",
+  exception: "聞く準備か記録で失敗しました",
+};
 
 /** 続きの文 */
 export const FINDINGS_PROMPT = `判定は記録しました。ここから先に書くことで、合否は変わりません。
@@ -101,6 +126,12 @@ function jsonIn(text: unknown): unknown {
   }
 }
 
+/** 1 行にし、端末を操作する文字を除き、長さの上限で切る。秘密は先に伏せておく */
+function oneLine(text: string): string {
+  const flat = text.replace(/[\s\p{Cc}]+/gu, " ").trim();
+  return flat.length > TEXT_MAX_CHARS ? `${flat.slice(0, TEXT_MAX_CHARS)}…（以下省略）` : flat;
+}
+
 /** 応答の指摘を読む。形が合わない指摘だけを捨てて数える。指摘の一覧がなければ null */
 export function parseFindings(
   text: unknown,
@@ -108,14 +139,7 @@ export function parseFindings(
 ): { readonly findings: ReviewFinding[]; readonly dropped: number } | null {
   const answer = jsonIn(text);
   if (!isRecord(answer) || !Array.isArray(answer.findings)) return null;
-  const line = (value: unknown): string => {
-    if (typeof value !== "string") return "";
-    // 1 行にし、端末を操作する文字も除く。切る前に秘密を伏せる
-    const flat = clean(value)
-      .replace(/[\s\p{Cc}]+/gu, " ")
-      .trim();
-    return flat.length > TEXT_MAX_CHARS ? `${flat.slice(0, TEXT_MAX_CHARS)}…（以下省略）` : flat;
-  };
+  const line = (value: unknown): string => (typeof value === "string" ? oneLine(clean(value)) : "");
   const list = (value: unknown): string[] =>
     (Array.isArray(value) ? value : [value])
       .slice(0, ITEMS_MAX)
@@ -139,7 +163,7 @@ export function parseFindings(
   };
 }
 
-/** 聞けなかった記録 */
+/** 聞けなかった記録。reason の秘密は、渡す側で伏せておく */
 export function unavailable(
   attempt: number,
   kind: string,
@@ -149,7 +173,7 @@ export function unavailable(
   return {
     status: "unavailable",
     kind,
-    reason,
+    reason: oneLine(reason),
     attempt,
     dir: null,
     durationMs: 0,
@@ -181,6 +205,8 @@ export async function askFindings(
     readonly attempt: number;
     /** 実行記録の置き場所から見た outDir */
     readonly dir: string;
+    /** worktree にあるはずのコミット。判定したコミットか、その上に現在の動作の記録を足したもの */
+    readonly worktreeCommit: string;
   },
 ): Promise<{
   readonly record: ReviewFindingsRecord;
@@ -228,33 +254,62 @@ const countsOf = (findings: readonly ReviewFinding[]): string =>
 
 const LOCAL_NOTE = "手元の `run.json` の `reviewFindings` にあります";
 
-/** PR の本文の節 */
+const cut = (text: string, max: number): string =>
+  text.length > max ? `${text.slice(0, max).replace(/[\ud800-\udbff]$/, "")}…` : text;
+
+/**
+ * 指摘の文を、Markdown と HTML の書き方が働かない文字にする。`\` を挟むと、メンションや Issue を閉じる語を見分けにくくなるので、
+ * それらは先に直す
+ */
+const plain = (text: string): string =>
+  inert(cut(text, SHOWN_TEXT_CHARS).replaceAll("`", "'"))
+    .replace(/[\\*_[\]<>~|&]/g, "\\$&")
+    .replace(/:(?=\/\/)/g, "\\:")
+    .replace(/\bwww\./gi, (found) => `${found.slice(0, -1)}\\.`);
+
+/** 並びを上限まで出し、残りは数を書く */
+function shownItems(
+  items: readonly string[],
+  show: (item: string) => string,
+  separator: string,
+): string {
+  const rest = items.length - SHOWN_ITEMS;
+  return `${items.slice(0, SHOWN_ITEMS).map(show).join(separator)}${rest > 0 ? `（ほか ${rest} 個）` : ""}`;
+}
+
+const place = (code: string): string => codePath(cut(code, SHOWN_CODE_CHARS));
+
+/** PR の本文の節。入りきらない指摘は、残りの件数に数える */
 export function formatFindingsSection(record: ReviewFindingsRecord): string {
   const head = ["### 合格の後の指摘（合否には使っていません）", ""];
   if (record.status === "unavailable") {
-    return [
-      ...head,
-      `聞けませんでした（${record.reason ?? record.kind}）。検証の合格には関わりません。`,
-    ].join("\n");
+    const why = UNAVAILABLE_TEXTS[record.kind ?? ""] ?? "理由は手元の `run.json` にあります";
+    return [...head, `聞けませんでした（${why}）。検証の合格には関わりません。`].join("\n");
   }
-  const shown = record.findings.filter((f) => f.impact !== "guard");
-  const guards = record.findings.length - shown.length;
-  const rest = shown.length - FINDINGS_SHOWN;
+  const open = record.findings.filter((f) => f.impact !== "guard");
+  const guards = record.findings.length - open.length;
+  const shown: string[] = [];
+  let length = 0;
+  for (const [i, f] of open.slice(0, FINDINGS_SHOWN).entries()) {
+    const text = [
+      `${i + 1}. **${IMPACT_LABELS[f.impact]}**${f.origin === "before" ? "（変更の前からあるもの）" : ""}：${plain(f.what)}`,
+      `   - 起こし方：${shownItems(f.steps, plain, " → ")}`,
+      `   - コードの場所：${shownItems(f.code, place, "、")}`,
+      ...(f.chosen === null
+        ? []
+        : [`   - この変更の中の文が、選んだ動きだと書いています：${place(f.chosen)}`]),
+    ].join("\n");
+    length += text.length;
+    if (length > SECTION_MAX_CHARS) break;
+    shown.push(text);
+  }
+  const rest = open.length - shown.length;
   return [
     ...head,
     "評価役が合格と判定した後に、同じ評価役に、テストの通っていない場面の不具合を探させた結果です。合否にも自動マージの判定にも使っていません。誤りのこともあるので、直すかどうかは人が読んで決めてください。",
     "",
     ...(record.findings.length === 0 ? ["指摘はありません。"] : []),
-    ...shown
-      .slice(0, FINDINGS_SHOWN)
-      .flatMap((f, i) => [
-        `${i + 1}. **${IMPACT_LABELS[f.impact]}**${f.origin === "before" ? "（変更の前からあるもの）" : ""}：${f.what}`,
-        `   - 起こし方：${f.steps.join(" → ")}`,
-        `   - コードの場所：${f.code.join("、")}`,
-        ...(f.chosen === null
-          ? []
-          : [`   - この変更の中の文が、選んだ動きだと書いています：${f.chosen}`]),
-      ]),
+    ...shown,
     ...(rest > 0 ? ["", `ほかに ${rest} 件あります。中身は${LOCAL_NOTE}。`] : []),
     ...(guards > 0
       ? [
@@ -278,7 +333,7 @@ export function findingsCountLine(record: ReviewFindingsRecord): string {
 /** 端末に出す文。「守り」の指摘は PR に出さないので、中身もここに出す。quiet なら件数だけ（`okloom security --fix`） */
 export function findingsOutput(record: ReviewFindingsRecord, quiet: boolean): string {
   if (record.status === "unavailable") {
-    return `合格の後の指摘を聞けませんでした（合格のまま進みます）: ${record.reason ?? record.kind}\n`;
+    return `合格の後の指摘を聞けませんでした（合格のまま進みます）${quiet ? "" : `: ${record.reason ?? record.kind}`}\n`;
   }
   const { findings } = record;
   const counts = findings.length === 0 ? "" : `（${countsOf(findings)}）`;
