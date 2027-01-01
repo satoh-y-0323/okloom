@@ -46,7 +46,6 @@ const SCRATCH = "自分が作った一時ディレクトリか、worktree を作
 const OWN = "Okloom の置き場所の中の、自分が作ったディレクトリ";
 const RECURSIVE: Listed = {
   "baseline.ts": [1, "コマンドが作って空になったディレクトリ。リンクはたどらずに見つけている"],
-  "clean.ts": [1, "証拠の置き場所。worktree の中にあることを確かめてから消す"],
   "compare.ts": [1, OWN],
   "dashboard-send.ts": [1, SCRATCH],
   "first-e2e-check.ts": [1, "E2E のディレクトリ。worktree の中にあることを確かめてから消す"],
@@ -63,7 +62,7 @@ const RECURSIVE: Listed = {
   "investigation.ts": [1, OWN],
   "login-refresh.ts": [1, SCRATCH],
   "misses.ts": [1, SCRATCH],
-  "mutation.ts": [3, "空になったディレクトリ・確かめた道具の出力の置き場所・一時ディレクトリ"],
+  "mutation.ts": [2, "空になったディレクトリ・確かめた道具の出力の置き場所"],
   "pack.ts": [
     4,
     "パックの写し（途中にリンクがないことを確かめてから消す）と、空になったディレクトリ・一時ディレクトリ",

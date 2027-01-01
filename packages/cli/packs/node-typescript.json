@@ -390,17 +390,9 @@
       "kind": "mutation",
       "name": "StrykerJS（tap-runner）",
       "version": "10.1.1",
-      "command": [
-        "npx",
-        "-y",
-        "-p",
-        "@stryker-mutator/core@10.1.1",
-        "-p",
-        "@stryker-mutator/tap-runner@10.1.1",
-        "stryker"
-      ],
+      "command": ["node", "{toolDir}/node_modules/@stryker-mutator/core/bin/stryker.js"],
       "extensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
-      "description": "JavaScript・TypeScript のコードに変異を作り、テストが見つけるかを確かめる。node:test のテストは tap-runner で動かす（テストの単位はファイル）。結果は mutation-testing-report-schema の JSON で、変異ごとに通ったテスト（coveredBy）と見つけたテスト（killedBy）が入る。プロジェクトの依存に足さず、npx で版を固定して起動する。設定・作業用の一時ディレクトリ・結果はプロジェクトの外に置く。tsconfigFile にない名前を渡すのは、Stryker の tsconfig の書き換えが Stryker の隣の typescript を読もうとし、npx で起動すると読めずに落ちるため（変異とテストには関わらない）。10.1.1 は core と tap-runner とも 2026-10-23 の公開（公開から 7 日以上たった版。2026-12-18 公開の 10.2.0 は 7 日たっていない）",
+      "description": "JavaScript・TypeScript のコードに変異を作り、テストが見つけるかを確かめる。node:test のテストは tap-runner で動かす（テストの単位はファイル）。結果は mutation-testing-report-schema の JSON で、変異ごとに通ったテスト（coveredBy）と見つけたテスト（killedBy）が入る。プロジェクトの依存に足さず、同梱の package.json と lock ファイル（packs/tools/stryker/）から、起動ごとの一時的な場所に npm ci で入れる（推移的な依存まで版を決め、既知の脆弱性のある部品を overrides で直した版に差し替えるため）。作業用のディレクトリと結果は、worktree の直下の起動ごとの場所に置いて消す。tsconfigFile にない名前を渡すのは、Stryker の tsconfig の書き換えが typescript を読もうとして落ちるのを避けるため（変異とテストには関わらない）。10.1.1 は core と tap-runner とも 2026-10-23 の公開（公開から 7 日以上たった版）",
       "sources": [
         {
           "url": "https://stryker-mutator.io/docs/stryker-js/configuration/",
@@ -421,6 +413,11 @@
           "url": "https://www.npmjs.com/package/@stryker-mutator/tap-runner/v/10.1.1",
           "title": "@stryker-mutator/tap-runner 10.1.1（npm）：公開日",
           "retrievedAt": "2026-12-21"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/configuring-npm/package-json#overrides",
+          "title": "npm Docs: package.json（overrides で推移的な依存の版を差し替える）",
+          "retrievedAt": "2026-12-31"
         }
       ],
       "mutation": {
@@ -438,10 +435,16 @@
             },
             "tempDirName": "{tempDir}",
             "cleanTempDir": "always",
-            "tsconfigFile": "okloom-no-tsconfig.json"
+            "tsconfigFile": "okloom-no-tsconfig.json",
+            "ignorePatterns": ["{exclude}"]
           }
         },
         "mutateRange": "{path}:{start}-{end}",
+        "mutateSpecial": {
+          "when": "[\\[\\]{}*?]|[!+@]\\(|^!",
+          "characters": "\\[]{}()*?!+@|",
+          "any": "?"
+        },
         "report": {
           "format": "mutation-testing-report-schema",
           "path": "{reportFile}"
@@ -451,7 +454,17 @@
           "testUnit": "file"
         },
         "outputs": [],
-        "projectSettings": "テストのファイルの場所などは、プロジェクトの Stryker の設定ではなく tap-runner の既定（tap.testFiles）で決まる。既定で足りないときは、Okloom の設定で道具を差し替えずに「未確認」として記録する"
+        "projectSettings": "テストのファイルの場所などは、プロジェクトの Stryker の設定ではなく tap-runner の既定（tap.testFiles）で決まる。既定で足りないときは、Okloom の設定で道具を差し替えずに「未確認」として記録する",
+        "exclude": {
+          "pattern": "/{path}",
+          "escape": "\\[]{}()*?!+@|",
+          "neverCopied": ["node_modules", ".git"],
+          "trialPassed": "Initial test run succeeded"
+        },
+        "testFailures": [
+          "There were failed tests in the initial test run",
+          "Something went wrong in the initial test run"
+        ]
       },
       "sandbox": {
         "registries": ["registry.npmjs.org"],
@@ -463,9 +476,187 @@
             "retrievedAt": "2026-12-22"
           }
         ]
+      },
+      "prepare": {
+        "files": "tools/stryker",
+        "command": [
+          "npm",
+          "ci",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--workspaces=false"
+        ],
+        "installedMiB": 110
+      },
+      "testTool": null
+    },
+    {
+      "id": "stryker-vitest-mutation",
+      "kind": "mutation",
+      "name": "StrykerJS（vitest-runner）",
+      "version": "10.1.1",
+      "command": ["node", "{toolDir}/node_modules/@stryker-mutator/core/bin/stryker.js"],
+      "extensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+      "description": "Vitest のテストで変異を確かめる（テストの単位はテスト 1 つずつ）。部品はプロジェクトの Vitest を読んで動かす。見つからないと道具の側の Vitest で動いてしまうので、起動の前にプロジェクトの Vitest が入っているかと版の範囲を確かめる。道具の側の Vitest（5.1.2。2026-11-25 の公開）は、部品が読み込みのときに要る。用意のしかたと作業用のディレクトリは stryker-mutation と同じ。10.1.1 は core と vitest-runner とも 2026-10-23 の公開（公開から 7 日以上たった版）",
+      "sources": [
+        {
+          "url": "https://stryker-mutator.io/docs/stryker-js/configuration/",
+          "title": "StrykerJS：設定（mutate の行の範囲・tempDirName・cleanTempDir・jsonReporter・coverageAnalysis・tsconfigFile）",
+          "retrievedAt": "2026-12-21"
+        },
+        {
+          "url": "https://stryker-mutator.io/docs/stryker-js/vitest-runner/",
+          "title": "StrykerJS：vitest-runner（設定と、変えたファイルに関係するテストだけを動かす related）",
+          "retrievedAt": "2026-12-31"
+        },
+        {
+          "url": "https://www.npmjs.com/package/@stryker-mutator/vitest-runner/v/10.1.1",
+          "title": "@stryker-mutator/vitest-runner 10.1.1（npm）：公開日と、対応する Vitest の範囲（peerDependencies の vitest >=2.0.0）",
+          "retrievedAt": "2026-12-31"
+        },
+        {
+          "url": "https://www.npmjs.com/package/vitest/v/5.1.2",
+          "title": "vitest 5.1.2（npm）：公開日",
+          "retrievedAt": "2026-12-31"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/configuring-npm/package-json#overrides",
+          "title": "npm Docs: package.json（overrides で推移的な依存の版を差し替える）",
+          "retrievedAt": "2026-12-31"
+        }
+      ],
+      "mutation": {
+        "arguments": ["run", "{configFile}"],
+        "configFile": {
+          "name": "stryker.config.json",
+          "content": {
+            "testRunner": "vitest",
+            "plugins": ["@stryker-mutator/vitest-runner"],
+            "coverageAnalysis": "perTest",
+            "mutate": ["{mutate}"],
+            "reporters": ["json"],
+            "jsonReporter": {
+              "fileName": "{reportFile}"
+            },
+            "tempDirName": "{tempDir}",
+            "cleanTempDir": "always",
+            "tsconfigFile": "okloom-no-tsconfig.json",
+            "ignorePatterns": ["{exclude}"]
+          }
+        },
+        "mutateRange": "{path}:{start}-{end}",
+        "mutateSpecial": {
+          "when": "[\\[\\]{}*?]|[!+@]\\(|^!",
+          "characters": "\\[]{}()*?!+@|",
+          "any": "?"
+        },
+        "report": {
+          "format": "mutation-testing-report-schema",
+          "path": "{reportFile}"
+        },
+        "capabilities": {
+          "killers": true,
+          "testUnit": "test"
+        },
+        "outputs": [],
+        "projectSettings": "プロジェクトの Vitest の設定（vitest.config・vite.config）。テストが変えたファイルを読み込んでいないと、関係するテストとして動かない",
+        "exclude": {
+          "pattern": "/{path}",
+          "escape": "\\[]{}()*?!+@|",
+          "neverCopied": ["node_modules", ".git"],
+          "trialPassed": "Initial test run succeeded"
+        },
+        "testFailures": [
+          "There were failed tests in the initial test run",
+          "Something went wrong in the initial test run"
+        ]
+      },
+      "sandbox": {
+        "registries": ["registry.npmjs.org"],
+        "cacheEnv": ["npm_config_cache"],
+        "sources": [
+          {
+            "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+            "title": "npm Docs: Config（registry と cache の既定値・npm_config_ で始まる環境変数）",
+            "retrievedAt": "2026-12-22"
+          }
+        ]
+      },
+      "prepare": {
+        "files": "tools/stryker",
+        "command": [
+          "npm",
+          "ci",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--workspaces=false"
+        ],
+        "installedMiB": 110
+      },
+      "testTool": {
+        "dependencies": ["vitest"],
+        "range": ">=2.0.0"
       }
     }
   ],
+  "testTools": {
+    "manifest": {
+      "file": "package.json",
+      "keys": ["dependencies", "devDependencies", "optionalDependencies"]
+    },
+    "installed": "node_modules/{name}/package.json",
+    "unreadable": [
+      {
+        "file": ".pnp.cjs",
+        "name": "Yarn の Plug'n'Play"
+      }
+    ],
+    "undeclared": {
+      "name": "node:test",
+      "text": "node:test"
+    },
+    "unsupported": [
+      {
+        "name": "Jest",
+        "dependencies": ["jest"]
+      },
+      {
+        "name": "Mocha",
+        "dependencies": ["mocha"]
+      },
+      {
+        "name": "AVA",
+        "dependencies": ["ava"]
+      },
+      {
+        "name": "Jasmine",
+        "dependencies": ["jasmine"]
+      },
+      {
+        "name": "node-tap",
+        "dependencies": ["tap"]
+      }
+    ],
+    "sources": [
+      {
+        "url": "https://yarnpkg.com/features/pnp",
+        "title": "Yarn: Plug'n'Play（node_modules を作らず、.pnp.cjs を置く）",
+        "retrievedAt": "2026-12-31"
+      },
+      {
+        "url": "https://stryker-mutator.io/docs/stryker-js/plugins/",
+        "title": "StrykerJS：プラグイン（テストの道具ごとの部品）",
+        "retrievedAt": "2026-12-31"
+      },
+      {
+        "url": "https://nodejs.org/api/test.html",
+        "title": "Node.js: Test runner（組み込みの node:test。依存に書かない）",
+        "retrievedAt": "2026-12-31"
+      }
+    ]
+  },
   "testDeclarations": [
     {
       "id": "node-test-declarations",

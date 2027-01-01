@@ -248,7 +248,12 @@
           "testUnit": "test"
         },
         "outputs": ["mutants"],
-        "projectSettings": "プロジェクトの pyproject.toml の [tool.mutmut]（テストが読むデータのファイルを写す also_copy、変異を作る場所の source_paths など）"
+        "projectSettings": "プロジェクトの pyproject.toml の [tool.mutmut]（テストが読むデータのファイルを写す also_copy、変異を作る場所の source_paths など）",
+        "testFailures": [
+          "failed to collect stats. runner returned",
+          "Failed to collect list of tests",
+          "Failed to run clean test"
+        ]
       },
       "sandbox": {
         "registries": ["pypi.org", "files.pythonhosted.org"],

@@ -28,19 +28,26 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { type JudgedRepo, openJudgedRepo, type SetupState } from "./commit-view.ts";
 import {
   isE2eTestPath,
+  isEvidencePath,
   isTestPath,
   type Mode,
+  matchSecretPath,
   type OkloomConfig,
   type TestQualitySettings,
 } from "./config.ts";
 import {
   describeMutant,
   emptyMutation,
+  fileInCode,
+  listed,
+  MAX_LISTED,
   type MutationResult,
+  mutationNotes,
+  nameInCode,
   runMutation,
   summarizeMutation,
 } from "./mutation.ts";
@@ -921,6 +928,9 @@ async function measure(
     logDir: join(outDir, "logs"),
     deny: config.production.deny,
     sandbox: options.sandbox,
+    isEvidence: (path) => isEvidencePath(config, options.projectDir, path),
+    evidence: config.e2e.evidence.map((path) => posix.join(project, path.replaceAll("\\", "/"))),
+    isSecret: (path) => matchSecretPath(config.secrets, path, "tree") !== null,
   });
   return finish(tests, complexity, gitError, mutation, parameterize, links);
 }
@@ -951,8 +961,14 @@ export function formatTestQualityFeedback(result: TestQualityResult): string {
   return lines.join("\n");
 }
 
+/** 表のセルに入れる文 */
 function cell(text: string): string {
-  return text.replaceAll("|", "\\|").replaceAll("\n", " ");
+  return oneLine(text).replaceAll("|", "\\|");
+}
+
+/** 表ではない行に入れる文 */
+function oneLine(text: string): string {
+  return text.replace(/[\r\n]+/g, " ");
 }
 
 /** PR の本文の節（評価役にも同じ事実を渡す） */
@@ -967,7 +983,7 @@ export function formatTestQualitySection(result: TestQualityResult): string {
   const lines = [
     "### テストの品質（硬いルール）",
     "",
-    `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${result.reason}）`}`,
+    `モード：${result.mode}。結果：${statusLabel}${result.reason === null ? "" : `（${oneLine(result.reason)}）`}`,
     "",
     `- テストの数：${result.tests.notCounted === undefined ? "" : `未確認（${TESTS_NOT_COUNTED_LABELS[result.tests.notCounted]}）。数えた分は `}+${result.tests.added} / -${result.tests.removed}（変わったテストのファイル ${result.tests.files.length} 個）`,
   ];
@@ -992,8 +1008,7 @@ export function formatTestQualitySection(result: TestQualityResult): string {
           return `| ${cell(`${fn.file}:${fn.start} ${fn.name}`)} | ${fn.ccnBefore ?? "新規"} → ${fn.ccnAfter} | ${fn.paramsBefore ?? "新規"} → ${fn.paramsAfter} | ${violation === undefined ? "中" : "超えた"} |`;
         }),
       );
-      if (shown.length > 30)
-        lines.push("", `ほか ${shown.length - 30} 個（実行記録の test-quality.json）`);
+      if (shown.length > 30) lines.push("", `ほか ${shown.length - 30} 個${IN_RECORD}`);
     }
   } else if (c.status === "no_files") {
     lines.push("- 複雑さ：測るコードの変更がありません");
@@ -1024,8 +1039,13 @@ export function formatTestQualitySection(result: TestQualityResult): string {
 
 /** テスト 1 つの見せ方。名前がファイルのパスと同じ（テストの単位がファイル）ならパスだけ */
 function testLabel(t: { readonly file: string; readonly name: string }): string {
-  return t.file === t.name || t.file.endsWith(`/${t.name}`) ? t.file : `${t.file} ${t.name}`;
+  return t.file === t.name || t.file.endsWith(`/${t.name}`)
+    ? fileInCode(t.file)
+    : `${fileInCode(t.file)} ${nameInCode(t.name)}`;
 }
+
+/** 一覧の残りのある場所 */
+const IN_RECORD = "（実行記録の test-quality.json）";
 
 /** PR の本文の節のうち、ミューテーションの行 */
 function formatMutationLines(m: MutationResult): string[] {
@@ -1034,7 +1054,7 @@ function formatMutationLines(m: MutationResult): string[] {
   if (m.status === "no_files") return ["- ミューテーション：変異を作るコードの変更がありません"];
   const lines: string[] = [];
   if (m.status !== "measured") {
-    lines.push(`- ミューテーション：確かめられませんでした（${m.reason ?? m.status}）`);
+    lines.push(`- ミューテーション：確かめられませんでした（${oneLine(m.reason ?? m.status)}）`);
   } else {
     const tools = m.tools
       .map((t) => `${t.id}${t.version === null ? "" : ` ${t.version}`}`)
@@ -1047,18 +1067,22 @@ function formatMutationLines(m: MutationResult): string[] {
         "",
         "生き残った変異（作業役の変更のうち、テストで見つからないもの）：",
         "",
-        ...m.survivors.slice(0, 20).map((mutant) => `- ${cell(describeMutant(mutant))}`),
+        ...m.survivors.slice(0, MAX_LISTED).map((mutant) => `- ${oneLine(describeMutant(mutant))}`),
       );
-      if (m.survivors.length > 20)
-        lines.push(`- ほか ${m.survivors.length - 20} 個（実行記録の test-quality.json）`);
+      if (m.survivors.length > MAX_LISTED)
+        lines.push(`- ほか ${m.survivors.length - MAX_LISTED} 個${IN_RECORD}`);
       lines.push("");
     }
     const unit = m.tests.unit === "file" ? "テストのファイル" : "テスト";
     if (m.tests.candidates.length > 0) {
       lines.push(
         `- 何も見つけない${unit}（削除か統合の候補。作業役の変異を通るのに 1 つも見つけない）：`,
-        ...m.tests.candidates.map((t) => `  - ${cell(testLabel(t))}（通った変異 ${t.covered} 個）`),
+        ...m.tests.candidates
+          .slice(0, MAX_LISTED)
+          .map((t) => `  - ${oneLine(testLabel(t))}（通った変異 ${t.covered} 個）`),
       );
+      if (m.tests.candidates.length > MAX_LISTED)
+        lines.push(`  - ほか ${m.tests.candidates.length - MAX_LISTED} 個${IN_RECORD}`);
     } else if (
       m.tests.unverified === null &&
       m.tests.effective.length + m.tests.undetermined.length > 0
@@ -1067,21 +1091,38 @@ function formatMutationLines(m: MutationResult): string[] {
     }
     if (m.tests.undetermined.length > 0) {
       lines.push(
-        `- 作業役の変異を 1 つも通らず判定できない${unit}：${m.tests.undetermined.map(testLabel).join("、")}`,
+        `- 作業役の変異を 1 つも通らず判定できない${unit}：${oneLine(listed(m.tests.undetermined.map(testLabel), IN_RECORD))}`,
       );
     }
   }
-  if (m.tests.unverified !== null) lines.push(`- ${m.tests.unverified}`);
+  lines.push(...mutationNotes(m).map((note) => `- ${oneLine(note)}`));
+  if (m.tests.unverified !== null) lines.push(`- ${oneLine(m.tests.unverified)}`);
   if (m.unmeasured.length > 0) {
     lines.push(
-      `- 合うミューテーションの道具がなく変異を作っていないファイル：${m.unmeasured.join("、")}`,
+      `- 合うミューテーションの道具がなく変異を作っていないファイル：${oneLine(
+        listed(
+          m.unmeasured.map((path) => fileInCode(path)),
+          IN_RECORD,
+        ),
+      )}`,
     );
   }
   if (m.restore !== null && m.restore.changed.length > 0) {
     lines.push(
       m.restore.restored
-        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${m.restore.changed.join("、")}`
-        : `- 道具が書き換えた worktree を元に戻せませんでした：${m.restore.error ?? m.restore.changed.join("、")}`,
+        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${oneLine(
+            listed(
+              m.restore.changed.map((path) => fileInCode(path)),
+              IN_RECORD,
+            ),
+          )}`
+        : `- 道具が書き換えた worktree を元に戻せませんでした：${oneLine(
+            m.restore.error ??
+              listed(
+                m.restore.changed.map((path) => fileInCode(path)),
+                IN_RECORD,
+              ),
+          )}`,
     );
   }
   const left = m.leftoverProcesses;

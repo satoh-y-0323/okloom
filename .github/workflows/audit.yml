@@ -26,7 +26,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [".", "examples/web-ts", "examples/api-ts", "examples/desktop-ts"]
+        dir:
+          - "."
+          - "examples/web-ts"
+          - "examples/api-ts"
+          - "examples/desktop-ts"
+          - "packages/cli/packs/tools/stryker"
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
