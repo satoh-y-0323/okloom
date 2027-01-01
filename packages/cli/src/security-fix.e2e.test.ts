@@ -291,7 +291,18 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
     result: "判定しました",
     costUsd: 0.25,
   };
-  writeFileSync(fixture.script, JSON.stringify({ runs: [worker, evaluator] }));
+  const finding = {
+    what: "別の名前の書き出しに欄が残っている",
+    steps: ["別の名前で書き出す"],
+    code: ["src/export.mjs:2"],
+    impact: "other",
+    origin: "before",
+    chosen: "",
+  };
+  const resume: FakeRun = {
+    structuredOutput: { summary: JSON.stringify({ findings: [finding], looked: "" }) },
+  };
+  writeFileSync(fixture.script, JSON.stringify({ runs: [worker, evaluator], resume }));
   const before = publicText(fixture);
   const forkMain = git(["rev-parse", "main"], fixture.fork);
 
@@ -343,6 +354,10 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
   assert.equal(pr.head, branch);
   assert.equal(pr.title, FIX_PR_TITLE);
   assert.match(pr.body, /マージしません/);
+  // 合格の後の指摘（#487）：PR と端末には件数だけを出す
+  assert.match(pr.body, /合格の後の指摘（合否には使っていない）：1 件/, result.detail);
+  assert.match(result.stdout, /合格の後の指摘：1 件/, result.detail);
+  assert.doesNotMatch(`${pr.body}${result.stdout}${result.stderr}`, /別の名前/, result.detail);
   assert.match(pr.body, /直す前のコードで落ち、直した後で通ることを確かめた/);
   assert.deepEqual(findLeaks(`${pr.title}\n${pr.body}`, fragments), []);
 
@@ -381,7 +396,9 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
   const record = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8")) as {
     status: string;
     pullRequest: string;
+    reviewFindings: { findings: { what: string }[] };
   };
+  assert.equal(record.reviewFindings.findings[0]?.what, finding.what);
   assert.equal(record.status, "pr_created");
   assert.match(record.pullRequest, new RegExp(FORK));
   assert.equal(readFileSync(join(runDir, "task.md"), "utf8"), TASK);

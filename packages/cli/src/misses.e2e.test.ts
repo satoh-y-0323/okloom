@@ -304,6 +304,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
       [
         ["worker", "worker-1.trace.jsonl", 3],
         ["evaluator", "evaluator-1/trace.jsonl", 1],
+        ["evaluator", "findings-1/trace.jsonl", 0],
       ],
     );
     for (const trace of attempt?.traces ?? []) {
@@ -341,7 +342,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   const json = okloom(["metrics", "--json"]);
   assert.equal(json.status, 0, json.detail);
   const m = JSON.parse(json.stdout) as Metrics;
-  assert.equal(m.version, 8);
+  assert.equal(m.version, 9);
   assert.equal(m.issues.total, 2);
   assert.equal(m.issues.outcomes.auto_merged, 1);
   assert.equal(m.issues.outcomes.human_merged, 1);

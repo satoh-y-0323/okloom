@@ -880,6 +880,30 @@ Git settings can also be passed in environment variables (`GIT_CONFIG_COUNT`, `G
 
 If your dependencies include a private git repository and setup fails, use an SSH key that can only read that repository (a deploy key, for example) and write the dependency URL in the SSH form. If the dependency is also available from a package registry, the read-only token alias above works too. SSH agents and keys are not removed, so a key with write access can also be used by the worker's commands.
 
+### 3.16 Findings after a pass
+
+After the evaluator passes a change, Okloom asks the same evaluator once more to look for bugs in situations the tests do not cover (overlapping events, ordering, restarts, edge values and so on) and for rules that disappeared in the diff. The result appears in the PR body under 「合格の後の指摘（合否には使っていません）」 (findings after the pass, not used for the verdict).
+
+- It is material for the reader. It is not used for the verdict, the approval decision or auto-merge. Findings can be wrong, so a person reads them and decides whether to fix them
+- Up to 5 findings are listed, most serious impact first, with the number of the rest. Long sentences are cut; the longer text is in `reviewFindings` of `run.json` in the run record. If a document or comment in the same change says the behavior was chosen, its location is added
+- For findings that break permissions, authentication, privileges or the protection of secrets, the PR shows only the number. Read the details in the terminal that ran Okloom, or in `reviewFindings` of `run.json` in the run record
+  - The evaluator decides the kind of impact. If it picks the wrong one, details of a security weakness can appear in the PR. If a repository must not show weaknesses in public PRs, turn this off with the setting below
+  - If the terminal output goes to a public CI log, the details appear in that log
+- When the question could not be asked (a failure, a timeout, or not enough cost or time left), the change stays passed. The PR shows only the kind of reason; the details are kept in the terminal and the run record
+- When files are rewritten while the question is asked, Okloom treats it the same as during the evaluation: it restores them and, depending on what was rewritten, hands the PR to a person
+
+This adds cost and time. In our trials the cost was 40 to 80 percent of the first evaluation, and it took about 2 minutes. Both count toward the limits per Issue (3.5), and the question is skipped when less is left than the first evaluation used. If large Issues keep showing that it could not be asked, raise `budget`.
+
+To turn it off, write this in `.okloom/config.json`.
+
+```json
+{
+  "reviewFindings": { "enabled": false }
+}
+```
+
+`okloom run` and `okloom retry` ask the question. `okloom security --fix` shows only the number, both in the PR and in the terminal. `okloom eval`, `okloom compare`, `okloom poc` and `okloom init` do not ask it.
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -894,7 +918,7 @@ okloom resume                              # resume
 ```
 
 - Adding the `okloom:stop` label to an open Issue on GitHub or GitLab also stops it. Only a signal from someone with write access counts
-- A running run stops at its next checkpoint (before the worker, the verification gate, the evaluator, opening the PR, auto-merge and so on) and keeps its worktree and branch. After you resume, the next `okloom run` picks the stopped Issue up again
+- A running run stops at its next checkpoint (before the worker, the verification gate, the evaluator, the findings after a pass, opening the PR, auto-merge and so on) and keeps its worktree and branch. After you resume, the next `okloom run` picks the stopped Issue up again
 - A PR whose auto-merge was stopped is not merged automatically after resuming. A person reviews it and merges or closes it
 - While stopped, the run summary rows (5.6) are not sent automatically either
 
@@ -981,7 +1005,7 @@ okloom metrics --since 2026-12-01 --json
 okloom metrics --launched-by alice     # only the runs alice started (3.9)
 ```
 
-Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. If there are staging deploys (3.8), it shows how many last stages passed and failed, how many cleanups are still pending and how many were cleaned up by `okloom clean --staging`, and per Issue the identity, cleanup, number of retries and number of attempts that failed at the stage. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, the time from a PR to a decision (merge or close), and how often the findings after a pass (3.16) could and could not be asked, with the number per kind of impact. If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. If there are staging deploys (3.8), it shows how many last stages passed and failed, how many cleanups are still pending and how many were cleaned up by `okloom clean --staging`, and per Issue the identity, cleanup, number of retries and number of attempts that failed at the stage. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
 "テストの時間" (test times) shows how the check and E2E times have changed for each group of runs under the same conditions, compared in the same way as in the PR body (5.1). In the JSON it is `testTimes`. Machines are told apart by number ("マシン 1", "マシン 2"), without their names. Runs with no recorded time, a failed stage or a retried E2E are left out of the comparison, and their number is shown.
 

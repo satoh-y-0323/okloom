@@ -244,6 +244,11 @@ export type OkloomConfig = {
   readonly approval: ApprovalRules | null;
   /** 依存の脆弱性の知らせの取り込み。書かなければ取り込まない（enabled が false） */
   readonly vulnerabilityAlerts: VulnerabilityAlertSettings;
+  /**
+   * 合格の後に、評価役の会話の続きで指摘を聞くか（docs/decisions.md「#487」）。合否に使わないので、false でも検証を緩めたことに
+   * 数えない。書かなければ聞く。処理は packages/cli/src/review-findings.ts
+   */
+  readonly reviewFindings: { readonly enabled: boolean };
   /** プロセスプロファイル。書かなければ agile。 */
   readonly profile: ProcessProfile;
   /**
@@ -858,6 +863,7 @@ const KNOWN_KEYS = [
   "production",
   "packs",
   "vulnerabilityAlerts",
+  "reviewFindings",
   "perf",
   "staging",
   "poc",
@@ -1166,6 +1172,7 @@ export function validateConfig(value: unknown): ValidationResult {
       : investigationOf(value.investigation, secrets, problems);
   const production = productionOf(value.production, problems);
   const vulnerabilityAlerts = vulnerabilityAlertsOf(value.vulnerabilityAlerts, problems);
+  const reviewFindings = reviewFindingsOf(value.reviewFindings, problems);
   const perf = value.perf === undefined ? null : perfOf(value.perf, problems);
   const staging = value.staging === undefined ? null : stagingOf(value.staging, problems);
   const poc = pocOf(value.poc, problems);
@@ -1211,6 +1218,7 @@ export function validateConfig(value: unknown): ValidationResult {
       production,
       packs,
       vulnerabilityAlerts,
+      reviewFindings,
       perf,
       staging,
       poc,
@@ -2250,6 +2258,21 @@ function vulnerabilityUpdatesOf(value: unknown, problems: string[]): Vulnerabili
   };
 }
 
+/** `reviewFindings`（合格の後の指摘）を読む。書かなければ聞く */
+function reviewFindingsOf(value: unknown, problems: string[]): { readonly enabled: boolean } {
+  if (value === undefined) return { enabled: true };
+  if (!isRecord(value)) {
+    problems.push('reviewFindings: オブジェクトにしてください（例: { "enabled": false }）');
+    return { enabled: true };
+  }
+  problems.push(...unknownKeys(value, ["enabled"], "reviewFindings."));
+  if (typeof value.enabled !== "boolean") {
+    problems.push("reviewFindings.enabled: true か false にしてください");
+    return { enabled: true };
+  }
+  return { enabled: value.enabled };
+}
+
 /** `vulnerabilityAlerts`（依存の脆弱性の知らせの取り込み）を読む */
 function vulnerabilityAlertsOf(value: unknown, problems: string[]): VulnerabilityAlertSettings {
   if (value === undefined) return { enabled: false };
@@ -2539,6 +2562,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "approval.escalateLabels": "union",
   "approval.vulnerabilityUpdates": "project",
   "vulnerabilityAlerts.enabled": "override",
+  "reviewFindings.enabled": "override",
   perf: "project",
   staging: "project",
   "poc.adrDir": "override",

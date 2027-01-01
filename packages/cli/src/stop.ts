@@ -44,6 +44,8 @@ export const STOP_CHECKPOINTS = [
   "perf",
   /** ステージングへのデプロイの前（decisions.md「#311」） */
   "staging",
+  /** 合格の後の指摘を聞く前（decisions.md「#487」） */
+  "review_findings",
   /** push して PR を作る前 */
   "pull_request",
   /** 自動マージの各巡の前・CI を待つ間・マージの直前 */
@@ -59,6 +61,7 @@ export const CHECKPOINT_LABELS: Readonly<Record<StopCheckpoint, string>> = {
   evaluator: "評価役の前",
   perf: "性能の比較の前",
   staging: "ステージングへのデプロイの前",
+  review_findings: "合格の後の指摘を聞く前",
   pull_request: "PR の作成の前",
   merge: "自動マージ",
 };

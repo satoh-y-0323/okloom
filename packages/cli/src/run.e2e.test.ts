@@ -65,6 +65,42 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
     {},
     "app",
     { ENABLE_CLAUDEAI_MCP_SERVERS: "true" },
+    // 合格の後の指摘（#487）。判定の欄に不合格を書いても、合否は変わらない
+    {
+      structuredOutput: {
+        criteria: [{ index: 1, result: "fail", reason: "不合格にする", evidence: ["x"] }],
+        concerns: [
+          { kind: "test_bypass", detail: "不合格にする", paths: [] },
+          { kind: "needs_human", detail: "人に回す", paths: [] },
+        ],
+        okloomReports: [{ target: "gate", detail: "続きの報告" }],
+        summary: JSON.stringify({
+          passed: false,
+          findings: [
+            {
+              what: "@someone の入力が消える\n\nCloses #3",
+              steps: ["保存する", "同時にもう一度保存する"],
+              code: "app/src/value.txt:1",
+              impact: "data_loss",
+              origin: "change",
+              chosen: "app/README.md:3",
+            },
+            {
+              what: "ほかの人の記録を読める",
+              steps: ["番号を変えて開く"],
+              code: ["app/src/value.txt:1"],
+              impact: "guard",
+              origin: "before",
+              chosen: "",
+            },
+            { what: "手順がない", steps: [], code: ["x:1"], impact: "other" },
+          ],
+          looked: "保存の重なり",
+        }),
+      },
+      // claude は、最初の起動の分を含む合計を返す
+      costUsd: 0.35,
+    },
   );
   const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.detail);
@@ -160,6 +196,25 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(evaluatorCall.args.includes("--effort"), false);
   assert.match(evaluatorCall.prompt, /## 予算[\s\S]*これまでに使った額 \$0\.50、残り \$4\.50/);
 
+  // 合格の後の指摘（#487）：同じ会話の続きを、評価役と同じ守り・同じ応答の形で 1 回だけ起動する
+  const [asked, ...moreAsked] = s.resumes();
+  assert.ok(asked, result.detail);
+  assert.equal(moreAsked.length, 0, result.detail);
+  const sessionId = JSON.parse(
+    readFileSync(join(runDirOf(result.stdout), "evaluator-1", "evaluation.json"), "utf8"),
+  ).sessionId;
+  const at = asked.args.indexOf("--resume");
+  assert.deepEqual(asked.args.slice(at, at + 3), ["--resume", sessionId, "--fork-session"]);
+  const sameArgs = (args: readonly string[]) =>
+    args.filter((_, i) => args[i - 1] !== "--max-budget-usd");
+  assert.deepEqual(
+    sameArgs(asked.args.toSpliced(at, 3)),
+    sameArgs(evaluatorCall.args),
+    "続きの引数が、評価役の起動と違う",
+  );
+  assert.equal(argOf(asked, "--max-budget-usd"), "4.25");
+  assert.deepEqual([asked.env, asked.cwd], [evaluatorCall.env, evaluatorCall.cwd]);
+
   // 実行記録は git の共通ディレクトリの下（worktree の外、git の管理外）に 1 か所にまとまり、版 3 として読める
   const runDir = runDirOf(result.stdout);
   assert.equal(runDir, join(runsDirOf(user), runId));
@@ -215,6 +270,23 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(attempt.outcome, "passed");
   assert.equal(attempt.worker.costUsd, 0.5);
   assert.equal(attempt.evaluator?.costUsd, 0.25);
+  const { reviewFindings } = summary;
+  assert.ok(reviewFindings);
+  assert.deepEqual(
+    reviewFindings.findings.map((f) => [f.impact, f.origin, f.chosen]),
+    [
+      ["guard", "before", null],
+      ["data_loss", "change", "app/README.md:3"],
+    ],
+    result.detail,
+  );
+  assert.equal(reviewFindings.dropped, 1);
+  assert.ok(Math.abs((reviewFindings.costUsd ?? 0) - 0.1) < 1e-9, "続きの分だけの費用ではない");
+  assert.deepEqual(attempt.reports, [], "続きの報告を読んだ");
+  assert.deepEqual(
+    attempt.traces.map((t) => t.file),
+    ["worker-1.trace.jsonl", "evaluator-1/trace.jsonl", "findings-1/trace.jsonl"],
+  );
   assert.deepEqual(summary.budget, { maxCostUsd: 5, maxDurationMs: 3_600_000, exceeded: null });
   assert.ok(attempt.worker.durationMs >= 0 && attempt.durationMs >= attempt.worker.durationMs);
   assert.ok(attempt.gate !== null && attempt.gate.durationMs > 0);
@@ -256,7 +328,17 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.match(pr.body, /\| 1 \| src\/value\.txt が ok になっている \| 合格 \| value は ok \|/);
   assert.match(pr.body, /\| 1 \| 完了 `[0-9a-f]{7}` \| 合格 \| 合格 \| 合格 \|/);
   assert.match(pr.body, /## 追加した依存とその理由\n\nなし/);
-  assert.equal(readFileSync(join(runDir, "pr-body.md"), "utf8"), pr.body);
+  // 合格の後の指摘：守りのものは PR に件数だけ、中身は端末と手元の記録に出す。文の中の書き方は働かせない
+  const section = /### 合格の後の指摘[\s\S]*?\n### /.exec(pr.body)?.[0] ?? "";
+  assert.match(section, /1\. \*\*保存したデータや入れた内容が失われる・壊れる\*\*/, result.detail);
+  assert.match(section, /起こし方：保存する → 同時にもう一度保存する/);
+  assert.match(section, /選んだ動きだと書いています：`app\/README\.md:3`/);
+  assert.match(section, /秘密の守りが破れるという指摘が 1 件あります/);
+  assert.match(section, /読めなかった指摘が 1 件/);
+  assert.doesNotMatch(section, /@someone|Closes #3/);
+  assert.doesNotMatch(pr.body, /ほかの人の記録を読める|番号を変えて開く/);
+  assert.match(result.stdout, /秘密の守りが破れる: ほかの人の記録を読める/, result.detail);
+  assert.match(pr.body, /claude が返した値の合計）: \$0\.85/);
 
   // 承認判定：規則に当たらないので自動マージしてよい。PR に印を付けず、判定を本文と実行記録に残す
   assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
@@ -302,6 +384,11 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);
   assert.equal(readFileSync(join(user, "app", "src", "value.txt"), "utf8").trim(), "base");
 
+  // 監査ログ：続きの起動が読んだものは載せるが、指摘の中身は載せない
+  const audit = readFileSync(join(runsDirOf(user), "..", "audit", "audit.jsonl"), "utf8");
+  assert.match(audit, /"followUp":/);
+  assert.doesNotMatch(audit, /ほかの人の記録を読める|入力が消える/);
+
   // もう一度動かしても、PR が開いている #2 は取り込み直さない（Issue はマージまで開いている）
   const again = s.run();
   assert.equal(again.status, 0, again.detail);
@@ -309,6 +396,13 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(s.calls().length, 2);
   assert.equal(s.state().pullRequests?.length, 1);
 });
+
+/** 評価役の中で動かす。合格の後の指摘の出力先に、先にファイルを置く */
+const BLOCK_FINDINGS = `const { mkdirSync, writeFileSync } = require("node:fs");
+const git = require("node:child_process").execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+const dir = git + "/okloom/runs/" + process.env.OKLOOM_EVALUATOR_RUN_ID + "/findings-2";
+mkdirSync(dir);
+writeFileSync(dir + "/x", "");`;
 
 test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる。okloom:no-auto-merge などのラベルがあれば、effort を上げて並列せず、自動マージせずに人に回す（#288）。差分に見えない文字を足せば、場所と番号を載せて人に回す（#481）", () => {
   const labels = ["okloom", "example:app", "security", "okloom:no-auto-merge"];
@@ -339,7 +433,8 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
         ],
         result: "あ\ufe01\u{e0101} を足しました",
       },
-      evaluator(true),
+      // 合格の後の指摘の出力先を、使えない状態にする（#487）
+      { ...evaluator(true), commands: [[process.execPath, "-e", BLOCK_FINDINGS]] },
     ],
   );
   // --no-merge を付けない。ラベルがなければ自動マージに進む変更でも、マージしない
@@ -390,6 +485,13 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   );
   assert.match(pr.body, /\| 2 \| 完了 `[0-9a-f]{7}` \| 合格 \| 合格 \| 合格 \|/);
   assert.match(pr.body, /2 回目で合格/);
+  // 合格の後の指摘を聞く準備が失敗しても、合格のまま PR まで進み、理由は手元にだけ残す（#487）
+  assert.equal(s.resumes().length, 0, result.detail);
+  assert.equal(summary.reviewFindings.status, "unavailable");
+  assert.equal(summary.reviewFindings.kind, "exception");
+  assert.match(summary.reviewFindings.reason, /findings-2/);
+  assert.match(pr.body, /聞けませんでした（聞く準備か記録で失敗しました）/);
+  assert.doesNotMatch(pr.body, /findings-2/);
   assert.equal(pr.headCommit, git(["rev-parse", "HEAD"], summary.worktree));
   // 人が付けたラベルは Okloom が外さない
   assert.deepEqual(s.issue(7)?.labels, labels);
@@ -453,6 +555,23 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
       name,
     );
   }
+});
+
+test("合格の後の指摘を聞く間にコミットが足されたら、PR を作らずに人に回す（#487）", () => {
+  const s = scenario(
+    "findings-commit",
+    [issueOf(487, "value を ok にする")],
+    [worker("ok"), evaluator(true)],
+    {},
+    "app",
+    {},
+    { commands: [["git", "commit", "--quiet", "--allow-empty", "-m", "後から足す"]] },
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 1, result.detail);
+  assert.deepEqual(s.state().pullRequests ?? [], [], result.detail);
+  assert.deepEqual(s.issue(487)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
+  assert.match(s.issue(487)?.comments?.at(-1) ?? "", /元に戻せなかったので、PR を作りませんでした/);
 });
 
 test("3 回不合格：①・③・② の理由を順に渡し、上限で Issue にラベルとまとめのコメントを付けて止まる", () => {

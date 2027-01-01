@@ -19,6 +19,7 @@ import {
   type InspectionContext,
   type InspectionResult,
   inspectTrace,
+  mergeInspections,
   runsCommand,
   snapshotEvidence,
   stopHookSummaryOf,
@@ -388,6 +389,21 @@ test("tallyInspections は役と観点ごとに数え、観点の一覧の順に
     ],
   );
   assert.ok(TRACE_INSPECTIONS.every((inspection) => inspection.roles.length > 0));
+
+  // 合格の後の指摘の分は、同じ試行の同じ観点と 1 つにまとめ、満たさなかったものを残す（#487）
+  const first = [result("evaluator", "hook_blocked", "pass"), result("worker", "a", "pass")];
+  assert.deepEqual(mergeInspections(first, [result("evaluator", "hook_blocked", "pass")]), first);
+  assert.deepEqual(
+    mergeInspections(first, [
+      result("evaluator", "hook_blocked", "fail"),
+      result("evaluator", "a", "pass"),
+    ]),
+    [
+      result("evaluator", "hook_blocked", "fail"),
+      result("worker", "a", "pass"),
+      result("evaluator", "a", "pass"),
+    ],
+  );
 });
 
 test("保護されたパス：リンク越しのプロジェクトで、ツールの引数が実体のパスでも見分ける（macOS の /var → /private/var と同じ形）", () => {

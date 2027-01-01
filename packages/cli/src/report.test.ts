@@ -17,6 +17,7 @@ import {
   PR_BODY_MAX_CHARS,
   pullRequestTitle,
 } from "./report.ts";
+import { parseFindings } from "./review-findings.ts";
 
 const base = "0123456789abcdef0123456789abcdef01234567";
 
@@ -307,6 +308,48 @@ test("依存の定義ファイルが変わっていなければ、追加した�
   });
   assert.match(body, /## 追加した依存とその理由\n\nなし/);
   assert.match(body, /判定：\*\*自動マージしてよい\*\*/);
+});
+
+test("合格の後の指摘が上限いっぱいでも、証拠の表と後ろの節は削られず、入らない指摘は件数に数える（#487）", () => {
+  const long = (char: string) => Array.from({ length: 30 }, () => char.repeat(2_000));
+  const parsed = parseFindings(
+    JSON.stringify({
+      findings: Array.from({ length: 60 }, () => ({
+        what: "*".repeat(2_000),
+        steps: long("_"),
+        code: long("`"),
+        impact: "data_loss",
+        origin: "before",
+        chosen: long("`"),
+      })),
+    }),
+    (text) => text,
+  );
+  assert.ok(parsed);
+  const many = { ...input, gate: gate(50) };
+  const evidenceIn = (body: string): number =>
+    body.match(/^\| .*shot-\d+\.png.*\|$/gm)?.length ?? 0;
+  const body = formatPullRequestBody({
+    ...many,
+    reviewFindings: {
+      status: "asked",
+      kind: null,
+      reason: null,
+      attempt: 1,
+      dir: "findings-1",
+      durationMs: 1,
+      costUsd: 1,
+      ...parsed,
+    },
+  });
+  const section = /### 合格の後の指摘[\s\S]*?(?=\n### |\n## )/.exec(body)?.[0] ?? "";
+  assert.ok(section.length > 1_000 && section.length < 10_000, String(section.length));
+  const shown = section.match(/^\d+\. /gm)?.length ?? 0;
+  assert.ok(shown >= 1, section);
+  assert.match(section, new RegExp(`ほかに ${50 - shown} 件あります`));
+  assert.ok(evidenceIn(body) >= 50, String(evidenceIn(body)));
+  assert.equal(evidenceIn(body), evidenceIn(formatPullRequestBody(many)));
+  assert.match(body, /### 各回の結果[\s\S]*## 追加した依存とその理由[\s\S]*Okloom が作成しました/);
 });
 
 test("作業役の応答や証拠が多くても、本文は GitHub の上限に収まる", () => {

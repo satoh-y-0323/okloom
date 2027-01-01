@@ -572,6 +572,8 @@ export function scenario(
   extra: Pick<FakeGhState, "permissions" | "issueEdits" | "viewer"> = {},
   project = "app",
   env: Readonly<Record<string, string>> = {},
+  /** 会話の続き（合格の後の指摘。#487）への応答。省けば、指摘のない応答 */
+  resume?: FakeRun,
 ) {
   const dir = join(workDir, name);
   mkdirSync(dir, { recursive: true });
@@ -585,8 +587,15 @@ export function scenario(
   writeFileSync(ghState, JSON.stringify(initial));
   writeFileSync(
     script,
-    JSON.stringify(Array.isArray(runs) ? { runs } : { runs: [], byPrompt: runs }),
+    JSON.stringify({ ...(Array.isArray(runs) ? { runs } : { runs: [], byPrompt: runs }), resume }),
   );
+  const callsIn = (file: string): FakeCall[] =>
+    existsSync(file)
+      ? readFileSync(file, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as FakeCall)
+      : [];
   const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
   // 確かめが合わなかったときは `detail`（起動の結果と、この起動の間の偽の gh・偽の claude の呼び出し）を失敗の文に渡す
   const cli = (...args: string[]): CliRun =>
@@ -618,13 +627,9 @@ export function scenario(
         .split("\n")
         .filter(Boolean)
         .map((line) => (JSON.parse(line) as { args: string[] }).args),
-    calls: (): FakeCall[] =>
-      existsSync(`${script}.calls.jsonl`)
-        ? readFileSync(`${script}.calls.jsonl`, "utf8")
-            .split("\n")
-            .filter(Boolean)
-            .map((line) => JSON.parse(line) as FakeCall)
-        : [],
+    calls: () => callsIn(`${script}.calls.jsonl`),
+    /** 会話の続きの起動 */
+    resumes: () => callsIn(`${script}.resumes.jsonl`),
     /** 偽の claude が、作業役と評価役の環境で動かしたコマンド（台本の tryCommands）の名前と終了コード */
     tries: () =>
       existsSync(`${script}.tries.jsonl`)

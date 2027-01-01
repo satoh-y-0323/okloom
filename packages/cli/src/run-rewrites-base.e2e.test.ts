@@ -28,19 +28,30 @@ const withE2e = (code: string, files: Record<string, string> = {}) => ({
   ...files,
 });
 
-test("E2E が変更に含まれないファイルを書き換えたら、ベースのコミットの E2E と比べ、変わらなければ評価役に確かめさせて人に回す。評価役が動かし直して違う中身になったことも示す", () => {
-  const code = `if (existsSync("extra.json")) writeFileSync("gen.txt", "e2e\\n");`;
-  const f = fixture("e2e-new", withE2e(code));
+test("E2E が変更に含まれないファイルを書き換えたら、ベースのコミットの E2E と比べ、変わらなければ評価役に確かめさせて人に回す。評価役が動かし直して違う中身になったことも、合格の後の指摘を聞く間のものも含めて示す", () => {
+  const code = `if (existsSync("extra.json")) for (const f of ["gen.txt", "gen2.txt"]) writeFileSync(f, "e2e\\n");`;
+  const f = fixture("e2e-new", withE2e(code, { "app/gen2.txt": "コミット\n" }));
   f.gh([issueOf(1)]);
-  const differ = 'require("node:fs").writeFileSync("gen.txt", "違う中身")';
-  const result = runSync(f, "app", [
-    workerWith("ok", { "extra.json": "{}\n" }),
-    { ...evaluator, commands: [[process.execPath, "-e", differ]] },
-  ]);
+  const differ = (file: string) => [
+    [process.execPath, "-e", `require("node:fs").writeFileSync("${file}", "違う中身")`],
+  ];
+  const result = runSync(
+    f,
+    "app",
+    [workerWith("ok", { "extra.json": "{}\n" }), { ...evaluator, commands: differ("gen.txt") }],
+    [],
+    {},
+    {
+      commands: differ("gen2.txt"),
+      structuredOutput: { summary: JSON.stringify({ findings: [], looked: "" }) },
+    },
+  );
   assert.deepEqual(rewrittenItems(f, result), [
     "E2E: app/gen.txt（ベースのコミットの E2E では変わらないファイル）",
-    // 評価役の後の中身が、検証ゲートの記録と違う（#469）
+    "E2E: app/gen2.txt（ベースのコミットの E2E では変わらないファイル）",
+    // 評価役の後の中身が、検証ゲートの記録と違う（#469）。gen2.txt は、合格の後の指摘を聞く間（#487）
     "評価役: app/gen.txt（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）",
+    "評価役: app/gen2.txt（合格の後の指摘を聞く間に、検証ゲートのときと違う中身に書き換わったファイル）",
   ]);
   const { baseRewrites } = runOf(f, 1);
   assert.deepEqual([baseRewrites?.e2e?.paths, baseRewrites?.e2e?.reason], [[], null]);

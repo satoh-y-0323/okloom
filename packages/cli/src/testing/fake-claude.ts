@@ -15,7 +15,10 @@
  * `leaveProcesses` があれば、作業ディレクトリで終わらないプロセスを起動したまま終わる（作業役がテストで起動した
  * サーバーを残した場面。M5 #185）。`orphan: true` なら途中の親を挟み、その親を先に終わらせて孤児にする。
  *
- * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
+ * 会話の続き（`--resume`）の起動は runs を使わず、台本の resume（なければ指摘のない応答）を返し、呼び出しは
+ * <台本>.resumes.jsonl に残す（#487）。
+ *
+ * ほかの起動のたびに、台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
  * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。台本の byPrompt のキーのどれかがプロンプトに
  * 含まれる起動は、runs の代わりにそのキーの台本を、同じキーに当たった前の起動の数で使う（同時に動く起動の
  * 順番に左右されずに、Issue ごとの台本を決めるため）。選んだ run に `ifFile` があり、そのファイル（作業ディレクトリ
@@ -162,6 +165,8 @@ export type FakeScript = {
    * テスト用。例：キー「Issue #2 を」で Issue #2 の作業役と評価役の台本を分ける）
    */
   readonly byPrompt?: Readonly<Record<string, readonly FakeRun[]>>;
+  /** 会話の続き（`--resume`。合格の後の指摘。#487）の起動に使う run。既定は、指摘のない応答 */
+  readonly resume?: FakeRun;
 };
 
 export type FakeCall = {
@@ -608,6 +613,11 @@ function checkConnectorsOff(args: readonly string[]): void {
   }
 }
 
+/** 会話の続きへの、指摘のない応答 */
+const NO_FINDINGS: FakeRun = {
+  structuredOutput: { summary: JSON.stringify({ findings: [], looked: "" }) },
+};
+
 function main(): void {
   const args = process.argv.slice(2);
   const { script, path } = loadScript();
@@ -667,10 +677,11 @@ function main(): void {
   );
   const connectorsEnv = process.env.ENABLE_CLAUDEAI_MCP_SERVERS ?? null;
   const call: FakeCall = { args, cwd: process.cwd(), prompt, env, gitEnv, connectorsEnv };
-  appendFileSync(callsFile, `${JSON.stringify(call)}\n`);
+  const resumed = args.includes("--resume");
+  appendFileSync(resumed ? `${path}.resumes.jsonl` : callsFile, `${JSON.stringify(call)}\n`);
 
   const runs = key === undefined ? script.runs : (script.byPrompt?.[key] ?? []);
-  const run = runs[index];
+  const run = resumed ? (script.resume ?? NO_FINDINGS) : runs[index];
   if (run === undefined) {
     fail(
       `台本の ${key === undefined ? "runs" : `byPrompt「${key}」`} を使い切りました（${index + 1} 回目の起動）`,

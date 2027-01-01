@@ -58,6 +58,7 @@ test("observe：①③ と hook が落ちても止めずに PR を作り、止�
   );
   const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.detail);
+  assert.deepEqual(s.resumes(), [], "不合格の評価役に、合格の後の指摘を聞いた（#487）");
   // やり直さない（作業役と評価役を 1 回ずつ）
   assert.equal(s.calls().length, 2);
   assert.match(

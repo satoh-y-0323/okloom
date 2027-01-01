@@ -571,8 +571,10 @@ function activityOf(
   attempt: AttemptRecord,
   role: "worker" | "evaluator",
   projectDir: string,
+  /** 同じ役の何番目の起動か。評価役の 2 番目は、合格の後の指摘（#487） */
+  nth = 0,
 ): { [key: string]: JsonValue } | null {
-  const ref = attempt.traces.find((t) => t.role === role);
+  const ref = attempt.traces.filter((t) => t.role === role)[nth];
   if (ref === undefined) return null;
   const read = readTraceFile(join(dir, ref.file));
   if (!read.ok) return { unreadable: `トレース ${ref.file} を読めません: ${read.reason}` };
@@ -765,6 +767,10 @@ export function runCandidates(loaded: LoadedRun, repoRoot: string): Candidate[] 
                   status: attempt.evaluator.status,
                   reason: short(attempt.evaluator.reason),
                   activity: activityOf(dir, attempt, "evaluator", projectDir),
+                  // 合格の後の指摘を聞いた起動（#487）。読んだパスと動かしたコマンドだけで、指摘の中身は入れない
+                  ...(attempt.traces.filter((t) => t.role === "evaluator").length > 1
+                    ? { followUp: activityOf(dir, attempt, "evaluator", projectDir, 1) }
+                    : {}),
                 },
           hooks: hooksOf(projectDir, attempt, loaded.preToolUseHook, loaded.stopHook),
         },

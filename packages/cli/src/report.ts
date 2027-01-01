@@ -36,6 +36,7 @@ import {
   totalCostUsd,
 } from "./records.ts";
 import { redactBeforeCut } from "./redact.ts";
+import { formatFindingsSection, type ReviewFindingsRecord } from "./review-findings.ts";
 import { formatSandboxSection, type SandboxRecord } from "./sandbox.ts";
 import { formatStagingSection, type StagingRecord } from "./staging.ts";
 import { formatTestQualitySection, type TestQualityResult } from "./test-quality.ts";
@@ -205,6 +206,8 @@ export type PullRequestInput = {
   readonly staging?: StagingRecord | null;
   /** テストの品質の硬いルールの結果（#347）。動かしていなければ null か省略 */
   readonly testQuality?: TestQualityResult | null;
+  /** 合格の後の指摘（run.json の reviewFindings。#487）。聞いていなければ省略 */
+  readonly reviewFindings?: ReviewFindingsRecord;
   /** check と E2E の時間を過去の実行と比べた結果（#466）。比べていなければ省略 */
   readonly testTimes?: TestTimesReport;
   /** 作業役を起動する前のベースの check（decisions.md「#321」）。明示で飛ばしたら、そのことを本文に残す */
@@ -349,10 +352,14 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     `Okloom が作成しました（実行 ID \`${input.runId}\`）。`,
   ];
-  const evaluationText =
+  const evaluationText = [
     evaluation === null
       ? "### 評価役：動かしていません（設定の modes.evaluator が off）"
-      : formatEvaluationReport(evaluation);
+      : formatEvaluationReport(evaluation),
+    ...(input.reviewFindings === undefined
+      ? []
+      : ["", formatFindingsSection(input.reviewFindings)]),
+  ].join("\n");
   const fixed = [...head, ...tail].join("\n").length + evaluationText.length + 4;
   const gateText = formatGateReport(gate, Math.max(2_000, PR_BODY_MAX_CHARS - fixed - 200));
   const body = redactBeforeCut([...head, gateText, "", evaluationText, ...tail].join("\n"));
@@ -379,6 +386,8 @@ export type HandOffInput = {
   readonly attempts: readonly AttemptRecord[];
   /** 起動の前のログインの更新（run.json の loginRefreshes）。費用に数える */
   readonly loginRefreshes?: readonly LoginRefreshRecord[];
+  /** 合格の後の指摘（run.json の reviewFindings）。費用にだけ数える */
+  readonly reviewFindings?: ReviewFindingsRecord;
   /** 人に回した理由の 1 文 */
   readonly headline: string;
   /** ブランチを push したか（PR の作成だけが失敗したとき true） */

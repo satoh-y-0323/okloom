@@ -30,9 +30,9 @@
  */
 
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
-import { type ClaudeFailureKind, runClaude } from "./claude.ts";
+import { type ClaudeFailureKind, type ClaudeRun, runClaude } from "./claude.ts";
 import { contentMarkOf, judgedPatch, returnToJudged } from "./commit-view.ts";
 import { type Effort, isEvidencePath } from "./config.ts";
 import {
@@ -352,10 +352,18 @@ export type RestoredFiles = {
 
 /** 承認判定で人に回す、評価役の後に戻したファイル（1 行ずつ）。差分に含まれるものは、検証ゲートの記録から人に回る */
 export function restoredToReview(evaluation: EvaluationResult | null): string[] {
-  return (evaluation?.restored?.differed ?? []).map(
-    (path) =>
-      `評価役: ${visiblePath(path)}（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）`,
-  );
+  const during = evaluation?.restored?.differed ?? [];
+  const after = (evaluation?.restoredAfterPass?.differed ?? []).filter((p) => !during.includes(p));
+  return [
+    ...during.map(
+      (path) =>
+        `評価役: ${visiblePath(path)}（評価役が動かし直したテストが、検証ゲートのときと違う中身に書き換えたファイル）`,
+    ),
+    ...after.map(
+      (path) =>
+        `評価役: ${visiblePath(path)}（合格の後の指摘を聞く間に、検証ゲートのときと違う中身に書き換わったファイル）`,
+    ),
+  ];
 }
 
 export type EvaluationResult = {
@@ -372,6 +380,8 @@ export type EvaluationResult = {
   readonly problems: readonly string[];
   /** 評価役が動かし直したテストが書き換え、判定するコミットの中身に戻したファイル（#469）。なければ省略 */
   readonly restored?: RestoredFiles;
+  /** 合格の後の指摘を聞く間に書き換わって、戻したファイル（#487）。判定の後なので、判定には関わらない */
+  readonly restoredAfterPass?: RestoredFiles;
   /**
    * 紐づかないテストを不合格に数えたか（modes.testQuality が enforce で testQuality.links が true。#347 の 4 つ目）。
    * この項目を足す前の記録にはない
@@ -1332,7 +1342,11 @@ function listTree(root: string, dir = root, out = new Map<string, string>()): Ma
   return out;
 }
 
-function snapshot(worktreeDir: string, gateOutDir: string, headCommit: string): Snapshot {
+function snapshot(
+  worktreeDir: string,
+  gateOutDirs: readonly string[],
+  headCommit: string,
+): Snapshot {
   return {
     head: git(["rev-parse", "HEAD"], worktreeDir).trim(),
     status: [
@@ -1343,7 +1357,11 @@ function snapshot(worktreeDir: string, gateOutDir: string, headCommit: string): 
         ...worktreeContentStatus(worktreeDir, headCommit),
       ]),
     ],
-    gateFiles: listTree(gateOutDir),
+    gateFiles: new Map(
+      gateOutDirs.flatMap((dir) =>
+        [...listTree(dir)].map(([path, stat]) => [`${basename(dir)}/${path}`, stat] as const),
+      ),
+    ),
   };
 }
 
@@ -1463,85 +1481,79 @@ export function evaluatorEnv(
   };
 }
 
+/** 完了条件と、判定させるもの・動かしてよいコマンド。最初の起動と続きの起動で同じものを使う */
+function askedOf(options: EvaluateOptions) {
+  return {
+    criteria: splitCriteria(options.sections.done),
+    baselineIds: options.gate.baselineChanges.map((change) => change.id),
+    e2eTestPaths: options.gate.e2eTestChanges.map((change) => change.path),
+    testIds: (options.testLinks?.tests ?? []).map((t) => t.id),
+    testCommands: [
+      ...new Set(
+        options.gate.commands
+          .filter((run) => run.stage === "check" || run.stage === "e2e")
+          .map((run) => run.command),
+      ),
+    ],
+  };
+}
+
 /**
- * 評価役を 1 回起動し、判定を返す。①② に合格していない結果を渡したときと、出力先が使えないときは
- * 例外を投げる。それ以外（起動の失敗、形の崩れ、書き換え）は例外にせず、不合格の結果で返す。
- * 結果は出力先の evaluation.json にも書く。
+ * worktree を判定するコミットの中身に戻してから評価役の claude を起動し、終わった後に worktree・HEAD・参照・検証ゲートの記録が
+ * 変わっていないかを確かめる。動かし直したテストの書き換えは戻す。戻せない変化は changes に入れる
  */
-export async function evaluate(options: EvaluateOptions): Promise<EvaluationResult> {
-  const startedAt = new Date();
-  if (!options.gate.ok) {
-    throw new Error("評価役は、検証ゲートの ①② に合格した後にだけ呼んでください");
-  }
+async function launchEvaluator(
+  options: EvaluateOptions,
+  asked: ReturnType<typeof askedOf>,
+  launch: {
+    readonly prompt: () => string;
+    readonly resume?: string;
+    /** worktree にあるはずのコミット。省けば判定するコミット */
+    readonly worktreeCommit?: string;
+    /** 前後で変わっていないかを一緒に確かめる、ほかの検証ゲートの記録の置き場所 */
+    readonly moreGateDirs?: readonly string[];
+    /** claude を起動する直前に呼ぶ */
+    readonly onLaunch?: () => void;
+  },
+): Promise<{
+  readonly run: ClaudeRun;
+  readonly changes: readonly string[];
+  readonly restored: RestoredFiles | null;
+}> {
   const worktreeDir = resolve(options.worktreeDir);
   const outDir = resolve(options.outDir);
   const gateOutDir = resolve(options.gate.outDir);
-  prepareOutDir(outDir, worktreeDir);
-  const projectAbs = resolve(worktreeDir, options.projectDir);
-
-  const criteria = splitCriteria(options.sections.done);
-  const baselineIds = options.gate.baselineChanges.map((change) => change.id);
-  const e2eTestPaths = options.gate.e2eTestChanges.map((change) => change.path);
-  const testIds = (options.testLinks?.tests ?? []).map((t) => t.id);
-  const requireTestLinks = testIds.length > 0 && options.testLinks?.enforce === true;
-  const testCommands = [
-    ...new Set(
-      options.gate.commands
-        .filter((run) => run.stage === "check" || run.stage === "e2e")
-        .map((run) => run.command),
-    ),
-  ];
   const { headCommit } = options;
+  const worktreeCommit = launch.worktreeCommit ?? headCommit;
   const fromSetup = options.gate.rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
-  await returnToJudged(worktreeDir, headCommit, fromSetup);
+  await returnToJudged(worktreeDir, worktreeCommit, fromSetup);
   const look = (): Snapshot =>
-    withoutEvidence(snapshot(worktreeDir, gateOutDir, headCommit), options.gate);
+    withoutEvidence(
+      snapshot(
+        worktreeDir,
+        [gateOutDir, ...(launch.moreGateDirs ?? []).map((dir) => resolve(dir))],
+        worktreeCommit,
+      ),
+      options.gate,
+    );
   const before = look();
-  const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
-  const fullDiff = judged.patch;
-  const diff =
-    fullDiff.length > DIFF_MAX_CHARS
-      ? `${fullDiff.slice(0, DIFF_MAX_CHARS)}\n…（以下省略。全体は「使えるもの」の git diff で読めます）`
-      : fullDiff;
-  const prompt = buildEvaluatorPrompt({
-    issue: options.issue,
-    sections: options.sections,
-    incident: options.incident ?? null,
-    ...(options.investigation === undefined
-      ? {}
-      : { investigation: options.investigation.section }),
-    criteria,
-    baseRef: options.baseRef,
-    headCommit,
-    projectDir: options.projectDir,
-    diffStat: judged.stat,
-    diff,
-    gateReport: formatGateReport(options.gate),
-    ...(options.testQuality === undefined ? {} : { testQuality: options.testQuality }),
-    gate: options.gate,
-    gateOutDir,
-    testCommands,
-    testKeysWithheld: testKeysOf(options.env ?? process.env).passed.length > 0,
-    baselineIds,
-    e2eTestChanges: options.gate.e2eTestChanges,
-    reproduction: options.gate.reproduction,
-    ...(options.testLinks === undefined ? {} : { testLinks: options.testLinks }),
-    ...(options.budget === undefined ? {} : { budget: options.budget }),
-  });
+  const prompt = launch.prompt();
 
   // 検証のコマンドの後にも、利用者の clone の参照が想定のとおりかを確かめる（#446）
-  assertRefsExpected(worktreeDir, headCommit);
+  assertRefsExpected(worktreeDir, worktreeCommit);
+  launch.onLaunch?.();
   const run = await runClaude({
-    cwd: projectAbs,
+    cwd: resolve(worktreeDir, options.projectDir),
     prompt,
+    ...(launch.resume === undefined ? {} : { resume: launch.resume }),
     timeoutMs: options.timeoutMs ?? DEFAULT_EVALUATOR_TIMEOUT_MS,
     agent: EVALUATOR_AGENT,
     tools: EVALUATOR_TOOLS,
-    allowedTools: evaluatorAllowedTools(options.baseRef, headCommit, testCommands),
+    allowedTools: evaluatorAllowedTools(options.baseRef, headCommit, asked.testCommands),
     permissionMode: "dontAsk",
     addDirs:
       options.investigation === undefined ? [gateOutDir] : [gateOutDir, options.investigation.dir],
-    jsonSchema: verdictSchema(baselineIds, e2eTestPaths, testIds),
+    jsonSchema: verdictSchema(asked.baselineIds, asked.e2eTestPaths, asked.testIds),
     // 作業役がコミットした .claude/settings.json などのプロジェクトの設定（許可・hook）を効かせない
     settingSources: ["user"],
     strictMcpConfig: true,
@@ -1562,25 +1574,128 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });
 
-  let changes: string[];
-  let restored: RestoredFiles | null = null;
   try {
     const after = look();
-    changes = compareSnapshots(before, after);
-    const files =
+    const changes = compareSnapshots(before, after);
+    const restored =
       changes.length === 0 ? null : restorableChanges(worktreeDir, before, after, options.gate);
-    if (files !== null) {
-      // 評価役が動かし直したテストの書き換え。戻した後に、HEAD・参照・git の設定も含めて、前と同じになったことを確かめる
-      await returnToJudged(worktreeDir, headCommit, fromSetup);
-      assertRefsExpected(worktreeDir, headCommit);
-      changes = compareSnapshots(before, look());
-      restored = files;
-    }
+    if (restored === null) return { run, changes, restored };
+    // 評価役が動かし直したテストの書き換え。戻した後に、HEAD・参照・git の設定も含めて、前と同じになったことを確かめる
+    await returnToJudged(worktreeDir, worktreeCommit, fromSetup);
+    assertRefsExpected(worktreeDir, worktreeCommit);
+    return { run, changes: compareSnapshots(before, look()), restored };
   } catch (error) {
-    changes = [
+    const changes = [
       `評価の後の worktree を読めないか、元に戻せません: ${error instanceof Error ? error.message : String(error)}`,
     ];
+    return { run, changes, restored: null };
   }
+}
+
+/** 続きの起動の結果。判定の欄は読まないので、ここには合否がない */
+export type ContinuedEvaluation = {
+  /** claude が最後まで動かなければ、その種類と理由 */
+  readonly failure: { readonly kind: string; readonly reason: string } | null;
+  /** 応答の summary の欄。なければ null */
+  readonly text: unknown;
+  /** claude が返した費用。最初の起動の分を含む。返さなければ null */
+  readonly totalCostUsd: number | null;
+  /** 起動の前後で変わって、戻せなかったもの。なければ空 */
+  readonly changes: readonly string[];
+  /** 動かし直したテストが書き換え、戻したファイル。なければ null */
+  readonly restored: RestoredFiles | null;
+  readonly trace: Trace | null;
+  readonly leftoverProcesses: LeftoverSweep | null;
+  readonly durationMs: number;
+};
+
+/**
+ * 終わった評価役の会話の続きを 1 回起動する（decisions.md「#487」）。キャッシュが効くように、応答の形・ツール・許可・渡す場所は
+ * 最初の起動と同じにし、最初の起動と同じ確かめを通す。応答は summary の欄だけを返す
+ */
+export async function continueEvaluation(
+  options: EvaluateOptions & {
+    readonly sessionId: string;
+    readonly prompt: string;
+    readonly worktreeCommit: string;
+    readonly moreGateDirs?: readonly string[];
+    readonly onLaunch?: () => void;
+  },
+): Promise<ContinuedEvaluation> {
+  prepareOutDir(resolve(options.outDir), resolve(options.worktreeDir));
+  const { run, changes, restored } = await launchEvaluator(options, askedOf(options), {
+    prompt: () => options.prompt,
+    resume: options.sessionId,
+    worktreeCommit: options.worktreeCommit,
+    ...(options.moreGateDirs === undefined ? {} : { moreGateDirs: options.moreGateDirs }),
+    ...(options.onLaunch === undefined ? {} : { onLaunch: options.onLaunch }),
+  });
+  const answer = run.output?.structuredOutput;
+  return {
+    failure: run.ok ? null : { kind: run.kind, reason: run.reason },
+    text: isRecord(answer) ? answer.summary : null,
+    totalCostUsd: run.output?.costUsd ?? null,
+    changes,
+    restored,
+    trace: run.trace,
+    leftoverProcesses: run.record.leftoverProcesses,
+    durationMs: run.record.durationMs,
+  };
+}
+
+/**
+ * 評価役を 1 回起動し、判定を返す。①② に合格していない結果を渡したときと、出力先が使えないときは
+ * 例外を投げる。それ以外（起動の失敗、形の崩れ、書き換え）は例外にせず、不合格の結果で返す。
+ * 結果は出力先の evaluation.json にも書く。
+ */
+export async function evaluate(options: EvaluateOptions): Promise<EvaluationResult> {
+  const startedAt = new Date();
+  if (!options.gate.ok) {
+    throw new Error("評価役は、検証ゲートの ①② に合格した後にだけ呼んでください");
+  }
+  const worktreeDir = resolve(options.worktreeDir);
+  const outDir = resolve(options.outDir);
+  const gateOutDir = resolve(options.gate.outDir);
+  prepareOutDir(outDir, worktreeDir);
+
+  const asked = askedOf(options);
+  const { criteria, baselineIds, e2eTestPaths, testIds } = asked;
+  const requireTestLinks = testIds.length > 0 && options.testLinks?.enforce === true;
+  const { headCommit } = options;
+  const prompt = (): string => {
+    const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
+    const fullDiff = judged.patch;
+    const diff =
+      fullDiff.length > DIFF_MAX_CHARS
+        ? `${fullDiff.slice(0, DIFF_MAX_CHARS)}\n…（以下省略。全体は「使えるもの」の git diff で読めます）`
+        : fullDiff;
+    return buildEvaluatorPrompt({
+      issue: options.issue,
+      sections: options.sections,
+      incident: options.incident ?? null,
+      ...(options.investigation === undefined
+        ? {}
+        : { investigation: options.investigation.section }),
+      criteria,
+      baseRef: options.baseRef,
+      headCommit,
+      projectDir: options.projectDir,
+      diffStat: judged.stat,
+      diff,
+      gateReport: formatGateReport(options.gate),
+      ...(options.testQuality === undefined ? {} : { testQuality: options.testQuality }),
+      gate: options.gate,
+      gateOutDir,
+      testCommands: asked.testCommands,
+      testKeysWithheld: testKeysOf(options.env ?? process.env).passed.length > 0,
+      baselineIds,
+      e2eTestChanges: options.gate.e2eTestChanges,
+      reproduction: options.gate.reproduction,
+      ...(options.testLinks === undefined ? {} : { testLinks: options.testLinks }),
+      ...(options.budget === undefined ? {} : { budget: options.budget }),
+    });
+  };
+  const { run, changes, restored } = await launchEvaluator(options, asked, { prompt });
 
   type Decision = Pick<EvaluationResult, "status" | "reason" | "verdict" | "problems">;
   const decide = (): Decision => {
@@ -1713,10 +1828,10 @@ export function describeTestLink(link: TestLink): string {
 /** 判定を、PR の本文に載せる Markdown にする */
 export function formatEvaluationReport(result: EvaluationResult): string {
   const lines = [`### 評価役：${STATUS_LABELS[result.status]}`, ""];
-  const { restored } = result;
+  const { restored, restoredAfterPass } = result;
+  const names = (paths: readonly string[]): string =>
+    `${paths.slice(0, REWRITES_SHOWN).map(codePath).join("、")}${paths.length > REWRITES_SHOWN ? ` ほか ${paths.length - REWRITES_SHOWN} 件` : ""}`;
   if (restored !== undefined) {
-    const names = (paths: readonly string[]): string =>
-      `${paths.slice(0, REWRITES_SHOWN).map(codePath).join("、")}${paths.length > REWRITES_SHOWN ? ` ほか ${paths.length - REWRITES_SHOWN} 件` : ""}`;
     lines.push(
       "評価役が動かし直したテストが次のファイルを書き換えたので、コミットの中身に戻しました。",
       "",
@@ -1731,6 +1846,13 @@ export function formatEvaluationReport(result: EvaluationResult): string {
             `- 検証ゲートのときと違う中身になったファイル: ${names(restored.differed)}（評価役は、書き換わった後の中身を読んで判定したかもしれません）`,
           ]),
       ...(restored.others.length === 0 ? [] : [`- ほかのファイル: ${names(restored.others)}`]),
+      "",
+    );
+  }
+  if (restoredAfterPass !== undefined) {
+    const { overlapping, differed, others } = restoredAfterPass;
+    lines.push(
+      `合格の後の指摘を聞く間に次のファイルが書き換わったので、コミットの中身に戻しました。判定の後なので、判定には関わりません: ${names([...new Set([...overlapping, ...differed, ...others])])}`,
       "",
     );
   }

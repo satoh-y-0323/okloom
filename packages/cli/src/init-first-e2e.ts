@@ -331,6 +331,7 @@ function firstE2eConfigOf(
     e2e: { commands: [verify], evidence: [FIRST_E2E_EVIDENCE_DIR], tests: [], platforms: {} },
     approval: null,
     vulnerabilityAlerts: { enabled: false },
+    reviewFindings: { enabled: false },
     incident: null,
     investigation: null,
     perf: null,

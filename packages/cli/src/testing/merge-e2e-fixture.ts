@@ -218,9 +218,10 @@ export function runArgs(
   script = "claude-script.json",
   extraArgs: readonly string[] = [],
   extraEnv: Record<string, string> = {},
+  resume?: FakeRun,
 ) {
   const scriptPath = join(f.dir, script);
-  writeFileSync(scriptPath, JSON.stringify({ runs }));
+  writeFileSync(scriptPath, JSON.stringify({ runs, resume }));
   // 同じ場所で続けて動かすときは、台本を始めから使う（偽の claude は、呼び出しの記録の行数で進む）
   rmSync(`${scriptPath}.calls.jsonl`, { force: true });
   return {
@@ -250,8 +251,11 @@ export function runSync(
   runs: FakeRun[],
   extraArgs: readonly string[] = [],
   extraEnv: Record<string, string> = {},
+  /** 合格の後の指摘（#487）への応答。省けば、指摘のない応答 */
+  resume?: FakeRun,
 ): CliRun {
-  const { args, options } = runArgs(f, project, runs, "claude-script.json", extraArgs, extraEnv);
+  const script = "claude-script.json";
+  const { args, options } = runArgs(f, project, runs, script, extraArgs, extraEnv, resume);
   return runCli(args, options);
 }
 

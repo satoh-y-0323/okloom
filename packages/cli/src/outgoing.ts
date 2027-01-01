@@ -43,11 +43,16 @@ type TextKind = {
 
 export type Outgoing = (text: string, kind: TextKind) => OutgoingText;
 
-/** 置き場所に書く文を通す関数を作る。通した文をもう一度通しても変わらない */
-export function createOutgoing(options: OutgoingOptions): Outgoing {
+/** 秘密・手元のパス・見えない文字を直す関数を作る。手元の記録と端末に出す文にも使う */
+export function createTextCleaner(options: OutgoingOptions): (text: string) => string {
   const redact = createRedactor(process.env, options.env ?? {});
   const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
-  const hide = (text: string): string => showHidden(hidePaths(redact(text)));
+  return (text) => showHidden(hidePaths(redact(text)));
+}
+
+/** 置き場所に書く文を通す関数を作る。通した文をもう一度通しても変わらない */
+export function createOutgoing(options: OutgoingOptions): Outgoing {
+  const hide = createTextCleaner(options);
   return (text, kind) => {
     // 残すものを私用の文字に置き換えておく。元の文にある私用の文字は、取り違えないように消す
     const kept: { readonly holder: string; readonly text: string }[] = [];
@@ -276,7 +281,7 @@ function inertCode(text: string): string {
 }
 
 /** 文のすべての書き方を直す */
-function inert(text: string): string {
+export function inert(text: string): string {
   return inertCode(text)
     .replace(/(?<![A-Za-z0-9])@(?=[A-Za-z0-9_/])/g, `@${BREAK}`)
     .replace(/<(?=[!?])/g, `<${BREAK}`)
