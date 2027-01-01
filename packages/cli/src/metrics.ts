@@ -43,6 +43,7 @@ import {
   runsDirOf,
   totalCostUsd,
 } from "./records.ts";
+import { FINDING_IMPACTS, type FindingImpact, IMPACT_LABELS } from "./review-findings.ts";
 import type {
   StagingCleanupStatus,
   StagingIdentityStatus,
@@ -54,7 +55,7 @@ import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 8;
+export const METRICS_VERSION = 9;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -297,6 +298,13 @@ export type Metrics = {
   };
   /** check と E2E の時間を、条件の同じ実行どうしで比べたもの（#466。版 8 で足した） */
   readonly testTimes: TestTimes;
+  /** 合格の後の指摘（#487。版 9 で足した）を聞けた・聞けなかった実行の数と、影響ごとの指摘の数 */
+  readonly reviewFindings: {
+    readonly asked: number;
+    readonly unavailable: number;
+    readonly byImpact: Readonly<Record<FindingImpact, number>>;
+    readonly dropped: number;
+  };
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
 };
@@ -503,6 +511,24 @@ function perfMetricsOf(run: RunRecord): PerfMetrics | null {
   };
 }
 
+function findingsTallyOf(runs: readonly RunRecord[]): Metrics["reviewFindings"] {
+  const records = runs.flatMap((run) => run.reviewFindings ?? []);
+  const findings = records.flatMap((record) => record.findings);
+  const count = (impact: FindingImpact): number =>
+    findings.filter((finding) => finding.impact === impact).length;
+  return {
+    asked: records.filter((record) => record.status === "asked").length,
+    unavailable: records.filter((record) => record.status === "unavailable").length,
+    byImpact: {
+      guard: count("guard"),
+      data_loss: count("data_loss"),
+      irreversible: count("irreversible"),
+      other: count("other"),
+    },
+    dropped: records.reduce((sum, record) => sum + record.dropped, 0),
+  };
+}
+
 /**
  * ステージングの段の途中の記録のまま、終わっていない実行か（動いているか、止まったか）。片付けをやり直した実行は、
  * そのときに止まったと確かめてあるので除く
@@ -698,6 +724,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       cleanedByRetry: perIssue.filter((issue) => issue.staging?.cleanedByRetry === true).length,
     },
     testTimes: groupTimes(runs),
+    reviewFindings: findingsTallyOf(runs),
     perIssue,
     perPullRequest,
   };
@@ -897,6 +924,18 @@ export function formatMetricsTable(m: Metrics): string {
       );
     }
   }
+  const { asked, unavailable, byImpact, dropped } = m.reviewFindings;
+  if (asked + unavailable > 0) {
+    lines.push(
+      "",
+      `## 合格の後の指摘（聞けた実行 ${asked}・聞けなかった実行 ${unavailable}。合否には使わない）`,
+      "",
+      "| 影響 | 件数 |",
+      "|---|---:|",
+      ...FINDING_IMPACTS.map((impact) => `| ${IMPACT_LABELS[impact]} | ${byImpact[impact]} |`),
+      ...(dropped === 0 ? [] : [`| （形が合わず読めなかった） | ${dropped} |`]),
+    );
+  }
   const times = formatTestTimesTable(m.testTimes);
   if (times.length > 0) lines.push("", ...times);
   if (m.perIssue.length > 0) {
@@ -924,7 +963,8 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
 実行記録（git の共通ディレクトリの下の okloom/runs/）と置き場所（GitHub・GitLab）から、指標を出す：
 処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
 作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数、依存の脆弱性の対応（Dependabot alert から作った Issue）の
-結末と、何を何から何に上げたか、check と E2E の時間が前の実行より延びているか。
+結末と、何を何から何に上げたか、check と E2E の時間が前の実行より延びているか、
+合格の後の指摘を聞けた回・聞けなかった回と影響ごとの件数。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
 お試しモード（okloom run --local）の手元の PR は、ブランチが残っていれば判断待ち、ベースのブランチに取り込んで

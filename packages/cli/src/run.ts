@@ -97,7 +97,9 @@ import {
 } from "./config.ts";
 import { sendRowsAfterRun } from "./dashboard-send.ts";
 import {
+  type ContinuedEvaluation,
   EVALUATOR_TRACE_FILE,
+  type EvaluateOptions,
   type EvaluationResult,
   evaluate,
   evaluatorEnv,
@@ -279,6 +281,14 @@ import {
   pullRequestTitle,
 } from "./report.ts";
 import {
+  askFindings,
+  enoughLeft,
+  FINDINGS_TIMEOUT_MS,
+  findingsOutput,
+  type ReviewFindingsRecord,
+  unavailable,
+} from "./review-findings.ts";
+import {
   announceRewrites,
   type BaseRewrites,
   combineRewrites,
@@ -358,6 +368,7 @@ import {
   evidenceChangedSince,
   type InspectionResult,
   inspectTrace,
+  mergeInspections,
   snapshotEvidence,
   stopHookSummaryOf,
 } from "./trace-inspection.ts";
@@ -1848,7 +1859,7 @@ async function runIssue(
                 runId,
                 branch,
                 attempts: log.record.attempts,
-                ...refreshesOf(log.record),
+                ...otherLaunchesOf(log.record),
                 headline,
                 pushed,
                 noCommits,
@@ -1982,6 +1993,7 @@ async function runIssue(
           ? null
           : { runnerEnv: withoutCredentials(env, config.investigation) },
       stop: { guard: shared.stopGuard, stopped: stopRun },
+      reviewFindings: "report",
       outlet: {
         handOff,
         returnIssue,
@@ -2087,11 +2099,13 @@ async function investigate(
   return { collected, dir };
 }
 
-/** 起動の前のログインの更新の記録があれば、報告に渡す */
-const refreshesOf = (
-  record: Pick<RunRecord, "loginRefreshes">,
-): Pick<RunRecord, "loginRefreshes"> =>
-  record.loginRefreshes === undefined ? {} : { loginRefreshes: record.loginRefreshes };
+/** 試行のほかに費用のかかったもの（起動の前のログインの更新・合格の後の指摘）の記録があれば、報告に渡す */
+const otherLaunchesOf = (
+  record: Pick<RunRecord, "loginRefreshes" | "reviewFindings">,
+): Pick<RunRecord, "loginRefreshes" | "reviewFindings"> => ({
+  ...(record.loginRefreshes === undefined ? {} : { loginRefreshes: record.loginRefreshes }),
+  ...(record.reviewFindings === undefined ? {} : { reviewFindings: record.reviewFindings }),
+});
 
 /** 実行の結末を記録する。extra は結末と一緒に書く項目（environmentFailure など） */
 export type Finish = (
@@ -2317,6 +2331,11 @@ export type LoopContext = {
    * stopped で止める。`okloom run` だけが渡し、採点とセキュリティ事案の修正では省く
    */
   readonly stop?: LoopStop;
+  /**
+   * 合格の後に、評価役の会話の続きで指摘を聞くか（review-findings.ts。decisions.md「#487」）。report：PR に載せる。local：PR と
+   * 端末には件数だけを出す（`okloom security --fix`）。合否に使わないので、採点・PoC・骨組み・最初の E2E では省いて聞かない
+   */
+  readonly reviewFindings?: "report" | "local";
   /**
    * 作業役を起動する前のベースの check（base-check.ts。decisions.md「#321」）を、明示で飛ばすなら明示した人
    * （ラベル okloom:base-failing-ok を付けた人のログイン名か、評価セットの事例のタグ）。飛ばさないなら null か省略
@@ -3018,7 +3037,7 @@ async function runAttempts(
         ...(role === "worker" ? { stopHook } : {}),
         secretChecks: readSecretCheckLines(runDir),
       });
-      inspections = [...inspections, ...results];
+      inspections = mergeInspections(inspections, results);
       const failed = results.filter((r) => r.status === "fail");
       if (failed.length > 0) {
         output.stdout(
@@ -3139,6 +3158,48 @@ async function runAttempts(
       evaluator: AttemptRecord["evaluator"] = null,
       own: readonly string[] = [],
     ): Promise<void> => settle(stage, own).catch(notFinished(gate, evaluator));
+    /** 合格した評価役の会話の続きで、指摘を聞く（review-findings.ts）。起動しなければ continued は null */
+    const askAfterPass = async (
+      input: EvaluateOptions,
+      first: EvaluationResult,
+    ): Promise<{
+      readonly record: ReviewFindingsRecord;
+      readonly continued: ContinuedEvaluation | null;
+    }> => {
+      const skip = (kind: string, reason: string) => ({
+        record: unavailable(attempt, kind, reason),
+        continued: null,
+      });
+      const enough = (): boolean => enoughLeft(budget.status(), first);
+      const noBudget = () =>
+        skip("budget", "Issue 1 件あたりの費用か時間の上限までの残りが足りません");
+      if (first.sessionId === null) return skip("no_session", "評価役の会話の ID がありません");
+      if (!enough()) return noBudget();
+      const wrapper = sandbox.wrapper("evaluator", workDir);
+      const login = await refreshBefore("evaluator", attempt, wrapper);
+      if (login?.notLoggedIn === true) {
+        return skip("not_logged_in", notLoggedIn("evaluator", login).reason);
+      }
+      if (!enough()) return noBudget();
+      if (investigation !== null) {
+        writeInvestigationFiles(investigation.dir, investigation.collected);
+      }
+      const dir = `findings-${attempt}`;
+      output.stdout(`${attempt} 回目：合格の後に、評価役に指摘を聞きます（合否には使いません）\n`);
+      const asked = await askFindings({
+        ...input,
+        sandbox: wrapper,
+        loginRefreshed: login !== null && login.record.status !== "skipped",
+        outDir: join(runDir, dir),
+        ...launchLimits(budget.status(), FINDINGS_TIMEOUT_MS),
+        sessionId: first.sessionId,
+        firstCostUsd: first.costUsd,
+        attempt,
+        dir,
+      });
+      budget.add(asked.record.costUsd);
+      return asked;
+    };
     const stopBeforeGate = stopIfSignaled(
       "gate",
       blocked(null, null, "緊急停止の合図があったので、検証ゲートを動かしませんでした。"),
@@ -3431,6 +3492,8 @@ async function runAttempts(
       const evaluatorMode = config.modes.evaluator;
       let evaluation: EvaluationResult | null = null;
       let evaluatorSummary: AttemptRecord["evaluator"] = null;
+      /** 評価役に渡したもの。合格の後の指摘も同じものを渡す */
+      let evaluatorInput: EvaluateOptions | null = null;
       if (evaluatorMode !== "off") {
         const stopBeforeEvaluator = stopIfSignaled(
           "evaluator",
@@ -3464,7 +3527,7 @@ async function runAttempts(
         if (investigation !== null) {
           writeInvestigationFiles(investigation.dir, investigation.collected);
         }
-        evaluation = await evaluate({
+        evaluatorInput = {
           sandbox: evaluatorSandbox,
           loginRefreshed: evaluatorLogin !== null && evaluatorLogin.record.status !== "skipped",
           issue,
@@ -3504,7 +3567,8 @@ async function runAttempts(
             config.commandTimeoutSeconds,
           ),
           ...(pluginDirs === undefined ? {} : { pluginDirs }),
-        }).catch(notFinished(gateSummary));
+        };
+        evaluation = await evaluate(evaluatorInput).catch(notFinished(gateSummary));
         saveSandbox();
         reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);
@@ -3837,6 +3901,38 @@ async function runAttempts(
         output.stdout(
           `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
         );
+        // 合格の後の指摘（decisions.md「#487」）。合格はもう記録したので、ここから先の結果で合否は変わらない
+        if (
+          context.reviewFindings !== undefined &&
+          config.reviewFindings.enabled &&
+          evaluatorInput !== null &&
+          evaluation?.passed === true
+        ) {
+          const stopBeforeFindings = stopIfSignaled("review_findings");
+          if (stopBeforeFindings !== undefined) return stopBeforeFindings;
+          const { record: asked, continued } = await askAfterPass(evaluatorInput, evaluation);
+          log.update({ reviewFindings: asked });
+          output.stdout(findingsOutput(asked, context.reviewFindings === "local"));
+          if (continued !== null) {
+            saveSandbox();
+            reportSweep(output, attempt, "評価役（合格の後の指摘）", continued.leftoverProcesses);
+            addTrace("evaluator", `${asked.dir}/${EVALUATOR_TRACE_FILE}`, continued.trace, null);
+            const { attempts } = log.record;
+            const last = attempts.at(-1);
+            if (last !== undefined) {
+              // 続きの間の hook の記録も、この試行のものとして監査ログに載せる
+              log.update({
+                attempts: [...attempts.slice(0, -1), { ...last, ...timing(), traces, inspections }],
+              });
+            }
+            if (continued.changes.length > 0) {
+              return handOff(
+                `合格の後の指摘を聞く間に、worktree か検証ゲートの記録が変わり、元に戻せなかったので、PR を作りませんでした（${continued.changes.length} 件。手元の run.json の reviewFindings にあります）。`,
+              );
+            }
+          }
+          if (gate.baselineChanges.length > 0) await settle(null, []);
+        }
         const rewrites = combineRewrites([...gate.rewrites, ...laterRewrites]);
         let finalGate: GateResult = { ...gate, rewrites };
         let baselineUpdate: BaselineUpdate | null = null;
@@ -4390,7 +4486,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     runId: summary.runId,
     issue: summary.issue,
     attempts: summary.attempts,
-    ...refreshesOf(summary),
+    ...otherLaunchesOf(summary),
     gate: context.gate,
     evaluation: context.evaluation,
     workerSummary: context.workerSummary,

@@ -13,6 +13,7 @@ import {
 } from "./metrics.ts";
 import { judgePerf, machineOf, type PerfRecord } from "./perf.ts";
 import type { AttemptRecord, MergeRecord, RunRecord } from "./records.ts";
+import { unavailable } from "./review-findings.ts";
 import type { StagingRecord } from "./staging.ts";
 
 const REPO = "https://github.com/example/repo";
@@ -476,7 +477,7 @@ test("表：結末・1 件あたり・リバート率・判断までの時間・
   );
 });
 
-test("トレースの検査の結果を、役と観点ごとに期間の中の試行で数え、表にも出す（採点の実行は数えない）", () => {
+test("トレースの検査の結果と、合格の後の指摘（#487）を、期間の中の実行で数え、表にも出す（採点の実行は数えない）", () => {
   const withInspections = (
     ...results: [AttemptRecord["inspections"][number]["role"], string, "pass" | "fail"][]
   ): AttemptRecord =>
@@ -499,6 +500,27 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
         ),
         withInspections(["worker", "check_before_finish", "pass"]),
       ],
+      reviewFindings: {
+        status: "asked",
+        kind: null,
+        reason: null,
+        attempt: 2,
+        dir: "findings-2",
+        durationMs: 1,
+        costUsd: 1,
+        findings: (["guard", "other", "other"] as const).map((impact) => ({
+          what: "中身は出さない",
+          steps: ["a"],
+          code: ["a:1"],
+          impact,
+          origin: null,
+          chosen: null,
+        })),
+        dropped: 1,
+      },
+    }),
+    run("c", 3, "2026-12-10T02:00:00Z", {
+      reviewFindings: unavailable(1, "timeout", "時間切れ"),
     }),
     run("b", 2, "2026-12-10T01:00:00Z", {
       attempts: [withInspections(["worker", "check_before_finish", "fail"])],
@@ -506,7 +528,13 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 8);
+  assert.equal(m.version, 9);
+  assert.deepEqual(m.reviewFindings, {
+    asked: 1,
+    unavailable: 1,
+    byImpact: { guard: 1, data_loss: 0, irreversible: 0, other: 2 },
+    dropped: 1,
+  });
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },
@@ -514,6 +542,9 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
   const text = formatMetricsTable(m);
   assert.match(text, /## トレースの検査（試行ごと）/);
   assert.match(text, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/);
+  assert.match(text, /## 合格の後の指摘（聞けた実行 1・聞けなかった実行 1。合否には使わない）/);
+  assert.match(text, /\| そのほか \| 2 \|\n\| （形が合わず読めなかった） \| 1 \|/);
+  assert.doesNotMatch(text, /中身は出さない/);
 });
 
 test("依存の脆弱性の対応の Issue を数え、何を何から何に上げたかを表にも出す（#298）", () => {

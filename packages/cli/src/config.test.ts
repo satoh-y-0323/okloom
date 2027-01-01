@@ -84,6 +84,7 @@ test("最小の設定に既定値を埋める", () => {
     production: { deny: [] },
     packs: [],
     vulnerabilityAlerts: { enabled: false },
+    reviewFindings: { enabled: true },
     perf: null,
     staging: null,
     poc: { adrDir: "docs/adr" },
@@ -439,6 +440,7 @@ test("依存の脆弱性を直す更新の自動マージの条件（approval.vu
   const result = validateConfig({
     ...minimal,
     vulnerabilityAlerts: { enabled: true },
+    reviewFindings: { enabled: false },
     approval: {
       maxChangedFiles: 10,
       maxChangedLines: 300,
@@ -447,6 +449,8 @@ test("依存の脆弱性を直す更新の自動マージの条件（approval.vu
   });
   assert.ok(result.ok);
   assert.deepEqual(result.config.vulnerabilityAlerts, { enabled: true });
+  // 合格の後の指摘（#487）は、止めても検証を緩めたことに数えない
+  assert.deepEqual(result.config.reviewFindings, { enabled: false });
   assert.deepEqual(result.config.approval?.vulnerabilityUpdates, {
     maxBump: "patch",
     severities: ["high", "critical"],
@@ -464,6 +468,7 @@ test("依存の脆弱性を直す更新の自動マージの条件（approval.vu
   const problems = problemsOf({
     ...minimal,
     vulnerabilityAlerts: { enabled: "yes", labels: [] },
+    reviewFindings: { enabled: "no", max: 3 },
     approval: {
       maxChangedFiles: 1,
       maxChangedLines: 1,
@@ -478,6 +483,8 @@ test("依存の脆弱性を直す更新の自動マージの条件（approval.vu
   });
   assert.match(problems, /vulnerabilityAlerts\.labels: 知らない項目です/);
   assert.match(problems, /vulnerabilityAlerts\.enabled: true か false/);
+  assert.match(problems, /reviewFindings\.max: 知らない項目です/);
+  assert.match(problems, /reviewFindings\.enabled: true か false/);
   assert.match(problems, /approval\.vulnerabilityUpdates\.ecosystems: 知らない項目です/);
   assert.match(problems, /approval\.vulnerabilityUpdates\.maxBump: patch・minor・major のどれか/);
   assert.match(problems, /approval\.vulnerabilityUpdates\.severities: .*知らない値: urgent/);

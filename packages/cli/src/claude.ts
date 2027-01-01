@@ -70,6 +70,11 @@ export type ClaudeOptions = {
   readonly disallowedTools?: readonly string[];
   /** 読み取りを許す追加のディレクトリ（`--add-dir`） */
   readonly addDirs?: readonly string[];
+  /**
+   * 前の起動の会話（session_id）を写して続ける（`--resume` と `--fork-session`）。サンドボックスの中でも起動の ID を新しく決める
+   * ので、写すほうだけを使う。返る `total_cost_usd` は前の起動の分を含む（decisions.md「#487」）
+   */
+  readonly resume?: string;
   /** 最後の応答の形（`--json-schema`）。結果は `ClaudeOutput.structuredOutput` に入る */
   readonly jsonSchema?: unknown;
   /** 読む設定の範囲（`--setting-sources`）。省略時はすべて */
@@ -282,6 +287,9 @@ export function buildArgs(options: ClaudeOptions): string[] {
   }
   if (options.permissionMode !== undefined) {
     args.push("--permission-mode", options.permissionMode);
+  }
+  if (options.resume !== undefined) {
+    args.push("--resume", options.resume, "--fork-session");
   }
   if (options.maxBudgetUsd !== undefined) {
     args.push("--max-budget-usd", String(options.maxBudgetUsd));

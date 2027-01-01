@@ -37,6 +37,7 @@ import { mkdirPrivate } from "./private-dir.ts";
 import { inspectRepository } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
 import { RUN_RECORD_VERSION } from "./records.ts";
+import { findingsCountLine, type ReviewFindingsRecord } from "./review-findings.ts";
 import {
   attemptLoop,
   environmentFailureReason,
@@ -106,6 +107,8 @@ export function renderFixPullRequestBody(input: {
    * そこにあるだけなら知らせない
    */
   readonly hidden: Pick<HiddenChanges, "findings" | "skipped"> | undefined;
+  /** 合格の後の指摘（#487）。件数だけを書き、中身と聞けなかった理由は書かない */
+  readonly reviewFindings?: ReviewFindingsRecord | undefined;
 }): string {
   return [
     "Okloom の作業役が、この一時的な非公開フォークの中で直した変更です。",
@@ -115,6 +118,7 @@ export function renderFixPullRequestBody(input: {
     `- 検証の段：${input.methods.length === 0 ? "（なし）" : input.methods.join("、")}`,
     `- 再現テスト：${input.reproductionConfirmed ? "直す前のコードで落ち、直した後で通ることを確かめた" : "確かめていない"}`,
     `- 評価役：${input.evaluator === "pass" ? "合格" : "off（起動していない）"}`,
+    ...(input.reviewFindings === undefined ? [] : [`- ${findingsCountLine(input.reviewFindings)}`]),
     `- 実行 ID：${input.runId}`,
     ...((input.hidden?.findings.length ?? 0) > 0
       ? [
@@ -543,6 +547,7 @@ export async function securityFixCommand(
       reproductionConfirmed: result.gate.reproduction?.confirmed === true,
       evaluator: result.evaluation === null ? "off" : "pass",
       hidden: log.record.hiddenCharacters,
+      reviewFindings: log.record.reviewFindings,
     });
     const leaks = deliveryLeaks(
       { branch, commitMessage: FIX_COMMIT_MESSAGE, title: FIX_PR_TITLE, body },
@@ -615,6 +620,7 @@ export async function securityFixCommand(
       strategy,
       incident: null,
       security: true,
+      reviewFindings: "local",
       outlet: {
         handOff: (headline) => {
           finish("needs_human", headline);

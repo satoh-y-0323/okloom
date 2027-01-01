@@ -56,6 +56,7 @@ import {
   type ReportTarget,
 } from "./problem-report.ts";
 import { isPlainFileInside } from "./real-path.ts";
+import { FINDING_IMPACTS, type ReviewFindingsRecord } from "./review-findings.ts";
 import {
   type BaseE2eRewrites,
   type BaseRewrites,
@@ -747,6 +748,11 @@ export type RunRecord = {
    * 記録は省略
    */
   readonly hiddenCharacters?: HiddenChanges;
+  /**
+   * 合格の後に評価役の会話の続きで聞いた指摘（review-findings.ts。#487 で足した項目）。合否には使わない。聞く前に終わった実行・
+   * 聞かない流れ（採点など）・設定で止めた実行と、この項目を足す前の記録は省略
+   */
+  readonly reviewFindings?: ReviewFindingsRecord;
   /**
    * 作業役と評価役の起動の直前に、サンドボックスの外でログインを更新した記録（login-refresh.ts）。動かした順。
    * modes.sandbox が enforce で効いている実行だけにあり、ほかの実行と、この項目を足す前の記録は省略
@@ -1726,6 +1732,32 @@ function baseCheckSandboxOf(value: unknown, path: string): NonNullable<BaseCheck
   };
 }
 
+function reviewFindingsOf(value: unknown, path: string): ReviewFindingsRecord {
+  const o = objectAt(value, path);
+  return {
+    status: oneOf(o, "status", path, ["asked", "unavailable"] as const),
+    kind: nullableStringAt(o, "kind", path),
+    reason: nullableStringAt(o, "reason", path),
+    attempt: integerAt(o, "attempt", path, 1),
+    dir: nullableStringAt(o, "dir", path),
+    durationMs: numberAt(o, "durationMs", path),
+    costUsd: nullableNumberAt(o, "costUsd", path),
+    findings: arrayAt(o, "findings", path).map((item, i) => {
+      const at = `${path}.findings[${i}]`;
+      const f = objectAt(item, at);
+      return {
+        what: stringAt(f, "what", at),
+        steps: stringsAt(f, "steps", at),
+        code: stringsAt(f, "code", at),
+        impact: oneOf(f, "impact", at, FINDING_IMPACTS),
+        origin: f.origin === null ? null : oneOf(f, "origin", at, ["change", "before"] as const),
+        chosen: nullableStringAt(f, "chosen", at),
+      };
+    }),
+    dropped: integerAt(o, "dropped", path, 0),
+  };
+}
+
 function loginRefreshOf(value: unknown, path: string): LoginRefreshRecord {
   const o = objectAt(value, path);
   return {
@@ -2281,6 +2313,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       ...(r.hiddenCharacters === undefined
         ? {}
         : { hiddenCharacters: hiddenChangesOf(r.hiddenCharacters, `${p}.hiddenCharacters`) }),
+      ...(r.reviewFindings === undefined
+        ? {}
+        : { reviewFindings: reviewFindingsOf(r.reviewFindings, `${p}.reviewFindings`) }),
       ...(r.loginRefreshes === undefined
         ? {}
         : {
@@ -2593,13 +2628,14 @@ export function readRunRecords(runsDir: string, ids?: readonly string[]): ReadRu
 }
 
 /** 費用を数える、実行の記録の項目 */
-export type CostedRun = Pick<RunRecord, "attempts" | "loginRefreshes">;
+export type CostedRun = Pick<RunRecord, "attempts" | "loginRefreshes" | "reviewFindings">;
 
-/** claude が返した費用（作業役・評価役・起動の前のログインの更新）。返さなかった分は入らない */
+/** claude が返した費用（作業役・評価役・起動の前のログインの更新・合格の後の指摘）。返さなかった分は入らない */
 export function knownCostsUsd(run: CostedRun): number[] {
   return [
     ...run.attempts.flatMap((a) => [a.worker.costUsd, a.evaluator?.costUsd]),
     ...(run.loginRefreshes ?? []).map((refresh) => refresh.costUsd),
+    run.reviewFindings?.costUsd,
   ].filter((cost): cost is number => typeof cost === "number");
 }
 

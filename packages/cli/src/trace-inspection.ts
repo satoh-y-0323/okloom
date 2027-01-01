@@ -777,6 +777,25 @@ export function inspectTrace(
 }
 
 /**
+ * 1 つの試行の検査の結果に、後から動かした claude（合格の後の指摘。#487）の分を合わせる。試行ごとに数えるので、同じ役の同じ観点は
+ * 1 つにし、満たさなかったものを残す
+ */
+export function mergeInspections(
+  before: readonly InspectionResult[],
+  added: readonly InspectionResult[],
+): InspectionResult[] {
+  const weight = { not_applicable: 0, pass: 1, fail: 2 } as const;
+  const merged = [...before];
+  for (const result of added) {
+    const at = merged.findIndex((r) => r.role === result.role && r.id === result.id);
+    const same = merged[at];
+    if (same === undefined) merged.push(result);
+    else if (weight[result.status] > weight[same.status]) merged[at] = result;
+  }
+  return merged;
+}
+
+/**
  * E2E の証拠の置き場所の中のファイルの状態（プロジェクトのディレクトリからの相対パス、`/` 区切り → 大きさと更新時刻）。
  * 作業役を起動する前に控え、起動の後と比べる（`evidenceChangedSince`）
  */
