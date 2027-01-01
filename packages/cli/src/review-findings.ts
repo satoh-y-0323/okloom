@@ -322,7 +322,8 @@ const plain = (text: string): string =>
     .replace(/:(?=\/\/)/g, "\\:")
     .replace(/\bwww\./gi, (found) => `${found.slice(0, -1)}\\.`)
     .replace(/[#@](?=\w)|!(?=\d)|\bGH-(?=\d)|\/(?:issues|pull|discussions)\/(?=\d)/gi, `$&${BREAK}`)
-    .replaceAll("$", `${BREAK}$$${BREAK}`);
+    // 続く `$` の間は 1 つだけにする。2 つ並ぶと、見えない文字の並び（hidden-characters.ts）になる
+    .replace(/\$+/g, (found) => `${BREAK}${[...found].join(BREAK)}${BREAK}`);
 
 /** 並びを上限まで出し、残りは数を書く */
 function shownItems(

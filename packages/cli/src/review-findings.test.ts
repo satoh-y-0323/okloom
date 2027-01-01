@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Budget } from "./budget.ts";
+import { createTextCleaner } from "./outgoing.ts";
 import {
   askKeepingPass,
   continuedCostUsd,
@@ -152,6 +153,12 @@ test("PR の節では、指摘の文の HTML・画像・リンク・強調を文
   );
   assert.match(line("コードの場所"), /：``src\/`a`_b_\*\.ts:1``、`<b>`$/);
   assert.match(line("選んだ動き"), /：`docs\/a_b\.md:2`$/);
+
+  // 離すための空白が並んで、隠された文字とみなされない（置き場所に書く文を通した後の形で見る）
+  const dollars = formatFindingsSection(asked(finding({ what: "PID は $$ と $$$、$HOME/$USER" })));
+  const shown = createTextCleaner({ cwd: process.cwd() })(dollars);
+  assert.doesNotMatch(shown, /見えない文字/, shown);
+  assert.match(shown.replaceAll("\u200b", ""), /PID は \$\$ と \$\$\$、\$HOME\/\$USER/, shown);
 });
 
 test("聞く間の例外は、合格のまま「聞けなかった」にして、書き換えを戻す。先に進んではいけない例外は投げ直す", async () => {
