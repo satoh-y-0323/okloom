@@ -229,6 +229,66 @@ test("閾値の中の変更は passed。テストの数の増えを数え、結�
   assert.match(formatTestQualitySection(result), /テストの数：\+2 \/ -0/);
 });
 
+test("ミューテーションの行：名前は 1 行の短い形でコードの囲みに入れ、並べるのは 20 個までにする", async () => {
+  const result = await measure("names", { "src/a.ts": SIMPLE }, { "README.md": "# x\n" });
+  const name = `a\r\n## 見出し\n\u{200b}\u{200b}\`x\`${"長".repeat(200)}`;
+  const judged = (i: number) => ({
+    file: "src/a.test.ts",
+    name: `${i} ${name}`,
+    covered: 1,
+    killed: 0,
+  });
+  const many = Array.from({ length: 23 }, (_, i) => judged(i));
+  const survivor = {
+    file: "src/a\n.ts",
+    startLine: 1,
+    endLine: 2,
+    mutator: "Block\nStatement",
+    replacement: "a |\n b",
+    outcome: "survived" as const,
+    rawStatus: "Survived",
+    coveredBy: null,
+    killedBy: null,
+  };
+  const linesFor = (tests: Partial<TestQualityResult["mutation"]["tests"]>) =>
+    formatTestQualitySection({
+      ...result,
+      mutation: {
+        ...result.mutation,
+        status: "measured",
+        survivors: [survivor],
+        tests: { ...result.mutation.tests, unit: "test", ...tests },
+      },
+    }).split("\n");
+  const SHOWN = /`src\/a\.test\.ts` `0 a {1,2}## 見出し \[U\+200B[^`]*'x'長+…`/;
+
+  const undetermined = linesFor({ undetermined: many });
+  const line = undetermined.find((l) => l.includes("判定できない")) ?? "";
+  assert.match(line, SHOWN);
+  assert.match(line, / ほか 3 個（実行記録の test-quality\.json）$/);
+  assert.equal(line.split("`src/a.test.ts`").length - 1, 20, line);
+
+  const candidates = linesFor({ candidates: many });
+  const shown = candidates.filter((l) => l.startsWith("  - `"));
+  assert.equal(shown.length, 20, candidates.join("\n"));
+  assert.match(shown[0] ?? "", SHOWN);
+  assert.ok(candidates.includes("  - ほか 3 個（実行記録の test-quality.json）"));
+
+  const unnamed = linesFor({ candidates: [{ ...judged(0), name: "" }] });
+  assert.ok(
+    unnamed.some((l) => l.startsWith("  - `src/a.test.ts` (名前なし)（")),
+    unnamed.join("\n"),
+  );
+
+  for (const lines of [undetermined, candidates]) {
+    assert.ok(
+      !lines.some((l) => l.startsWith("## 見出し") || /[\r\u200b]/.test(l)),
+      lines.join("\n"),
+    );
+    assert.ok(lines.includes("- `src/a .ts:1-2` `Block Statement`（`a |  b`）"), lines.join("\n"));
+  }
+});
+
 test("関数の CCN を増えの上限より増やすと failed。理由に関数と CCN を書く", async () => {
   const result = await measure("failed", { "src/a.ts": BRANCHY(1) }, { "src/a.ts": BRANCHY(8) });
   assert.equal(result.status, "failed");

@@ -460,6 +460,8 @@ test("同梱のパック：形が正しく、出典は公式のページの http
     "https://pypi.org/project/lizard/",
     "https://stryker-mutator.io/docs/",
     "https://www.npmjs.com/package/@stryker-mutator/",
+    "https://www.npmjs.com/package/vitest/",
+    "https://yarnpkg.com/features/",
     "https://mutmut.readthedocs.io/",
     "https://pypi.org/project/mutmut/",
     "https://docs.npmjs.com/cli/",
@@ -480,6 +482,7 @@ test("同梱のパック：形が正しく、出典は公式のページの http
       ...p.notes,
       ...p.tools,
       ...p.testDeclarations,
+      ...(p.testTools === null ? [] : [{ id: "testTools", sources: p.testTools.sources }]),
       ...scaffold,
     ]) {
       for (const s of entry.sources) {

@@ -271,8 +271,8 @@ test("observe：複雑さの上限を超え、何も見つけないテストと�
     [testFile],
   );
   assert.match(pr.body, /何も見つけないテストのファイル（削除か統合の候補/);
-  assert.match(pr.body, /test-quality-mutation\/tests\/classify\.test\.js（通った変異 1 個）/);
-  assert.match(pr.body, /test-quality-mutation\/src\/classify\.js:2 ConditionalExpression/);
+  assert.match(pr.body, /test-quality-mutation\/tests\/classify\.test\.js`（通った変異 1 個）/);
+  assert.match(pr.body, /test-quality-mutation\/src\/classify\.js:2` `ConditionalExpression/);
 
   // パラメータ化：同じ形のテスト
   assert.equal(attempt.testQuality?.sameShapeGroups, 1);

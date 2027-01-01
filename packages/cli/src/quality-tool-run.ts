@@ -35,6 +35,8 @@ export type ToolRun =
       readonly reason: string;
       /** サンドボックスの中では動かないと分かっているもので落ちた（理由に原因と直し方を添えてある） */
       readonly sandboxUnsupported?: true;
+      /** サンドボックスが止めた操作の記録か、その手がかりがある */
+      readonly sandboxDenied?: true;
     };
 
 export type ToolRunOptions = {
@@ -63,7 +65,10 @@ export type ToolRunResult = ToolRun & {
 /** シェルが、コマンドが見つからないときに返す終了コード（POSIX） */
 const COMMAND_NOT_FOUND = 127;
 
-/** 道具を動かす。時間の上限が 0 以下なら動かさずに timeout を返す */
+/**
+ * 道具を動かす。時間の上限が 0 以下なら動かさずに timeout を返す。ログを書けなければ（ディスクの空きがないなど）、残った
+ * プロセスを片付けてから例外にする
+ */
 export async function runQualityTool(
   argv: readonly string[],
   options: ToolRunOptions,
@@ -86,9 +91,10 @@ export async function runQualityTool(
   }
   if (run.kind !== "failed" || !sandbox.inside) return run;
   const note = (await options.explain?.(options.logPath)) ?? null;
-  return note?.unsupported === true
-    ? { ...run, reason: `${run.reason}。${note.text}`, sandboxUnsupported: true }
-    : run;
+  if (note?.unsupported === true) {
+    return { ...run, reason: `${run.reason}。${note.text}`, sandboxUnsupported: true };
+  }
+  return note?.known === true ? { ...run, sandboxDenied: true } : run;
 }
 
 /** launched は、包んだときにシェルで起動する 1 行。包まなければ null */
@@ -105,9 +111,10 @@ async function runTool(
     if ("unavailable" in started) jobWarning = started.unavailable;
     else job = started;
   }
-  const run = await spawnTool(argv, options, job, launched);
+  const { logError, ...run } = await spawnTool(argv, options, job, launched);
   if (cleanupDirs.length === 0) {
     job?.close();
+    if (logError !== undefined) throw logError;
     return { ...run, leftoverProcesses: [], leftoverWarning: null };
   }
   const processes: LeftoverProcess[] = [];
@@ -125,6 +132,7 @@ async function runTool(
     if (sweep.warning !== null) warnings.push(sweep.warning);
   }
   job?.close();
+  if (logError !== undefined) throw logError;
   return {
     ...run,
     leftoverProcesses: processes,
@@ -137,7 +145,7 @@ function spawnTool(
   options: ToolRunOptions,
   job: JobKeeper | null,
   launched: string | null,
-): Promise<ToolRun> {
+): Promise<ToolRun & { readonly logError?: unknown }> {
   return new Promise((resolvePromise) => {
     const [program, ...args] = argv;
     const { timeoutMs } = options;
@@ -208,11 +216,16 @@ function spawnTool(
       stdout = redact(stdout);
       stderr = redactLog(stderr);
       const shown = redactLog(stdout);
-      writeInside(
-        dirname(options.logPath),
-        options.logPath,
-        `$ ${argv.join(" ")}\n${shown}\n--- stderr ---\n${stderr}`,
-      );
+      try {
+        writeInside(
+          dirname(options.logPath),
+          options.logPath,
+          `$ ${argv.join(" ")}\n${shown}\n--- stderr ---\n${stderr}`,
+        );
+      } catch (error) {
+        resolvePromise({ kind: "failed", reason: "ログを書けませんでした", logError: error });
+        return;
+      }
       const tailOf = (text: string): string => text.trim().slice(-1000);
       if (spawnError !== null) {
         resolvePromise({

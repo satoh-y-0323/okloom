@@ -10,7 +10,11 @@
  * - `mutants`：変異の並び（`file` はプロジェクトのディレクトリからのパス、`line`、`status`（Killed・Survived・
  *   NoCoverage など）、`coveredBy`・`killedBy`（テストの id。テストのファイルのパスを id にする））
  * - `tests`：結果に載せるテストのファイル（id と名前はパスのまま。tap-runner と同じくファイルが単位）
+ * - `trialPassed`：試し実行に合格した印を先に出す
  * - `exit`・`stderr`：結果を書かずに、その終了コードで終わる（道具の失敗）
+ * - `log`：渡された設定（Stryker の形の JSON）と動かしたディレクトリを、1 行の JSON で足すファイル（絶対パス）
+ * - `needs`：写しにないとテストが動かないもの（プロジェクトのディレクトリからのパス）。設定の ignorePatterns に
+ *   あれば、`stderr`（なければ Stryker がテストの失敗で出す文）を出して、試し実行に合格する前に落ちる
  * - `dirty`：`write` のファイル（管理しているもの）の後ろに 1 行足し、`create` のファイルを作る（道具が worktree を
  *   書き換えた）。`hang` が true なら、その後に終わらずに待つ（時間の上限で止められる）
  */
@@ -28,6 +32,9 @@ type FakeMutant = {
 type Scenario = {
   readonly mutants?: readonly FakeMutant[];
   readonly tests?: readonly string[];
+  readonly log?: string;
+  readonly trialPassed?: boolean;
+  readonly needs?: readonly string[];
   readonly exit?: number;
   readonly stderr?: string;
   readonly dirty?: { readonly write?: readonly string[]; readonly create?: readonly string[] };
@@ -48,20 +55,34 @@ if (scenario.hang === true) {
   setInterval(() => {}, 1000);
   await new Promise(() => {});
 }
+const [, configFile] = process.argv.slice(2);
+const config =
+  configFile === undefined
+    ? null
+    : (JSON.parse(readFileSync(configFile, "utf8")) as {
+        readonly jsonReporter: { readonly fileName: string };
+        readonly mutate: readonly string[];
+        readonly ignorePatterns: readonly string[];
+      });
+if (scenario.log !== undefined) {
+  appendFileSync(scenario.log, `${JSON.stringify({ cwd: process.cwd(), config })}\n`);
+}
+if (scenario.needs?.some((path) => config?.ignorePatterns.includes(`/${path}`))) {
+  process.stderr.write(
+    `${scenario.stderr ?? "ERROR Stryker There were failed tests in the initial test run."}\n`,
+  );
+  process.exit(1);
+}
+if (scenario.trialPassed === true) process.stdout.write("INFO Initial test run succeeded.\n");
 if (scenario.exit !== undefined) {
   process.stderr.write(`${scenario.stderr ?? "fake mutation failed"}\n`);
   process.exit(scenario.exit);
 }
 
-const [, configFile] = process.argv.slice(2);
-if (configFile === undefined) {
+if (config === null) {
   // mutmut の形：結果の置き場所だけを作る（変異なし）
   mkdirSync("mutants", { recursive: true });
 } else {
-  const config = JSON.parse(readFileSync(configFile, "utf8")) as {
-    readonly jsonReporter: { readonly fileName: string };
-    readonly mutate: readonly string[];
-  };
   const files: Record<string, { language: string; source: string; mutants: unknown[] }> = {};
   for (const [index, mutant] of (scenario.mutants ?? []).entries()) {
     const file = files[mutant.file] ?? { language: "javascript", source: "", mutants: [] };

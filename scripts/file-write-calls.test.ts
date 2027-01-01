@@ -58,7 +58,6 @@ const LISTED: Listed = {
     "採点を始める前に、git の共通ディレクトリの下に取り出し、できあがってから置き換える。作業役はまだ動いていない",
   ],
   "packages/cli/src/investigation.ts": [{ openSync: 1 }, "読むだけの open。何も書かない"],
-  "packages/cli/src/mutation.ts": [{ writeFileSync: 1 }, SCRATCH],
   "packages/cli/src/safe-write.ts": [
     {
       createWriteStream: 1,

@@ -1,0 +1,16 @@
+{
+  "name": "okloom-tool-stryker",
+  "description": "Okloom のミューテーションテストの段が、起動ごとの一時的な場所に npm ci で入れる StrykerJS（packs/node-typescript.json の tools）。overrides は、既知の脆弱性を直した版に差し替える",
+  "private": true,
+  "dependencies": {
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/tap-runner": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "glob": "15.0.14",
+    "minimatch": "11.0.25",
+    "qs": "6.17.2"
+  }
+}

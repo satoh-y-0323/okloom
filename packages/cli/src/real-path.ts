@@ -21,6 +21,18 @@ export function withRealPath(path: string): string[] {
 }
 
 /**
+ * プロセスを起動するディレクトリに使う、real（path の実体のパス）の書き方。Windows で real が `\\\\` で始まる（ネットワークの
+ * 場所など）なら、cmd.exe がそこを作業ディレクトリにできないので、渡されたパスのままにする
+ */
+export function launchablePath(
+  path: string,
+  real: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return platform === "win32" && real.startsWith("\\\\") ? path : real;
+}
+
+/**
  * path そのものがリンク（シンボリックリンクか、Windows のジャンクション）か。なければ false。リンクの見分けは、すべてここを使う。
  * Windows では lstat だけで決めず、ディレクトリの実体が、親の実体の中の同じ名前のものかも見る。実体を読めなければ true
  */

@@ -4,13 +4,15 @@
 # - 修正 PR も通常の PR と同じく CI（check・E2E・監査）を通す
 version: 2
 updates:
-  # Okloom 本体（ルートの package-lock.json が packages/* もまとめて持つ）と、Web・API・デスクトップのサンプル
+  # Okloom 本体（ルートの package-lock.json が packages/* もまとめて持つ）と、Web・API・デスクトップのサンプル、
+  # スタックパックに同梱するミューテーションの道具（docs/decisions.md「#486」）
   - package-ecosystem: npm
     directories:
       - "/"
       - "/examples/web-ts"
       - "/examples/api-ts"
       - "/examples/desktop-ts"
+      - "/packages/cli/packs/tools/stryker"
     schedule:
       interval: weekly
     ignore:

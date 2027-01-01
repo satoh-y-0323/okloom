@@ -64,6 +64,8 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
       "examples/mobile-flutter",
       "examples/shelf-py",
       "examples/web-ts",
+      // スタックパックに同梱する道具（自分の lock ファイルを持つ。#486）
+      "packages/cli/packs/tools/stryker",
     ],
     "packages/cli は npm の workspaces なので、ルートの一部として扱う",
   );
