@@ -1700,7 +1700,7 @@ export function reportRunFailure(input: {
     | "labelFix"
     | "comment"
     | "issueComments"
-    | "viewPullRequest"
+    | "peekPullRequest"
     | "addPullRequestLabels"
     | "commentPullRequest"
   >;
@@ -1730,7 +1730,7 @@ export function reportRunFailure(input: {
   }
   // 閉じた・マージ済みの PR と、もう人に回してある PR には書かない。読めなければ、書いておく
   try {
-    const view = readAgain(() => forge.viewPullRequest(pullRequest));
+    const view = readAgain(() => forge.peekPullRequest(pullRequest));
     if (view.state !== "OPEN" || view.labels.includes(LABEL_NEEDS_REVIEW)) return;
   } catch (error) {
     output.stderr(`okloom: PR の状態を読めませんでした: ${messageOf(error)}\n`);

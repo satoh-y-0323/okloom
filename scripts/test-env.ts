@@ -15,6 +15,9 @@
  * `OKLOOM_MUTATION_COMMAND` を偽の道具（`packages/cli/src/testing/fake-mutation.ts`）にする。
  * 本物を確かめるテスト（`test-quality.samples.e2e.test.ts`）は、この 2 つの変数を除いた環境を渡す。
  *
+ * GitHub のホストを決まっていなければ github.com にする（`GH_HOST`）。テストのリポジトリの origin は手元のパスで、CLI が
+ * origin からホストを決められないため（Issue #493）。ホストの決め方を試すテストは、自分で決めた環境を渡す。
+ *
  * テストが同期で起動するコマンドに上限を付ける処理（`scripts/test-timeout.ts`）も、ここから読み込む。
  *
  * テストが止める・片付けるプロセスの記録（`packages/cli/src/testing/process-log.ts`。Issue #287）の置き場所を、
@@ -82,6 +85,10 @@ if (
     process.execPath,
     fileURLToPath(new URL("../packages/cli/src/testing/fake-mutation.ts", import.meta.url)),
   ]);
+}
+
+if (process.env.GH_HOST === undefined || process.env.GH_HOST === "") {
+  process.env.GH_HOST = "github.com";
 }
 
 if (process.env.TEST_PROCESS_LOG === undefined || process.env.TEST_PROCESS_LOG === "") {

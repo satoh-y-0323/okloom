@@ -28,6 +28,7 @@ import {
   type LabelTarget,
   labelFixCommand,
   labelsUnreadNotice,
+  MAX_COMMIT_READS,
   type MergeRequest,
   type NewIssue,
   type NewPullRequest,
@@ -36,12 +37,15 @@ import {
   type PullRequestActivity,
   type PullRequestActivityKind,
   type PullRequestCheck,
+  type PullRequestPeek,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
   type RawForge,
   sameLabelLook,
 } from "./forge.ts";
+import { type GitHubHostOptions, gitHubHost, normalizeHost } from "./github-host.ts";
+import { redactBeforeCut } from "./redact.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** gh の失敗。口の失敗（ForgeError）を継ぐので、呼ぶ側は ForgeError で受ける */
@@ -73,16 +77,23 @@ export type GitHubOptions = {
   readonly allowPullRequestCreate?: boolean;
   /** gh 1 回の時間の上限（ミリ秒）。省略時は GH_TIMEOUT_MS */
   readonly timeoutMs?: number;
+  /** ssh の別名を本当のホスト名にする（github-host.ts）。省略時は `ssh -G` */
+  readonly resolveSsh?: GitHubHostOptions["resolveSsh"];
 };
 
 /** PR を作る gh の呼び出しの引数 */
-function createPullRequestArgs(repo: string): string[] {
-  return ["api", "--method", "POST", `repos/${repo}/pulls`, "--input", "-"];
+function createPullRequestArgs(repo: string, host: string): string[] {
+  const path = `repos/${repo}/pulls`;
+  return ["api", "--method", "POST", path, ...hostArgs(host), "--input", "-"];
 }
 
 /** repo に PR を作る呼び出しか（readOnly で allowPullRequestCreate のときに許す、ただ 1 つの書き込み）。引数の並びごと比べる */
-export function isPullRequestCreateCall(args: readonly string[], repo: string): boolean {
-  const allowed = createPullRequestArgs(repo);
+export function isPullRequestCreateCall(
+  args: readonly string[],
+  repo: string,
+  host = "github.com",
+): boolean {
+  const allowed = createPullRequestArgs(repo, host);
   return args.length === allowed.length && allowed.every((arg, i) => args[i] === arg);
 }
 
@@ -94,35 +105,29 @@ export type RepositoryInfo = {
   readonly private: boolean;
 };
 
-/** gh api で書き込みを示す引数（メソッドの指定と、本文の欄） */
-const GH_API_WRITE_FLAGS = new Set([
-  "-X",
-  "--method",
-  "-f",
-  "-F",
-  "--field",
-  "--raw-field",
-  "--input",
-]);
+/** 読むだけの gh に許す REST のパス（利用者と、リポジトリ 1 つの中） */
+const READ_PATH = /^(?:user|repos\/(?:\{owner\}\/\{repo\}|[\w.-]+\/[\w.-]+)(?:[/?].*)?)$/;
+/** 読むだけの gh に許す、値のない引数と、値を取る引数（値は決まったものだけ） */
+const READ_FLAGS = new Set(["--include", "--paginate"]);
+const READ_FILTERS = new Set([".login", ".[]"]);
 
 /**
- * gh api の書き込みを示す引数か。`--method=POST` のような長いフラグの `=` の形と、`-XPOST`・`-fkey=val`・`-Fkey=@file` の
- * ような短いフラグに値をくっつけた形も見分ける
+ * 読むだけの gh の呼び出しか。許すのは、`gh api <パス>` に、ここに並べた引数だけを付けたもの。知らない引数があれば断る。
+ * host は、この処理で決めたホスト（`--hostname` にほかの値を渡せない）
  */
-function isWriteFlag(arg: string): boolean {
-  if (GH_API_WRITE_FLAGS.has(arg.split("=")[0] ?? arg)) return true;
-  return !arg.startsWith("--") && /^-[XfF]/.test(arg);
-}
-
-/**
- * 読むだけの gh の呼び出しか。許すのは、メソッドも本文の欄も渡さない（GET の）`gh api <パス>` だけ。
- * GraphQL は mutation を送れるので、問い合わせでも許さない。`--flag=値` の形の書き込みの引数も見分ける
- */
-export function isReadOnlyGhCall(args: readonly string[]): boolean {
-  const [group, endpoint, ...rest] = args;
-  if (group !== "api" || endpoint === undefined || endpoint.startsWith("-")) return false;
-  if (/(?:^|\/)graphql(?:[/?#]|$)/i.test(endpoint)) return false;
-  return rest.every((arg) => !isWriteFlag(arg));
+export function isReadOnlyGhCall(args: readonly string[], host = "github.com"): boolean {
+  const [group, path = "", ...rest] = args;
+  if (group !== "api" || !READ_PATH.test(path)) return false;
+  if (path.split(/[/?]/).some((part) => part === "." || part === "..")) return false;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i] ?? "";
+    if (READ_FLAGS.has(arg)) continue;
+    const value = rest[++i] ?? "";
+    if (arg === "--hostname" && value === host) continue;
+    if (arg === "--jq" && READ_FILTERS.has(value)) continue;
+    return false;
+  }
+  return true;
 }
 
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
@@ -161,8 +166,28 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   #repositoryRaw: Record<string, unknown> | undefined;
+  #hostName: string | undefined;
   /** ワークフローの ID ごとの名前。名前が変わることはまれなので、GitHub を開いている間は覚える */
   readonly #workflowNames = new Map<number, string>();
+
+  /** やりとりするホスト（github-host.ts）。1 回だけ決める */
+  #host(): string {
+    if (this.#hostName === undefined) {
+      const { cwd, repo, resolveSsh, env = process.env } = this.#options;
+      try {
+        this.#hostName = gitHubHost({
+          cwd,
+          env,
+          repo,
+          ...(resolveSsh === undefined ? {} : { resolveSsh }),
+        });
+      } catch (error) {
+        if (error instanceof ForgeError) throw new GitHubError(error.message);
+        throw error;
+      }
+    }
+    return this.#hostName;
+  }
 
   /** gh を動かし、標準出力を返す。失敗したら、何をしようとしたか（what）を添えた GitHubError */
   #gh(what: string, args: readonly string[], input?: string, hint = ""): string {
@@ -183,11 +208,11 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     args: readonly string[],
     input: string | undefined,
   ): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
-    if (this.#options.readOnly === true && !isReadOnlyGhCall(args)) {
+    if (this.#options.readOnly === true && !isReadOnlyGhCall(args, this.#host())) {
       const forkPullRequest =
         this.#options.allowPullRequestCreate === true &&
         this.#options.repo !== undefined &&
-        isPullRequestCreateCall(args, this.#options.repo);
+        isPullRequestCreateCall(args, this.#options.repo, this.#host());
       if (!forkPullRequest) {
         throw new GitHubError(
           `読むだけの gh しか使わない処理で、書き換えうる ${shownCall(args.slice(0, 4))} を止めました`,
@@ -224,7 +249,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   /** REST で読む（GET）。答えの JSON を返す */
-  #get(what: string, path: string, host?: string): unknown {
+  #get(what: string, path: string, host = this.#host()): unknown {
     return parseJson(this.#gh(what, ["api", path, ...hostArgs(host)]), what);
   }
 
@@ -234,7 +259,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     method: "POST" | "PATCH" | "PUT" | "DELETE",
     path: string,
     body?: Readonly<Record<string, unknown>>,
-    host?: string,
+    host = this.#host(),
   ): unknown {
     const args = ["api", "--method", method, path, ...hostArgs(host)];
     const stdout =
@@ -249,7 +274,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     what: string,
     path: string,
     page: number,
-    host?: string,
+    host = this.#host(),
     itemsOf: (body: unknown) => unknown = (body) => body,
   ): { readonly items: unknown[]; readonly body: unknown; readonly more: boolean } {
     const url = `${path}${path.includes("?") ? "&" : "?"}per_page=${PER_PAGE}&page=${page}`;
@@ -339,27 +364,40 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
 
   /**
    * 対象のリポジトリ（REST の答え）。リポジトリの決め方はここだけに書く。repo がなければ、gh が `{owner}`・`{repo}` を環境変数
-   * GH_REPO か cwd の remote から決める（`gh issue`・`gh pr` と同じ決め方。GH_REPO が先）
+   * GH_REPO か cwd の remote から決める（GH_REPO が先）。聞いたホストと、応答のリポジトリのホストが同じかを照らし、
+   * 違えば何も読み書きしない
    */
   #repositoryInfo(): Record<string, unknown> {
     if (this.#repositoryRaw === undefined) {
       const { repo } = this.#options;
+      const host = this.#host();
       if (repo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
         throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${repo}`);
       }
-      this.#repositoryRaw = record(
+      const raw = record(
         parseJson(
           this.#gh(
             "対象のリポジトリの読み取り",
-            ["api", repo === undefined ? "repos/{owner}/{repo}" : `repos/${repo}`],
+            [
+              "api",
+              repo === undefined ? "repos/{owner}/{repo}" : `repos/${repo}`,
+              ...hostArgs(host),
+            ],
             undefined,
             repo === undefined
-              ? "。対象のリポジトリを決められないときは、環境変数 GH_REPO に OWNER/REPO の形で指定してください"
+              ? "。対象のリポジトリを決められないときは、環境変数 GH_REPO に OWNER/REPO の形（GitHub Enterprise なら HOST/OWNER/REPO）で指定してください"
               : "",
           ),
           "対象のリポジトリの読み取り",
         ),
       );
+      const answered = hostOfUrl(raw.html_url);
+      if (answered !== host) {
+        throw new GitHubError(
+          `GitHub のホスト ${host} に聞いたのに、応答のリポジトリのホストは ${answered ?? "不明"} でした。環境変数 GH_HOST で指定してください`,
+        );
+      }
+      this.#repositoryRaw = raw;
     }
     return this.#repositoryRaw;
   }
@@ -400,6 +438,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       `${this.#path()}/dependabot/alerts?state=open&per_page=100`,
       "--jq",
       ".[]",
+      ...hostArgs(this.#host()),
     ])
       .split("\n")
       .filter((line) => line.trim() !== "")
@@ -409,7 +448,11 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   /** Dependabot alert 1 件（`gh api repos/<o>/<r>/dependabot/alerts/<番号>`） */
   alert(number: number): unknown {
     const what = `Dependabot alert ${number} の読み取り`;
-    const stdout = this.#dependabot(what, ["api", `${this.#path()}/dependabot/alerts/${number}`]);
+    const stdout = this.#dependabot(what, [
+      "api",
+      `${this.#path()}/dependabot/alerts/${number}`,
+      ...hostArgs(this.#host()),
+    ]);
     return asObject(parseJson(stdout, what), what);
   }
 
@@ -458,6 +501,9 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     const what = `リポジトリ ${fullName} の読み取り`;
     const raw = asObject(this.#get(what, `repos/${fullName}`), what);
     const { full_name, clone_url, default_branch } = raw;
+    if (raw.html_url !== undefined && hostOfUrl(raw.html_url) !== this.#host()) {
+      throw new GitHubError(`リポジトリ ${fullName} の応答が、ほかのホストのものです`);
+    }
     if (
       typeof full_name !== "string" ||
       typeof clone_url !== "string" ||
@@ -488,10 +534,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${fullName}`);
     }
     const what = `リポジトリ ${fullName} の公開の範囲の読み取り`;
-    const raw = asObject(
-      parseJson(this.#gh(what, ["api", `repos/${fullName}`, "--hostname", host]), what),
-      what,
-    );
+    const raw = asObject(this.#get(what, `repos/${fullName}`, host), what);
     const { visibility } = raw;
     if (visibility === "public" || visibility === "internal" || visibility === "private") {
       return visibility;
@@ -506,6 +549,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       "user",
       "--jq",
       ".login",
+      ...hostArgs(this.#host()),
     ]).trim();
     if (login === "") throw new GitHubError("gh api user の出力に login がありません");
     return login;
@@ -522,7 +566,8 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
 
   /**
    * コミットごとの、branch にマージされた PR の番号。squash とマージのコミットは、閉じた PR の一覧（新しく動いた順）の
-   * merge_commit_sha でまとめて引き、残り（マージで入った途中のコミットや直接の push）だけをコミットごとに読む
+   * merge_commit_sha でまとめて引き、残り（マージで入った途中のコミットや直接の push）だけをコミットごとに読む。コミットごとに
+   * 読むのは MAX_COMMIT_READS 件までで、それより古い残りは結果に入れない
    */
   pullRequestsOfCommits(branch: string, commits: readonly string[]): Map<string, number | null> {
     if (commits.some((commit) => !/^[0-9a-f]{40,64}$/.test(commit))) {
@@ -547,8 +592,10 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       { limit: Math.min(MERGED_LIST_LIMIT, (Math.ceil(commits.length / PER_PAGE) + 1) * PER_PAGE) },
     );
     for (const pr of merged(closed)) listed.set(pr.merge_commit_sha, pr.number as number);
+    let reads = 0;
     for (const commit of commits) {
       const known = listed.get(commit);
+      if (known === undefined && ++reads > MAX_COMMIT_READS) continue;
       const number =
         known ??
         merged(
@@ -587,7 +634,15 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   #issueHistory(what: string, query: string, issue: number): unknown {
     const { owner, name } = this.#repository();
     const args = ["api", "graphql", "-f", `query=${query}`];
-    args.push("-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${issue}`);
+    args.push(
+      "-F",
+      `owner=${owner}`,
+      "-F",
+      `name=${name}`,
+      "-F",
+      `number=${issue}`,
+      ...hostArgs(this.#host()),
+    );
     return asObject(parseJson(this.#gh(what, args), what), what);
   }
 
@@ -645,7 +700,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     return this.#permissionIn(this.#path(), login);
   }
 
-  #permissionIn(repo: string, login: string, host?: string): Permission {
+  #permissionIn(repo: string, login: string, host = this.#host()): Permission {
     const what = `${login} の権限の読み取り`;
     let raw: unknown;
     try {
@@ -759,7 +814,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     }
   }
 
-  #addLabels(target: string, path: string, labels: readonly string[], host?: string): void {
+  #addLabels(target: string, path: string, labels: readonly string[], host = this.#host()): void {
     this.#send(
       `${target} へのラベル ${labels.join("・")} の付け足し`,
       "POST",
@@ -807,34 +862,39 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     return asObject(this.#get(what, `${ref.repo}/pulls/${ref.number}`, ref.host), what);
   }
 
-  /**
-   * PR のいまの状態（自動マージの前に読み直す）。チェックは、いま読んだ head のコミットに付いたものだけを読む。開いていない
-   * PR では使わないので読まない（マージの後の確かめを、余計な読み取りの失敗で止めない）
-   */
-  viewPullRequest(pr: string): PullRequestView {
-    const ref = pullRequestRefOf(pr);
-    const raw = this.#pullRequest(ref);
-    const common = pullRequestCommon(raw, pr);
+  /** PR のいまの状態だけ。チェックもレビューも読まないので、それらを読めない失敗に引きずられない */
+  peekPullRequest(pr: string): PullRequestPeek {
+    const raw = this.#pullRequest(pullRequestRefOf(pr));
+    const { state, headRefOid, mergeCommit } = pullRequestCommon(raw, pr);
     const baseRefName = record(raw.base).ref;
     if (typeof baseRefName !== "string") {
       throw new GitHubError(`PR の応答に base.ref がありません（${pr}）`);
     }
-    const open = common.state === "OPEN";
-    const checks = open ? this.#checks(ref, common.headRefOid) : [];
-    const mergeStateStatus = mergeStateOf(raw);
     return {
-      state: common.state,
+      state,
       isDraft: raw.draft === true,
       labels: labelNames(raw.labels),
-      headRefOid: common.headRefOid,
+      headRefOid,
       baseRefName,
-      mergeStateStatus,
-      reviewDecision:
-        open && mergeStateStatus === "BLOCKED"
-          ? this.#reviewDecision(ref, common.headRefOid, baseRefName, checks)
-          : "",
+      mergeStateStatus: mergeStateOf(raw),
+      mergeCommit,
+    };
+  }
+
+  /**
+   * PR のいまの状態と、チェックとレビュー（自動マージの前に読み直す）。チェックは、いま読んだ head のコミットに付いたものだけを
+   * 読む。開いていない PR では使わないので読まない
+   */
+  viewPullRequest(pr: string): PullRequestView {
+    const ref = pullRequestRefOf(pr);
+    const peek = this.peekPullRequest(pr);
+    const open = peek.state === "OPEN";
+    const checks = open ? this.#checks(ref, peek.headRefOid) : [];
+    const blocked = open && peek.mergeStateStatus === "BLOCKED";
+    return {
+      ...peek,
+      reviewDecision: blocked ? this.#reviewDecision(ref, peek.baseRefName, checks) : "",
       checks,
-      mergeCommit: common.mergeCommit,
     };
   }
 
@@ -867,15 +927,10 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    *
    * 1. 書き込み権限のある人の最後の判断に変更の要求があれば CHANGES_REQUESTED
    * 2. 必須チェックに、まだないか通っていないものがあれば、それを待っているとみて空
-   * 3. どちらでもなければ（必須チェックを読めないときも）、PR を読み直す。チェックを読む間に状態が変わっていれば空（次の
-   *    巡で読み直す）、同じ head のまま止められていれば、人に回る REVIEW_REQUIRED
+   * 3. どちらでもなければ（必須チェックを読めないときも）REVIEW_REQUIRED。mergeable_state は遅れて変わることがあるので、
+   *    呼ぶ側（merge.ts）が、同じ head で続けてこうなったときだけ人に回す
    */
-  #reviewDecision(
-    ref: PullRequestRef,
-    head: string,
-    base: string,
-    checks: readonly PullRequestCheck[],
-  ): string {
+  #reviewDecision(ref: PullRequestRef, base: string, checks: readonly PullRequestCheck[]): string {
     for (const [login, state] of lastOpinions(this.#reviews(ref))) {
       if (state !== "CHANGES_REQUESTED") continue;
       const permission = this.#permissionIn(ref.repo, login, ref.host);
@@ -892,10 +947,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       const own = checks.filter((check) => check.name === name);
       return own.length === 0 || own.some((check) => check.bucket !== "pass");
     });
-    if (waiting) return "";
-    const again = this.#pullRequest(ref);
-    const same = record(again.head).sha === head && mergeStateOf(again) === "BLOCKED";
-    return same ? "REVIEW_REQUIRED" : "";
+    return waiting ? "" : "REVIEW_REQUIRED";
   }
 
   /** PR のレビュー（古い順） */
@@ -919,7 +971,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     return this.#requiredChecksIn(this.#path(), branch);
   }
 
-  #requiredChecksIn(repo: string, branch: string, host?: string): string[] {
+  #requiredChecksIn(repo: string, branch: string, host = this.#host()): string[] {
     const ref = branch.split("/").map(encodeURIComponent).join("/");
     const names: unknown[] = [];
     const contexts = (checks: unknown): unknown[] =>
@@ -967,7 +1019,15 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     const known = this.#workflowNames.get(id);
     if (known !== undefined) return known;
     const what = `ワークフロー ${id} の名前の読み取り`;
-    const { name } = asObject(this.#get(what, `${path}/actions/workflows/${id}`), what);
+    let raw: unknown;
+    try {
+      raw = this.#get(what, `${path}/actions/workflows/${id}`);
+    } catch (error) {
+      if (!(error instanceof GitHubError) || error.status !== 404) throw error;
+      // 組織のルールセットのワークフローはこのリポジトリになく、読めない。実行だけを数える（`gh run list` と同じ）
+      raw = { name: "" };
+    }
+    const { name } = asObject(raw, what);
     if (typeof name !== "string") throw new GitHubError(`${what}の応答に name がありません`);
     this.#workflowNames.set(id, name);
     return name;
@@ -994,13 +1054,13 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
 
   /**
    * PR の最後の head とマージのコミットとレビュー（見落としの候補。misses.ts）。レビューの書き手は
-   * ログイン名のまま返す（信頼してよいかは呼ぶ側が権限で決める）
+   * ログイン名のまま返す（信頼してよいかは呼ぶ側が権限で決める）。人のアカウントでなければ null
    */
   pullRequestReviewed(pr: string): PullRequestReviewed {
     const ref = pullRequestRefOf(pr);
     const common = pullRequestCommon(this.#pullRequest(ref), pr);
     const reviews = this.#reviews(ref).map((v) => ({
-      author: restWriter(v.user, "editor")?.login ?? null,
+      author: personOf(v.user),
       state: typeof v.state === "string" ? v.state.toUpperCase() : "",
       body: typeof v.body === "string" ? v.body : "",
     }));
@@ -1070,7 +1130,9 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     const what = `PR の作成（${pr.head} → ${pr.base}）`;
     const { repo } = this.#options;
     const body = { title: pr.title, head: pr.head, base: pr.base, body: pr.body };
-    const args = createPullRequestArgs(repo ?? this.nameWithOwner());
+    // repo を名指ししていても、先にリポジトリを読んでホストを照らす
+    const fullName = this.nameWithOwner();
+    const args = createPullRequestArgs(repo ?? fullName, this.#host());
     const url = urlOf(parseJson(this.#gh(what, args, JSON.stringify(body)), what), what);
     const labels = pr.labels ?? [];
     if (labels.length > 0) this.addPullRequestLabels(url, labels);
@@ -1096,7 +1158,7 @@ function parseJson(text: string, what: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    throw new GitHubError(`${what}の応答を JSON として読めません: ${text.slice(0, 200)}`);
+    throw new GitHubError(`${what}の応答を JSON として読めません: ${shownText(text, 200)}`);
   }
 }
 
@@ -1107,14 +1169,29 @@ function splitHead(stdout: string): { readonly head: string; readonly body: stri
   return { head: stdout.slice(0, end.index), body: stdout.slice(end.index + end[0].length) };
 }
 
+/** 失敗の文に出す GitHub の応答。秘密を伏せてから切る */
+function shownText(text: string, limit: number): string {
+  const safe = redactBeforeCut(text);
+  return safe.length <= limit ? safe : `${safe.slice(0, limit)}…`;
+}
+
+/** 失敗の文に出す応答の長さの上限（文字） */
+const DETAIL_LIMIT = 1000;
+
 /** 失敗の文に出す呼び出し。GraphQL の長い問い合わせは省く */
 function shownCall(args: readonly string[]): string {
   return `gh ${args.map((arg) => (arg.startsWith("query=") ? "query=…" : arg)).join(" ")}`;
 }
 
-/** github.com は gh の既定なので渡さない */
-function hostArgs(host: string | undefined): string[] {
-  return host === undefined || host === "github.com" ? [] : ["--hostname", host];
+/** 送る先をいつも名指しする */
+function hostArgs(host: string): string[] {
+  return ["--hostname", host];
+}
+
+/** URL のホスト（ポートなし）。読めなければ null */
+function hostOfUrl(url: unknown): string | null {
+  const host = typeof url === "string" ? /^https?:\/\/([^/]+)/i.exec(url)?.[1] : undefined;
+  return host === undefined ? null : normalizeHost(host);
 }
 
 /**
@@ -1140,8 +1217,10 @@ function failureOf(
   const limited = /rate limit/i.test(text) || status === "429";
   return {
     detail: [
-      text,
-      ...(silent.length > 0 ? [` ${JSON.stringify(silent)}`] : []),
+      shownText(
+        [text, ...(silent.length > 0 ? [JSON.stringify(silent)] : [])].join(" "),
+        DETAIL_LIMIT,
+      ),
       ...(limited
         ? [
             "。GitHub の API を呼べる回数の上限に当たりました（権限の問題ではありません）。時間をおいてやり直してください",
@@ -1170,6 +1249,12 @@ function restWriter(user: unknown, role: Writer["role"]): Writer | null {
   if (typeof login !== "string" || login === "ghost") return null;
   const kind = typeof type === "string" ? type : "Unknown";
   return { login: kind === "Bot" ? login.replace(/\[bot\]$/, "") : login, type: kind, role };
+}
+
+/** 人のアカウントのログイン名。bot や消えた人は null */
+function personOf(user: unknown): string | null {
+  const writer = restWriter(user, "editor");
+  return writer?.type === "User" ? writer.login : null;
 }
 
 /** PR の、どの読み方でも要る項目。REST の state は open・closed だけなので、merged_at でマージしたかを決める */
@@ -1222,12 +1307,12 @@ function mergeStateOf(raw: Record<string, unknown>): string {
 function lastOpinions(reviews: readonly Record<string, unknown>[]): Map<string, string> {
   const last = new Map<string, string>();
   for (const review of reviews) {
-    const writer = restWriter(review.user, "editor");
+    const login = personOf(review.user);
     const state = String(review.state ?? "").toUpperCase();
     // bot の権限は読めないので数えない。bot の要求で止まっていれば、必須チェックがそろった後に人に回る
-    if (writer === null || writer.login === null || writer.type !== "User") continue;
-    if (state === "APPROVED" || state === "CHANGES_REQUESTED") last.set(writer.login, state);
-    if (state === "DISMISSED") last.delete(writer.login);
+    if (login === null) continue;
+    if (state === "APPROVED" || state === "CHANGES_REQUESTED") last.set(login, state);
+    if (state === "DISMISSED") last.delete(login);
   }
   return last;
 }

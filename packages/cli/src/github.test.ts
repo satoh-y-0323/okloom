@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
+import { MAX_COMMIT_READS } from "./forge.ts";
 import { GitHub, GitHubError, isNotLaunchable, isReadOnlyGhCall } from "./github.ts";
 import { passedText } from "./testing/passed-text.ts";
 
@@ -25,7 +26,10 @@ test("読むだけの gh は、メソッドも本文の欄も渡さない gh api
     ["api", "repos/o/r"],
     ["api", "repos/o/r/issues?state=open", "--include"],
     ["api", "repos/o/r/security-advisories/GHSA-2222-3333-4444"],
-    ["api", "repos/o/r/collaborators/someone/permission"],
+    ["api", "repos/o/r/collaborators/someone/permission", "--hostname", "github.com"],
+    ["api", "repos/{owner}/{repo}", "--hostname", "github.com"],
+    ["api", "user", "--jq", ".login", "--hostname", "github.com"],
+    ["api", "repos/o/r/dependabot/alerts", "--paginate", "--jq", ".[]"],
   ];
   const refused = [
     ["repo", "view", "--json", "nameWithOwner"],
@@ -43,6 +47,17 @@ test("読むだけの gh は、メソッドも本文の欄も渡さない gh api
     ["api", "repos/o/r/issues", "-XPOST"],
     ["api", "repos/o/r/issues", "-ftitle=x"],
     ["api", "repos/o/r/issues", "-Fbody=@secret.md"],
+    ["api", "repos/o/r/issues", "-iXPOST"],
+    ["api", "repos/o/r/issues", "-if", "title=x"],
+    ["api", "repos/o/r/issues", "--unknown"],
+    ["api", "repos/o/r/issues", "repos/o/r/pulls"],
+    ["api", "repos/o/r", "--hostname", "example.test"],
+    ["api", "repos/o/r", "--hostname=example.test"],
+    ["api", "repos/o/r", "--hostname"],
+    ["api", "repos/o/r", "--jq", "env"],
+    ["api", "https://example.test/repos/o/r"],
+    ["api", "repos/o/r/../../../graphql"],
+    ["api", "orgs/o"],
     ["issue", "comment", "1", "--body-file", "-"],
     ["issue", "create", "--title", "x"],
     ["pr", "create", "--title", "x"],
@@ -51,6 +66,8 @@ test("読むだけの gh は、メソッドも本文の欄も渡さない gh api
   ];
   for (const args of allowed) assert.equal(isReadOnlyGhCall(args), true, args.join(" "));
   for (const args of refused) assert.equal(isReadOnlyGhCall(args), false, args.join(" "));
+  const enterprise = ["api", "repos/o/r", "--hostname", "ghe.example.test"];
+  assert.equal(isReadOnlyGhCall(enterprise, "ghe.example.test"), true);
 });
 
 test("readOnly の GitHub は、書き換えうる gh を起動せずに止める", (t) => {
@@ -58,7 +75,7 @@ test("readOnly の GitHub は、書き換えうる gh を起動せずに止め�
     cwd: process.cwd(),
     repo: "o/r",
     readOnly: true,
-    env: ghEnv(t, { "GET repos/o/r": { body: { full_name: "o/r" } } }).env,
+    env: ghEnv(t, { "GET repos/o/r": REPO }).env,
   });
   assert.throws(
     () => github.comment(1, passedText("secret")),
@@ -210,7 +227,7 @@ const key = method + " " + path;
 const short = key.split("?")[0];
 const before = readFileSync(${JSON.stringify(log)}, "utf8").split("\\n").filter(Boolean).map((l) => JSON.parse(l));
 const input = args.includes("--input") ? JSON.parse(readFileSync(0, "utf8")) : null;
-appendFileSync(${JSON.stringify(log)}, JSON.stringify({ key, short, input }) + "\\n");
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ key, short, input, host: args[args.indexOf("--hostname") + 1] }) + "\\n");
 const found = routes[key] ?? routes[short] ?? { status: 404, body: { message: "Not Found" } };
 const nth = before.filter((call) => call.short === short).length;
 const { status = 200, body, stderr } = Array.isArray(found) ? found[Math.min(nth, found.length - 1)] : found;
@@ -223,7 +240,7 @@ if (status >= 400) {
   );
   return {
     env: { ...process.env, OKLOOM_GH: script },
-    calls: (): { key: string; short: string; input: unknown }[] =>
+    calls: (): { key: string; short: string; input: unknown; host: string }[] =>
       readFileSync(log, "utf8")
         .split("\n")
         .filter(Boolean)
@@ -282,7 +299,7 @@ const permission = (login: string, value: string): Record<string, Reply> => ({
   [`GET repos/o/r/collaborators/${login}/permission`]: { body: { permission: value } },
 });
 
-test("reviewDecision：止められている PR のレビューの状態を、レビュー・権限・必須チェック・読み直しから組み立てる（#493）", (t) => {
+test("reviewDecision：止められている PR のレビューの状態を、レビュー・権限・必須チェックから組み立てる（#493）", (t) => {
   const passed = checksOf([["test", "success"]]);
   const people = { ...permission("dev", "write"), ...permission("outsider", "read") };
   const cases: readonly {
@@ -332,15 +349,9 @@ test("reviewDecision：止められている PR のレビューの状態を、�
       expected: "REVIEW_REQUIRED",
     },
     {
-      name: "チェックを読む間に、止められなくなった",
-      routes: { "GET repos/o/r/pulls/1": [pull(), pull({ mergeable_state: "clean" })] },
-      expected: "",
-    },
-    {
-      name: "チェックを読む間に、head が変わった",
-      routes: {
-        "GET repos/o/r/pulls/1": [pull(), pull({ head: { ref: "b", sha: "b".repeat(40) } })],
-      },
+      name: "bot の変更の要求は数えない",
+      reviews: [review("dev", "CHANGES_REQUESTED", "Bot")],
+      routes: checksOf([["test", null]]),
       expected: "",
     },
   ];
@@ -563,7 +574,13 @@ test("一覧は 1 ページに収まらなくても読む：Issue は PR を除�
 test("対象のリポジトリは gh に任せて 1 回だけ決め、PR も gh が決めたリポジトリに作る（#493）", (t) => {
   // gh は、環境変数 GH_REPO があれば origin より先に使う
   const { env, calls } = ghEnv(t, {
-    "GET repos/{owner}/{repo}": { body: { full_name: "other/app", default_branch: "trunk" } },
+    "GET repos/{owner}/{repo}": {
+      body: {
+        full_name: "other/app",
+        default_branch: "trunk",
+        html_url: "https://github.com/other/app",
+      },
+    },
     "POST repos/other/app/pulls": { body: { html_url: "https://github.com/other/app/pull/3" } },
   });
   const github = new GitHub({ cwd: process.cwd(), env });
@@ -574,4 +591,125 @@ test("対象のリポジトリは gh に任せて 1 回だけ決め、PR も gh 
     calls().map(({ key }) => key),
     ["GET repos/{owner}/{repo}", "POST repos/other/app/pulls"],
   );
+});
+
+test("決めたホストをすべての gh api に渡し、応答のリポジトリが違うホストなら何も書かない（#493）", (t) => {
+  const host = "ghe.example.test";
+  const answer = (name: string): Reply => ({
+    body: { full_name: "o/r", html_url: `https://${name}/o/r`, login: "me" },
+  });
+  const open = (name: string, repo?: string) => {
+    const gh = ghEnv(t, {
+      "GET repos/{owner}/{repo}": answer(name),
+      "GET repos/o/r": answer(name),
+      "POST repos/o/r/issues/1/comments": { body: {} },
+      "POST repos/o/r/pulls": { body: { html_url: `https://${host}/o/r/pull/3` } },
+      "GET repos/o/r/pulls/3": pull({ html_url: `https://${host}/o/r/pull/3` }),
+    });
+    const env = { ...gh.env, GH_HOST: host };
+    return { gh, github: new GitHub({ cwd: process.cwd(), env, repo }) };
+  };
+  const right = open(host);
+  const pr = { base: "main", head: "b", title: passedText("t"), body: passedText("b") };
+  right.github.comment(1, passedText("x"));
+  right.github.peekPullRequest(right.github.createPullRequest(pr));
+  const calls = right.gh.calls();
+  assert.equal(calls.length, 4);
+  for (const call of calls) assert.equal(call.host, host, call.key);
+
+  for (const repo of [undefined, "o/r"]) {
+    const wrong = open("github.com", repo);
+    assert.throws(
+      () => wrong.github.comment(1, passedText("x")),
+      /応答のリポジトリのホスト.*GH_HOST/,
+    );
+    assert.throws(() => wrong.github.createPullRequest(pr), /応答のリポジトリのホスト/);
+    assert.ok(wrong.gh.calls().every((call) => call.key.startsWith("GET ")));
+  }
+});
+
+test("peekPullRequest は PR だけを読み、チェックを読めなくても状態を返す（#493）", (t) => {
+  const { env, calls } = ghEnv(t, { "GET repos/o/r/pulls/1": pull() });
+  const github = new GitHub({ cwd: process.cwd(), env });
+  const peek = github.peekPullRequest(PR_URL);
+  assert.deepEqual(
+    [peek.state, peek.headRefOid, peek.baseRefName, peek.mergeStateStatus],
+    ["OPEN", HEAD, "main", "BLOCKED"],
+  );
+  assert.equal(calls().length, 1);
+  assert.throws(() => github.viewPullRequest(PR_URL), /HTTP 404/);
+});
+
+test("レビューの書き手は人のアカウントだけで、bot は null にする（#493）", (t) => {
+  const { env } = ghEnv(t, {
+    "GET repos/o/r/pulls/1": pull(),
+    "GET repos/o/r/pulls/1/reviews": {
+      body: [review("dev", "COMMENTED"), review("dev[bot]", "COMMENTED", "Bot")],
+    },
+  });
+  const { reviews } = new GitHub({ cwd: process.cwd(), env }).pullRequestReviewed(PR_URL);
+  assert.deepEqual(
+    reviews.map((each) => each.author),
+    ["dev", null],
+  );
+});
+
+test("ワークフローの名前は、リポジトリにないもの（404）だけを空にして続け、ほかの失敗は失敗にする（#493）", (t) => {
+  const read = (workflow: Reply) => {
+    const gh = ghEnv(t, {
+      "GET repos/o/r": REPO,
+      "GET repos/o/r/actions/runs": {
+        body: {
+          total_count: 2,
+          workflow_runs: [1, 2].map(() => ({
+            workflow_id: 9,
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+          })),
+        },
+      },
+      "GET repos/o/r/actions/workflows/9": workflow,
+    });
+    const runs = new GitHub({ cwd: process.cwd(), repo: "o/r", env: gh.env }).workflowRuns(HEAD);
+    const names = gh.calls().filter((call) => call.key.includes("/workflows/"));
+    return { runs, names: names.length };
+  };
+  const { runs, names } = read({ status: 404, body: { message: "Not Found" } });
+  assert.deepEqual([runs.length, names], [2, 1]);
+  assert.throws(() => read({ status: 403, body: { message: "Forbidden" } }), /HTTP 403/);
+});
+
+test("失敗の文に出す GitHub の応答は、秘密を伏せてから切る（#493）", (t) => {
+  const token = `ghp_${"a1B2".repeat(10)}`;
+  for (const padding of [0, 980]) {
+    const message = `${"x ".repeat(padding / 2)}${token} ${"y".repeat(2000)}`;
+    const { env } = ghEnv(t, { "GET repos/o/r/pulls/1": { status: 422, body: { message } } });
+    assert.throws(
+      () => new GitHub({ cwd: process.cwd(), env }).peekPullRequest(PR_URL),
+      (error: unknown) =>
+        error instanceof GitHubError &&
+        !error.message.includes(token.slice(0, 12)) &&
+        error.message.length < 1500,
+      String(padding),
+    );
+  }
+});
+
+test("コミットごとに PR を読むのは上限までで、超えた分は結果に入れない（#493）", (t) => {
+  const commits = Array.from({ length: MAX_COMMIT_READS + 1 }, (_, i) =>
+    (i + 1).toString(16).padStart(40, "0"),
+  );
+  const routes: Record<string, Reply> = {
+    "GET repos/o/r": REPO,
+    "GET repos/o/r/pulls": { body: [] },
+  };
+  for (const commit of commits) routes[`GET repos/o/r/commits/${commit}/pulls`] = { body: [] };
+  const { env, calls } = ghEnv(t, routes);
+  const github = new GitHub({ cwd: process.cwd(), repo: "o/r", env });
+  const found = github.pullRequestsOfCommits("main", commits);
+  assert.equal(found.size, MAX_COMMIT_READS);
+  assert.equal(found.has(commits.at(-1) ?? ""), false);
+  const reads = calls().filter((call) => call.key.includes("/commits/"));
+  assert.equal(reads.length, MAX_COMMIT_READS);
 });

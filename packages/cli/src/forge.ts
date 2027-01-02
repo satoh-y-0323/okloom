@@ -224,6 +224,9 @@ export type PullRequestCheck = {
   readonly bucket: "pass" | "fail" | "pending";
 };
 
+/** コミットごとに PR を読む回数の上限（pullRequestsOfCommits。GitLab は 1 件 3 秒ほどなので、長くて 5 分） */
+export const MAX_COMMIT_READS = 100;
+
 /** PullRequestView の mergeStateStatus：置き場所がマージを処理している途中（GitLab の locked。#467） */
 export const MERGE_IN_PROGRESS = "MERGING";
 
@@ -248,6 +251,9 @@ export type PullRequestView = {
   /** マージ済みなら、ベースブランチにできたコミット */
   readonly mergeCommit: string | null;
 };
+
+/** PR のいまの状態だけ（peekPullRequest） */
+export type PullRequestPeek = Omit<PullRequestView, "reviewDecision" | "checks">;
 
 /** PR の経過（指標が読む） */
 export type PullRequestTimeline = {
@@ -474,6 +480,8 @@ export type Forge = {
   readonly createPullRequest: (pr: NewPullRequest) => string;
   /** PR のいまの状態（自動マージの前に読み直す） */
   viewPullRequest(pr: string): PullRequestView;
+  /** PR のいまの状態だけ。チェックとレビューが要らないときに使い、それらを読めない失敗に引きずられない */
+  peekPullRequest(pr: string): PullRequestPeek;
   /** PR を作った時刻とマージ・閉じた時刻 */
   pullRequestTimeline(pr: string): PullRequestTimeline;
   /** PR の最後の head とマージのコミットとレビュー */

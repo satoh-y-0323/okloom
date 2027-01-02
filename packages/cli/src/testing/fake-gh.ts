@@ -27,7 +27,7 @@
  *   label list・label create・label edit   GET・POST labels、PATCH labels/<名前>（もうあるラベルの POST は 422 の already_exists）
  *   pr list         GET pulls?state=open。pr merged は GET pulls?state=closed&base=
  *   pr create       POST pulls（head のブランチが origin（非公開フォークなら repositories の clone_url）になければ 422）
- *   pr view         GET pulls/<番号>（head は origin のブランチの先端。マージした PR はマージしたときの先端。mergeable_state は、衝突すれば dirty）
+ *   pr view         GET pulls/<番号>（head は origin のブランチの先端。マージした PR はマージしたときの先端。mergeable_state は、衝突すれば dirty、必須チェックが通っていなければ blocked）
  *   pr reviews      GET pulls/<番号>/reviews
  *   pr checks・pr status   GET commits/<sha>/check-runs・GET commits/<sha>/status（状態の ci に従う）
  *   pr merge        PUT pulls/<番号>/merge（origin の bare リポジトリで squash のコミットを作り、ベースを進める。sha が head と違えば
@@ -612,7 +612,15 @@ function pullRequestJson(state: FakeGhState, pr: FakeGhPullRequest, detail: bool
   const open = prState === "OPEN";
   // origin の git を読むのは、開いている PR の 1 件の読み取りだけ（指標のテストは origin を持たない）
   const head = detail && open ? remoteRef(pr.head) : (pr.mergedHeadCommit ?? pr.headCommit);
-  const mergeable = !detail || !open || mergedTree(remoteRef(pr.base), head) !== null;
+  const conflict = detail && open && mergedTree(remoteRef(pr.base), head) === null;
+  // 必須チェックに、まだ現れないか通っていないものがあれば、本物と同じく blocked になる
+  const required = [...(state.requiredChecks ?? []), ...(state.rulesetChecks ?? [])];
+  const passed = visibleChecks(state, pr)
+    .filter((check) => (pr.views ?? 0) > (check.pendingViews ?? 0))
+    .filter((check) => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(check.conclusion))
+    .map((check) => check.name);
+  const blocked = required.some((name) => !passed.includes(name));
+  const mergeable_state = !open ? "unknown" : conflict ? "dirty" : blocked ? "blocked" : "clean";
   return {
     number: pr.number,
     html_url: pr.url,
@@ -632,7 +640,7 @@ function pullRequestJson(state: FakeGhState, pr: FakeGhPullRequest, detail: bool
       repo: pr.fromFork === true ? { id: 2, fork: true } : { id: 1, fork: false },
     },
     base: { ref: pr.base, repo: { id: 1, fork: false } },
-    ...(detail ? { mergeable_state: !open ? "unknown" : mergeable ? "clean" : "dirty" } : {}),
+    ...(detail ? { mergeable_state } : {}),
   };
 }
 
@@ -706,10 +714,10 @@ function respond(state: FakeGhState, request: Request): unknown {
       return;
     case "repo view": {
       const listed = (state.repositories ?? []).find((r) => r.full_name === repo);
-      if (listed !== undefined) return print(listed);
-      if ((state.repositories ?? []).length > 0 && repo !== "example/repo") {
-        reject(404, "Not Found");
+      if (listed !== undefined) {
+        return print({ html_url: `https://github.com/${repo}`, ...listed });
       }
+      if (repo !== "example/repo") reject(404, "Not Found");
       return print({
         full_name: repo,
         html_url: `https://github.com/${repo}`,

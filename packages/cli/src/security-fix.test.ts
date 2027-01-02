@@ -233,20 +233,36 @@ test("ゴールと完了条件のファイル：リンクを通した書き方�
 
 test("gh：読むだけの GitHub は、許したときだけ、決めたリポジトリに PR を作る呼び出しを通し、ほかの書き込みは止める", () => {
   const fork = "example/repo-ghsa-2222-3333-4444";
-  const create = ["api", "--method", "POST", `repos/${fork}/pulls`, "--input", "-"];
+  const host = ["--hostname", "github.com"];
+  const create = ["api", "--method", "POST", `repos/${fork}/pulls`, ...host, "--input", "-"];
   assert.ok(isPullRequestCreateCall(create, fork));
   for (const other of [
-    ["api", "--method", "POST", "repos/example/repo/pulls", "--input", "-"],
-    ["api", "--method", "PUT", `repos/${fork}/pulls/1/merge`, "--input", "-"],
+    ["api", "--method", "POST", "repos/example/repo/pulls", ...host, "--input", "-"],
+    ["api", "--method", "PUT", `repos/${fork}/pulls/1/merge`, ...host, "--input", "-"],
     [...create, "--hostname", "github.example.com"],
+    create.map((arg) => (arg === "github.com" ? "github.example.com" : arg)),
     create.slice(0, 4),
   ]) {
     assert.ok(!isPullRequestCreateCall(other, fork), other.join(" "));
   }
   assert.ok(isReadOnlyGhCall(["api", "repos/example/repo-ghsa-2222-3333-4444"]));
-  // 読むだけの呼び出しには偽の gh が答える。フォークは偽の gh の状態に置かず、PR を作る呼び出しが届いたかを断る文で見分ける
+  // 読むだけの呼び出しには偽の gh が答える。フォークには head のブランチがなく、PR を作る呼び出しが届いたかを断る文で見分ける
   const state = join(workDir, "read-only-gh.json");
-  writeFileSync(state, JSON.stringify({ issues: [], labels: [] }));
+  writeFileSync(
+    state,
+    JSON.stringify({
+      issues: [],
+      labels: [],
+      repositories: [
+        {
+          full_name: fork,
+          clone_url: join(workDir, "no-such-fork.git"),
+          default_branch: "main",
+          private: true,
+        },
+      ],
+    }),
+  );
   const env = {
     ...process.env,
     OKLOOM_GH: join(import.meta.dirname, "testing", "fake-gh.ts"),
@@ -275,10 +291,7 @@ test("gh：読むだけの GitHub は、許したときだけ、決めたリポ�
     readOnly: true,
     allowPullRequestCreate: true,
   });
-  assert.throws(
-    () => forkGh.createPullRequest(pr),
-    /PR を作るリポジトリが状態の repositories にありません/,
-  );
+  assert.throws(() => forkGh.createPullRequest(pr), /PR の作成.*Validation Failed \(HTTP 422\)/);
   assert.throws(
     () => forkGh.comment(1, passedText("x")),
     /書き換えうる gh api --method POST .* を止めました/,

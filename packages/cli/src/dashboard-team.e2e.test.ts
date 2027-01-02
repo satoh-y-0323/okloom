@@ -60,10 +60,10 @@ test("okloom dashboard は、集めた行で全員の実行を合わせたペー
     attemptCauses: ["gate.e2e"],
   };
   const rows = [
-    { ...bob, runId: "bob-1", issue: 912 },
-    { ...bob, runId: "bob-2", issue: 913 },
-    { ...bob, runId: "bob-3", issue: 912, repository: "github.com/example/another" },
-    { ...bob, runId: "bob-4", issue: 912, v: 2 },
+    { ...bob, runId: "bob-1", issue: 922 },
+    { ...bob, runId: "bob-2", issue: 923 },
+    { ...bob, runId: "bob-3", issue: 922, repository: "github.com/example/another" },
+    { ...bob, runId: "bob-4", issue: 922, v: 2 },
   ];
   const file = join(workDir, "bob-rows.jsonl");
   writeFileSync(file, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
@@ -83,9 +83,9 @@ test("okloom dashboard は、集めた行で全員の実行を合わせたペー
     "x",
   );
   plumbing("update-ref", `refs/okloom/records/${"b".repeat(16)}`, commit);
-  // 913 は置き場所にない（題名を読めない）
+  // 923 は置き場所にない（題名を読めない）
   s.setState((state) => {
-    state.issues.push(issueOf(912, "bob の Issue"));
+    state.issues.push(issueOf(922, "bob の Issue"));
   });
 
   const sentBefore = refs(to.dir).map((name) => git(["rev-parse", name], to.dir));
@@ -116,11 +116,11 @@ test("okloom dashboard は、集めた行で全員の実行を合わせたペー
   );
   const byNumber = new Map(d.outcomes.perIssue.map((i) => [i.number, i.outcome]));
   assert.equal(byNumber.get(911), "escalated", made.detail);
-  assert.equal(byNumber.get(912), "escalated");
-  assert.ok(byNumber.has(913));
+  assert.equal(byNumber.get(922), "escalated");
+  assert.ok(byNumber.has(923));
   assert.equal(d.people.find((p) => p.login === "bob")?.runs, 2);
   assert.match(page, /bob の Issue/);
-  assert.match(page, />Issue #913</);
+  assert.match(page, />Issue #923</);
   assert.match(page, /読めない行が 1 行あります/);
   assert.doesNotMatch(data, /bob の Issue|alice の Issue/);
   // 読むだけで、送り先は変わらない
@@ -136,5 +136,5 @@ test("okloom dashboard は、集めた行で全員の実行を合わせたペー
   assert.match(alone.stderr, /ほかの clone の実行.*を読めません/, alone.detail);
   const local = JSON.parse(readFileSync(join(out, "team.json"), "utf8")) as TeamDashboard;
   assert.equal(local.sources.collected, "failed");
-  assert.ok(local.outcomes.perIssue.every((i) => i.number !== 912));
+  assert.ok(local.outcomes.perIssue.every((i) => i.number !== 922));
 });
