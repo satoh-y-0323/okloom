@@ -44,7 +44,13 @@ import {
   type RawForge,
   sameLabelLook,
 } from "./forge.ts";
-import { type GitHubHostOptions, gitHubHost, normalizeHost } from "./github-host.ts";
+import {
+  type GitHubTarget,
+  type GitHubTargetOptions,
+  gitHubTarget,
+  normalizeHost,
+  requireNamedEnterpriseHost,
+} from "./github-host.ts";
 import { redactBeforeCut } from "./redact.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
@@ -60,9 +66,9 @@ export class GitHubError extends ForgeError {
 }
 
 export type GitHubOptions = {
-  /** gh を動かすディレクトリ（リポジトリの中）。repo がなければ、gh がここの remote から対象のリポジトリを決める */
+  /** gh を動かすディレクトリ（リポジトリの中）。repo も GH_REPO もなければ、ここの origin から対象のリポジトリを決める */
   readonly cwd: string;
-  /** 対象のリポジトリ（`OWNER/REPO`）。省略時は gh が cwd から決める */
+  /** 対象のリポジトリ（`OWNER/REPO`）。省略時は GH_REPO か origin から決める（github-host.ts） */
   readonly repo?: string | undefined;
   readonly env?: NodeJS.ProcessEnv;
   /**
@@ -78,7 +84,7 @@ export type GitHubOptions = {
   /** gh 1 回の時間の上限（ミリ秒）。省略時は GH_TIMEOUT_MS */
   readonly timeoutMs?: number;
   /** ssh の別名を本当のホスト名にする（github-host.ts）。省略時は `ssh -G` */
-  readonly resolveSsh?: GitHubHostOptions["resolveSsh"];
+  readonly resolveSsh?: GitHubTargetOptions["resolveSsh"];
 };
 
 /** PR を作る gh の呼び出しの引数 */
@@ -106,7 +112,7 @@ export type RepositoryInfo = {
 };
 
 /** 読むだけの gh に許す REST のパス（利用者と、リポジトリ 1 つの中） */
-const READ_PATH = /^(?:user|repos\/(?:\{owner\}\/\{repo\}|[\w.-]+\/[\w.-]+)(?:[/?].*)?)$/;
+const READ_PATH = /^(?:user|repos\/[\w.-]+\/[\w.-]+(?:[/?].*)?)$/;
 /** 読むだけの gh に許す、値のない引数と、値を取る引数（値は決まったものだけ） */
 const READ_FLAGS = new Set(["--include", "--paginate"]);
 const READ_FILTERS = new Set([".login", ".[]"]);
@@ -166,27 +172,21 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   #repositoryRaw: Record<string, unknown> | undefined;
-  #hostName: string | undefined;
+  #targetValue: GitHubTarget | undefined;
   /** ワークフローの ID ごとの名前。名前が変わることはまれなので、GitHub を開いている間は覚える */
   readonly #workflowNames = new Map<number, string>();
 
-  /** やりとりするホスト（github-host.ts）。1 回だけ決める */
+  /** やりとりするホストとリポジトリ（github-host.ts）。1 回だけ決める */
+  #target(): GitHubTarget {
+    const { cwd, repo, resolveSsh, env = process.env } = this.#options;
+    this.#targetValue ??= asGitHubError(() =>
+      gitHubTarget({ cwd, env, repo, ...(resolveSsh === undefined ? {} : { resolveSsh }) }),
+    );
+    return this.#targetValue;
+  }
+
   #host(): string {
-    if (this.#hostName === undefined) {
-      const { cwd, repo, resolveSsh, env = process.env } = this.#options;
-      try {
-        this.#hostName = gitHubHost({
-          cwd,
-          env,
-          repo,
-          ...(resolveSsh === undefined ? {} : { resolveSsh }),
-        });
-      } catch (error) {
-        if (error instanceof ForgeError) throw new GitHubError(error.message);
-        throw error;
-      }
-    }
-    return this.#hostName;
+    return this.#target().host;
   }
 
   /** gh を動かし、標準出力を返す。失敗したら、何をしようとしたか（what）を添えた GitHubError */
@@ -212,7 +212,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       const forkPullRequest =
         this.#options.allowPullRequestCreate === true &&
         this.#options.repo !== undefined &&
-        isPullRequestCreateCall(args, this.#options.repo, this.#host());
+        isPullRequestCreateCall(args, this.#target().repo, this.#host());
       if (!forkPullRequest) {
         throw new GitHubError(
           `読むだけの gh しか使わない処理で、書き換えうる ${shownCall(args.slice(0, 4))} を止めました`,
@@ -223,6 +223,10 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       ...(this.#options.env ?? process.env),
       GH_PROMPT_DISABLED: "1",
     };
+    const target = args[args.indexOf("--hostname") + 1];
+    if (args.includes("--hostname") && target !== undefined) {
+      asGitHubError(() => requireNamedEnterpriseHost(target, env));
+    }
     const command = env.OKLOOM_GH || "gh";
     const [file, prefix] = SCRIPT_EXTENSIONS.test(command)
       ? [process.execPath, [command]]
@@ -363,34 +367,18 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   /**
-   * 対象のリポジトリ（REST の答え）。リポジトリの決め方はここだけに書く。repo がなければ、gh が `{owner}`・`{repo}` を環境変数
-   * GH_REPO か cwd の remote から決める（GH_REPO が先）。聞いたホストと、応答のリポジトリのホストが同じかを照らし、
-   * 違えば何も読み書きしない
+   * 対象のリポジトリ（REST の答え）。聞いたホストと、応答のリポジトリのホストが同じかを照らし、違えば何も読み書きしない
    */
   #repositoryInfo(): Record<string, unknown> {
     if (this.#repositoryRaw === undefined) {
-      const { repo } = this.#options;
-      const host = this.#host();
-      if (repo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-        throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${repo}`);
-      }
-      const raw = record(
-        parseJson(
-          this.#gh(
-            "対象のリポジトリの読み取り",
-            [
-              "api",
-              repo === undefined ? "repos/{owner}/{repo}" : `repos/${repo}`,
-              ...hostArgs(host),
-            ],
-            undefined,
-            repo === undefined
-              ? "。対象のリポジトリを決められないときは、環境変数 GH_REPO に OWNER/REPO の形（GitHub Enterprise なら HOST/OWNER/REPO）で指定してください"
-              : "",
-          ),
-          "対象のリポジトリの読み取り",
-        ),
-      );
+      const { host, repo } = this.#target();
+      const what = "対象のリポジトリの読み取り";
+      const hint =
+        this.#options.repo === undefined
+          ? `（${repo}）。ほかのリポジトリを使うときは、環境変数 GH_REPO に OWNER/REPO の形（GitHub Enterprise なら HOST/OWNER/REPO）で指定してください`
+          : "";
+      const args = ["api", `repos/${repo}`, ...hostArgs(host)];
+      const raw = record(parseJson(this.#gh(what, args, undefined, hint), what));
       const answered = hostOfUrl(raw.html_url);
       if (answered !== host) {
         throw new GitHubError(
@@ -999,6 +987,8 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    */
   workflowRuns(commit: string): WorkflowRun[] {
     const path = this.#path();
+    /** この 1 回で、リポジトリになかったワークフロー。後で現れることがあるので、次に読むときは確かめ直す */
+    const missing = new Set<number>();
     return this.#pages(
       `コミット ${commit.slice(0, 12)} のワークフローの実行の読み取り`,
       `${path}/actions/runs?head_sha=${commit}`,
@@ -1007,7 +997,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       const v = record(value);
       return {
         workflowName:
-          typeof v.workflow_id === "number" ? this.#workflowName(path, v.workflow_id) : "",
+          typeof v.workflow_id === "number" ? this.#workflowName(path, v.workflow_id, missing) : "",
         event: String(v.event ?? ""),
         status: String(v.status ?? ""),
         conclusion: String(v.conclusion ?? ""),
@@ -1015,8 +1005,9 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     });
   }
 
-  #workflowName(path: string, id: number): string {
-    const known = this.#workflowNames.get(id);
+  /** 名前を読めない（リポジトリにない）ワークフローなら空文字 */
+  #workflowName(path: string, id: number, missing: Set<number>): string {
+    const known = missing.has(id) ? "" : this.#workflowNames.get(id);
     if (known !== undefined) return known;
     const what = `ワークフロー ${id} の名前の読み取り`;
     let raw: unknown;
@@ -1024,8 +1015,9 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       raw = this.#get(what, `${path}/actions/workflows/${id}`);
     } catch (error) {
       if (!(error instanceof GitHubError) || error.status !== 404) throw error;
-      // 組織のルールセットのワークフローはこのリポジトリになく、読めない。実行だけを数える（`gh run list` と同じ）
-      raw = { name: "" };
+      // 組織のルールセットのワークフローはこのリポジトリにない。実行は、終わったかと合否にだけ使う（ci-expectation.ts）
+      missing.add(id);
+      return "";
     }
     const { name } = asObject(raw, what);
     if (typeof name !== "string") throw new GitHubError(`${what}の応答に name がありません`);
@@ -1069,14 +1061,21 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
 
   /** 人が手元で直すときのコマンド。人の端末では gh issue・gh pr が使える */
   labelFix(target: LabelTarget, change: LabelChange): string | null {
-    const { repo } = this.#options;
+    let repository: GitHubTarget;
+    try {
+      repository = this.#target();
+    } catch {
+      return null;
+    }
+    const { host, repo } = repository;
     return labelFixCommand(
       [
         "gh",
         ...("issue" in target
           ? ["issue", "edit", String(target.issue)]
           : ["pr", "edit", target.pullRequest]),
-        ...(repo === undefined ? [] : ["--repo", repo]),
+        "--repo",
+        host === "github.com" ? repo : `${host}/${repo}`,
       ],
       change,
       { add: "--add-label", remove: "--remove-label" },
@@ -1128,15 +1127,26 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
   createPullRequest(pr: NewPullRequest<OutgoingText>): string {
     const what = `PR の作成（${pr.head} → ${pr.base}）`;
-    const { repo } = this.#options;
     const body = { title: pr.title, head: pr.head, base: pr.base, body: pr.body };
     // repo を名指ししていても、先にリポジトリを読んでホストを照らす
     const fullName = this.nameWithOwner();
-    const args = createPullRequestArgs(repo ?? fullName, this.#host());
+    const args = createPullRequestArgs(
+      this.#options.repo === undefined ? fullName : this.#target().repo,
+      this.#host(),
+    );
     const url = urlOf(parseJson(this.#gh(what, args, JSON.stringify(body)), what), what);
     const labels = pr.labels ?? [];
     if (labels.length > 0) this.addPullRequestLabels(url, labels);
     return url;
+  }
+}
+
+/** github-host.ts の失敗を、gh の失敗と同じ型にする */
+function asGitHubError<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    throw error instanceof ForgeError ? new GitHubError(error.message) : error;
   }
 }
 
@@ -1401,7 +1411,7 @@ function pullRequestRefOf(url: string): PullRequestRef {
     );
   if (ref === null) throw new GitHubError(`PR の URL として読めません: ${url}`);
   const [, host = "", owner = "", name = "", number = ""] = ref;
-  return { url, host, repo: `repos/${owner}/${name}`, number: Number(number) };
+  return { url, host: normalizeHost(host), repo: `repos/${owner}/${name}`, number: Number(number) };
 }
 
 /** timeline の event と、口の共通の言葉（GraphQL の __typename） */

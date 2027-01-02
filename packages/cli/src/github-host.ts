@@ -1,13 +1,15 @@
 /**
- * GitHub のどのホスト（github.com か GitHub Enterprise）とやりとりするかを決める（docs/decisions.md「#493」）。
- * 決めたホストは、github.ts がすべての `gh api` に `--hostname` で渡す。
+ * GitHub のどのホスト（github.com か GitHub Enterprise）の、どのリポジトリとやりとりするかを、1 か所で決める
+ * （docs/decisions.md「#493」）。github.ts は、決めたホストをすべての `gh api` に `--hostname` で渡し、決めた名前をパスに書く。
  *
- * 1. 環境変数 GH_HOST か、リポジトリを決める GH_REPO（`[HOST/]OWNER/REPO` か URL）に書いたホスト。食い違えば失敗
- * 2. origin の URL のホスト。ssh の URL なら、`gh` と同じく `ssh -G` で本当のホスト名にする（`git@github-work:…` の
- *    ような別名）。URL は git が使う形（`url.*.insteadOf` で書き換えた後）で読む
- * 3. origin からホストを読めず（手元のパス・origin がない）、リポジトリを名指ししていれば github.com
+ * 1. 名指し（`--repo` か環境変数 GH_REPO。`[HOST/]OWNER/REPO`）があれば、名前はその値。ホストは、名指しのホスト →
+ *    GH_HOST → origin のホスト → github.com の順
+ * 2. 名指しがなければ、ホストも名前も origin の URL から読む。URL は git が使う形（`url.*.insteadOf` で書き換えた後）で、
+ *    ssh の別名は `ssh -G` で本当のホスト名にする
+ * 3. origin のホストがループバックか IP アドレス・手元のパス・origin がないときは、origin を読めないものとして扱う
+ * 4. GH_HOST が、名指しのホスト（なければ、読めた origin のホスト）と食い違えば止める
  *
- * どれでも決められなければ、推測せずに失敗にし、GH_HOST を案内する
+ * 決められなければ、推測せずに失敗にし、GH_HOST か GH_REPO を案内する
  */
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -16,9 +18,16 @@ import { runGit } from "./worktree-guard.ts";
 
 const SSH_TIMEOUT_MS = 10_000;
 
-const GUIDE = "環境変数 GH_HOST に GitHub のホスト名（github.com など）を指定してください";
+const HOST_GUIDE = "環境変数 GH_HOST に GitHub のホスト名（github.com など）を指定してください";
+const REPO_GUIDE =
+  "環境変数 GH_REPO に OWNER/REPO の形（GitHub Enterprise なら HOST/OWNER/REPO）で指定してください";
+const BOTH_GUIDE =
+  "環境変数 GH_REPO に OWNER/REPO の形で、GH_HOST に GitHub のホスト名（github.com など）を指定してください";
 
 const HOST_NAME = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+/** ssh の設定に書く名前。`-` で始まるものは ssh の引数になるので受け付けない */
+const SSH_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const REPO_NAME = /^(?!\.{1,2}(?:\/|$))[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
 
 /** 小文字にし、ポートを除く。`ssh.github.com`・`www.github.com` などは、gh と同じく github.com にする */
 export function normalizeHost(host: string): string {
@@ -26,29 +35,34 @@ export function normalizeHost(host: string): string {
   return name.endsWith(".github.com") ? "github.com" : name;
 }
 
-/** GH_REPO に書いたホスト。なければ null */
-function hostOfRepo(value: string): string | null {
-  const url = /^(?:https?|ssh|git):\/\/(?:[^@/]+@)?([^/]+)\//i.exec(value);
-  if (url !== null) return normalizeHost(url[1] ?? "");
-  const scp = /^[^@/\s]+@([^/:\s]+):/.exec(value);
-  if (scp !== null) return normalizeHost(scp[1] ?? "");
-  const parts = value.split("/");
-  return parts.length === 3 ? normalizeHost(parts[0] ?? "") : null;
+/** ループバックか IP アドレス（手元のプロキシなど、GitHub のホストの名前ではないもの） */
+function isAddress(host: string): boolean {
+  return /^(?:.*\.)?localhost$|^[\d.]+$|^\[|:/.test(host);
 }
 
-/** リモートの URL のホストと、ssh でつなぐか。手元のパスなどホストのない URL なら null */
-function hostOfRemote(url: string): { readonly host: string; readonly ssh: boolean } | null {
-  const web = /^(?:https?|git):\/\/(?:[^@/]+@)?([^/]+)\//i.exec(url);
-  if (web !== null) return { host: web[1] ?? "", ssh: false };
-  const ssh = /^(?:git\+)?ssh:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\//i.exec(url);
-  if (ssh !== null) return { host: ssh[1] ?? "", ssh: true };
+/** リモートの URL のホスト・パス・ssh でつなぐか。手元のパスなどホストのない URL なら null */
+function parseRemote(
+  url: string,
+): { readonly host: string; readonly path: string; readonly ssh: boolean } | null {
+  const web = /^(?:https?|git):\/\/(?:[^@/]+@)?([^/]+)\/(.*)$/i.exec(url);
+  const ssh = /^(?:git\+)?ssh:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.*)$/i.exec(url);
   // scp の形（user@host:path）。Windows のドライブ（C:\…）と手元のパスは除く
-  const scp = /^(?:[^@/\\\s]+@)?([^/:\\\s]{2,}):(?!\/\/)/.exec(url);
-  return scp === null ? null : { host: scp[1] ?? "", ssh: true };
+  const scp = /^(?:[^@/\\\s]+@)?([^/:\\\s]{2,}):(?!\/\/)(.*)$/.exec(url);
+  const found = web ?? ssh ?? scp;
+  if (found === null) return null;
+  const path = (found[2] ?? "").replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
+  return { host: found[1] ?? "", path, ssh: web === null };
 }
 
-/** `ssh -G` で、ssh の設定を当てた後のホスト名を読む。読めなければ null */
-function sshHostName(host: string, env: NodeJS.ProcessEnv): string | null {
+/** `ssh -G` の出力の hostname の行。なければ null */
+export function sshHostNameOf(stdout: string): string | null {
+  return /^hostname (\S+)\r?$/im.exec(stdout)?.[1] ?? null;
+}
+
+/** ssh の設定を当てた後のホスト名。読めなければ null、ssh を起動できなければ undefined */
+export type ResolveSsh = (host: string, env: NodeJS.ProcessEnv) => string | null | undefined;
+
+const sshHostName: ResolveSsh = (host, env) => {
   const result = spawnSync("ssh", ["-G", host], {
     // 動かすディレクトリの中の ssh を起動しない
     cwd: homedir(),
@@ -57,54 +71,119 @@ function sshHostName(host: string, env: NodeJS.ProcessEnv): string | null {
     timeout: SSH_TIMEOUT_MS,
     windowsHide: true,
   });
+  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT" || code === "EACCES") return undefined;
   if (result.error !== undefined || result.status !== 0) return null;
-  return /^hostname (\S+)\r?$/im.exec(result.stdout)?.[1] ?? null;
-}
+  return sshHostNameOf(result.stdout);
+};
 
-export type GitHubHostOptions = {
+export type GitHubTargetOptions = {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   /** 名指ししたリポジトリ（--repo）。あれば GH_REPO は使わない */
   readonly repo?: string | undefined;
-  /** ssh の別名を本当のホスト名にする。省略時は `ssh -G` */
-  readonly resolveSsh?: (host: string, env: NodeJS.ProcessEnv) => string | null;
+  /** 省略時は `ssh -G` */
+  readonly resolveSsh?: ResolveSsh;
 };
 
-/** やりとりするホスト（小文字。ポートなし）。決められなければ ForgeError */
-export function gitHubHost(options: GitHubHostOptions): string {
-  const { cwd, env, repo, resolveSsh = sshHostName } = options;
-  const ghRepo = repo === undefined ? (env.GH_REPO ?? "").trim() : "";
-  const named = ghRepo === "" ? null : hostOfRepo(ghRepo);
-  const configured = (env.GH_HOST ?? "").trim() === "" ? null : normalizeHost(env.GH_HOST ?? "");
-  if (named !== null && configured !== null && named !== configured) {
-    throw new ForgeError(
-      `環境変数 GH_REPO のホスト（${named}）と GH_HOST（${configured}）が違います。どちらかに合わせてください`,
-    );
-  }
-  const chosen = named ?? configured;
-  if (chosen !== null) return checked(chosen, "環境変数 GH_HOST か GH_REPO のホスト");
+export type GitHubTarget = {
+  /** 小文字。ポートなし */
+  readonly host: string;
+  /** OWNER/REPO */
+  readonly repo: string;
+};
 
+/** origin から読めたもの。host の null は、ssh の別名の本当の名前を決められない */
+type Origin = { readonly host: string | null; readonly alias: string; readonly path: string };
+
+function readOrigin(options: GitHubTargetOptions): Origin | null {
+  const { cwd, env, resolveSsh = sshHostName } = options;
   const read = runGit(["remote", "get-url", "origin"], { cwd, env });
-  const url = read.error === undefined && read.status === 0 ? read.stdout.trim() : "";
-  const origin = hostOfRemote(url);
-  if (origin === null) {
-    if (repo !== undefined || ghRepo !== "") return "github.com";
-    throw new ForgeError(`origin の URL から GitHub のホストを決められません。${GUIDE}`);
+  const remote =
+    read.error === undefined && read.status === 0 ? parseRemote(read.stdout.trim()) : null;
+  if (remote === null) return null;
+  const { path } = remote;
+  const alias = normalizeHost(remote.host);
+  if (isAddress(alias)) return null;
+  if (!remote.ssh || alias === "github.com") {
+    return { host: checkedHost(alias, "origin のホスト"), alias, path };
   }
-  const host = normalizeHost(origin.host);
-  if (!origin.ssh || host === "github.com") return checked(host, "origin のホスト");
-  const resolved = HOST_NAME.test(host) ? resolveSsh(origin.host, env) : null;
-  const real = resolved === null ? "" : normalizeHost(resolved);
+  const resolved = SSH_NAME.test(remote.host) ? resolveSsh(remote.host, env) : null;
+  // ssh を起動できなければ、点のある名前だけをそのまま使う（応答のリポジトリのホストと照らして確かめる）
+  const real = normalizeHost((resolved === undefined ? remote.host : resolved) ?? "");
+  if (isAddress(real)) return null;
   // 点のない名前は、ssh の設定で本当の名前にならなかった別名
-  if (!real.includes(".")) {
-    throw new ForgeError(
-      `origin の ssh のホスト ${host} の本当の名前を、ssh -G で決められません。${GUIDE}`,
-    );
-  }
-  return checked(real, "origin のホスト");
+  if (!real.includes(".")) return { host: null, alias, path };
+  return { host: checkedHost(real, "origin のホスト"), alias, path };
 }
 
-function checked(host: string, what: string): string {
+/** やりとりするホストとリポジトリ。決められなければ ForgeError */
+export function gitHubTarget(options: GitHubTargetOptions): GitHubTarget {
+  const { env } = options;
+  const value = options.repo ?? (env.GH_REPO ?? "").trim();
+  const named = value === "" ? null : parseNamed(value, options.repo !== undefined);
+  const configured =
+    (env.GH_HOST ?? "").trim() === ""
+      ? null
+      : checkedHost(normalizeHost(env.GH_HOST ?? ""), "環境変数 GH_HOST");
+  if (named !== null && named.host !== null) {
+    return { host: agreed(configured, named.host, "名指ししたリポジトリ"), repo: named.repo };
+  }
+
+  const origin = readOrigin(options);
+  if (named === null && origin === null) {
+    throw new ForgeError(
+      `origin の URL から、GitHub のホストとリポジトリを決められません。${BOTH_GUIDE}`,
+    );
+  }
+  const repo = named?.repo ?? origin?.path ?? "";
+  if (!REPO_NAME.test(repo)) {
+    throw new ForgeError(`origin の URL のパスが OWNER/REPO の形ではありません。${REPO_GUIDE}`);
+  }
+  if (origin === null) return { host: configured ?? "github.com", repo };
+  if (origin.host !== null) return { host: agreed(configured, origin.host, "origin"), repo };
+  if (configured !== null) return { host: configured, repo };
+  throw new ForgeError(
+    `origin の ssh のホスト ${origin.alias} の本当の名前を、ssh -G で決められません。${HOST_GUIDE}`,
+  );
+}
+
+function parseNamed(
+  value: string,
+  option: boolean,
+): { readonly host: string | null; readonly repo: string } {
+  const parts = value.split("/");
+  const host = parts.length === 3 ? normalizeHost(parts.shift() ?? "") : null;
+  const repo = parts.join("/");
+  if (!REPO_NAME.test(repo) || (host !== null && !HOST_NAME.test(host))) {
+    throw new ForgeError(
+      `${option ? "リポジトリの名前" : "環境変数 GH_REPO"}が OWNER/REPO か HOST/OWNER/REPO の形ではありません: ${value}`,
+    );
+  }
+  return { host, repo };
+}
+
+function agreed(configured: string | null, host: string, what: string): string {
+  if (configured === null || configured === host) return host;
+  throw new ForgeError(
+    `環境変数 GH_HOST（${configured}）と、${what}のホスト（${host}）が違います。GH_HOST を合わせるか、${REPO_GUIDE}`,
+  );
+}
+
+function checkedHost(host: string, what: string): string {
   if (HOST_NAME.test(host)) return host;
-  throw new ForgeError(`${what}をホスト名として読めません: ${host}。${GUIDE}`);
+  throw new ForgeError(`${what}をホスト名として読めません: ${host}。${HOST_GUIDE}`);
+}
+
+/**
+ * github.com 以外に送るとき、GitHub Enterprise のトークンの環境変数があれば、そのホストを GH_HOST で指定していることを求める。
+ * トークンの値は読まず、あるかどうかだけを見る
+ */
+export function requireNamedEnterpriseHost(host: string, env: NodeJS.ProcessEnv): void {
+  if (host === "github.com" || normalizeHost(env.GH_HOST ?? "") === host) return;
+  const token = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].find((name) => env[name]);
+  if (token === undefined) return;
+  throw new ForgeError(
+    `環境変数 ${token} を使って ${host} とやりとりするには、環境変数 GH_HOST に ${host} を指定してください`,
+  );
 }

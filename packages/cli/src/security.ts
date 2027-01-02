@@ -83,7 +83,7 @@ SHA-256 と集めた時刻・情報源・コマンドを一覧（manifest.json�
   --task <file>    --fix で作業役に渡すゴール・理由・完了条件のファイル。作業ツリーの外か、
                    git の共通ディレクトリの下の okloom/security/<GHSA ID>/ に置く
   --root <dir>     プロジェクトのディレクトリ（既定は今のディレクトリ）
-  --repo <o/r>     アドバイザリーを読むリポジトリ（既定は gh が origin から決める）
+  --repo <o/r>     アドバイザリーを読むリポジトリ（既定は環境変数 GH_REPO か origin から決める）
   -h, --help       この説明を表示する
 `;
 

@@ -318,7 +318,7 @@ function sleep(ms: number): Promise<void> {
 
 export type MergeStep =
   | { readonly kind: "merge" }
-  /** protection は、待つものがないのにブランチ保護で止められているとき。次の巡も同じなら人に回す */
+  /** protection は、来るはずの CI を待っていないのにブランチ保護で止められているとき。次の巡も同じなら人に回す */
   | { readonly kind: "wait"; readonly reason: string; readonly protection?: true }
   /** ベースが進んで、PR がベースの先端を含まなくなった */
   | { readonly kind: "base_moved" }
@@ -392,10 +392,14 @@ export function nextMergeStep(
           reason: "レビューで変更が求められ、ブランチ保護でマージが止められています",
         };
       }
-      if (expected.ci.kind === "wait") return { kind: "wait", reason: expected.ci.reason };
+      // 来るはずの CI は待つ。来るかが分からないだけなら、レビュー待ちなどで止められているとみて数える
+      if (expected.ci.kind === "wait" && expected.ci.uncertain !== true) {
+        return { kind: "wait", reason: expected.ci.reason };
+      }
       if (view.reviewDecision === "REVIEW_REQUIRED") {
-        const reason =
-          "待つチェックはありませんが、ブランチ保護でマージが止められています（必要なレビュー・会話の解決など）";
+        const ci =
+          expected.ci.kind === "wait" ? "CI が来るかは分からず" : "待つチェックはありませんが";
+        const reason = `${ci}、ブランチ保護でマージが止められています（必要なレビュー・会話の解決など）`;
         return expected.protectedBefore === true
           ? { kind: "hand_off", outcome: "escalated", reason }
           : { kind: "wait", reason, protection: true };
@@ -418,7 +422,12 @@ const READY_STATES = new Set(["CLEAN", "UNSTABLE", "HAS_HOOKS"]);
  */
 export function notReadyReason(
   peek: PullRequestPeek,
-  expected: { readonly headCommit: string; readonly baseBranch: string },
+  expected: {
+    readonly headCommit: string;
+    readonly baseBranch: string;
+    /** この巡で先に読んだ状態 */
+    readonly mergeStateStatus: string;
+  },
 ): string | null {
   const ready =
     peek.state === "OPEN" &&
@@ -426,6 +435,7 @@ export function notReadyReason(
     !peek.labels.includes(LABEL_NEEDS_REVIEW) &&
     peek.baseRefName === expected.baseBranch &&
     peek.headRefOid === expected.headCommit &&
+    peek.mergeStateStatus === expected.mergeStateStatus &&
     READY_STATES.has(peek.mergeStateStatus);
   return ready
     ? null
@@ -1276,6 +1286,7 @@ async function mergeRounds(
           const notReady = notReadyReason(forge.peekPullRequest(pullRequest), {
             headCommit: commit,
             baseBranch: options.baseBranch,
+            mergeStateStatus: view.mergeStateStatus,
           });
           if (notReady !== null) {
             const timedOut = await pause(notReady);

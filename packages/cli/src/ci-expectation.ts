@@ -84,6 +84,7 @@ export type WorkflowTrigger = {
 
 /** head のコミットに付いたワークフローの実行 */
 export type WorkflowRun = {
+  /** リポジトリになく、名前を読めなければ空 */
   readonly workflowName: string;
   readonly event: string;
   /** completed・in_progress・queued など */
@@ -602,7 +603,8 @@ export function formatCiExpectation(expectation: CiExpectation): string {
 
 export type CiProgress =
   | { readonly kind: "done" }
-  | { readonly kind: "wait"; readonly reason: string }
+  /** uncertain は、来るかが分からない CI を待っているとき（来るはずのものは待っていない） */
+  | { readonly kind: "wait"; readonly reason: string; readonly uncertain?: true }
   | { readonly kind: "fail"; readonly reason: string }
   /** CI の結果によらず人に回す */
   | { readonly kind: "hand_off"; readonly reason: string };
@@ -612,6 +614,8 @@ export type CiProgress =
  * あるとき（CiExpectation の countsPush）だけ足す。ほかの出来事で動いた実行は、この PR の CI ではない
  */
 const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+const shownName = (run: WorkflowRun): string =>
+  run.workflowName === "" ? "リポジトリにないワークフロー" : run.workflowName;
 const PASSED_RUN_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 
 /**
@@ -638,10 +642,12 @@ export function ciProgress(
   if (failed.length > 0) {
     return {
       kind: "fail",
-      reason: `GitHub のワークフローが落ちました: ${failed.map((run) => `${run.workflowName}（${run.conclusion}）`).join("、")}`,
+      reason: `GitHub のワークフローが落ちました: ${failed.map((run) => `${shownName(run)}（${run.conclusion}）`).join("、")}`,
     };
   }
   if (expectation.verdict === "none") return { kind: "done" };
+  // 名前が空の実行（リポジトリにないワークフロー）は、終わったかと合否にだけ使い、現れたものの数に入れない
+  const namedRuns = prRuns.filter((run) => run.workflowName !== "");
   const names = new Set(checks.map((check) => check.name));
   const missing = expectation.requiredChecks.filter((name) => !names.has(name));
   if (missing.length > 0) {
@@ -665,7 +671,7 @@ export function ciProgress(
   const known = new Set(expectation.unnamed.knownNames);
   const others = (event: string): number =>
     new Set(
-      prRuns
+      namedRuns
         .filter((run) => run.event === event && !known.has(run.workflowName))
         .map((run) => run.workflowName),
     ).size;
@@ -682,13 +688,14 @@ export function ciProgress(
   if (running.length > 0) {
     return {
       kind: "wait",
-      reason: `ワークフローの実行が終わるのを待っています: ${[...new Set(running.map((run) => run.workflowName))].join("、")}`,
+      reason: `ワークフローの実行が終わるのを待っています: ${[...new Set(running.map(shownName))].join("、")}`,
     };
   }
-  if (expectation.verdict === "unknown" && checks.length === 0 && prRuns.length === 0) {
+  if (expectation.verdict === "unknown" && checks.length === 0 && namedRuns.length === 0) {
     return {
       kind: "wait",
       reason: "CI が来るかが分からないので、チェックが現れるのを待っています",
+      uncertain: true,
     };
   }
   return { kind: "done" };

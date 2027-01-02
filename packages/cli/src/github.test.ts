@@ -27,7 +27,6 @@ test("読むだけの gh は、メソッドも本文の欄も渡さない gh api
     ["api", "repos/o/r/issues?state=open", "--include"],
     ["api", "repos/o/r/security-advisories/GHSA-2222-3333-4444"],
     ["api", "repos/o/r/collaborators/someone/permission", "--hostname", "github.com"],
-    ["api", "repos/{owner}/{repo}", "--hostname", "github.com"],
     ["api", "user", "--jq", ".login", "--hostname", "github.com"],
     ["api", "repos/o/r/dependabot/alerts", "--paginate", "--jq", ".[]"],
   ];
@@ -58,6 +57,7 @@ test("読むだけの gh は、メソッドも本文の欄も渡さない gh api
     ["api", "https://example.test/repos/o/r"],
     ["api", "repos/o/r/../../../graphql"],
     ["api", "orgs/o"],
+    ["api", "repos/{owner}/{repo}"],
     ["issue", "comment", "1", "--body-file", "-"],
     ["issue", "create", "--title", "x"],
     ["pr", "create", "--title", "x"],
@@ -195,8 +195,11 @@ test("ラベルの直し方：対象のリポジトリを付けたコマンド�
     `gh pr edit ${pullRequest} --repo o/r --add-label okloom:needs-review`,
   );
   assert.equal(
-    new GitHub({ cwd: process.cwd() }).labelFix({ issue: 7 }, { remove: ["okloom:in-progress"] }),
-    "gh issue edit 7 --remove-label okloom:in-progress",
+    new GitHub({
+      cwd: process.cwd(),
+      env: { ...process.env, GH_HOST: "", GH_REPO: "ghe.example.test/o/r" },
+    }).labelFix({ issue: 7 }, { remove: ["okloom:in-progress"] }),
+    "gh issue edit 7 --repo ghe.example.test/o/r --remove-label okloom:in-progress",
   );
   assert.equal(repo.labelFix({ issue: 7 }, { add: ["a;b"] }), null);
 });
@@ -465,7 +468,7 @@ test("マージは判定したコミットの sha を渡し、断られたら何
 
 test("回数の上限の 403 は、権限がない 403 と見分けられる文にする（#493）", (t) => {
   const read = (reply: Reply): string => {
-    const { env } = ghEnv(t, { "GET repos/{owner}/{repo}": reply });
+    const { env } = ghEnv(t, { "GET repos/example/repo": reply });
     try {
       new GitHub({ cwd: process.cwd(), env }).nameWithOwner();
     } catch (error) {
@@ -571,10 +574,9 @@ test("一覧は 1 ページに収まらなくても読む：Issue は PR を除�
   assert.equal(heads.length, 150);
 });
 
-test("対象のリポジトリは gh に任せて 1 回だけ決め、PR も gh が決めたリポジトリに作る（#493）", (t) => {
-  // gh は、環境変数 GH_REPO があれば origin より先に使う
+test("対象のリポジトリは 1 回だけ読み、PR もそこに作る（#493）", (t) => {
   const { env, calls } = ghEnv(t, {
-    "GET repos/{owner}/{repo}": {
+    "GET repos/other/app": {
       body: {
         full_name: "other/app",
         default_branch: "trunk",
@@ -583,30 +585,29 @@ test("対象のリポジトリは gh に任せて 1 回だけ決め、PR も gh 
     },
     "POST repos/other/app/pulls": { body: { html_url: "https://github.com/other/app/pull/3" } },
   });
-  const github = new GitHub({ cwd: process.cwd(), env });
+  const github = new GitHub({ cwd: process.cwd(), env: { ...env, GH_REPO: "other/app" } });
   assert.equal(github.defaultBranch(), "trunk");
   const pr = { base: "trunk", head: "b", title: passedText("t"), body: passedText("b") };
   assert.equal(github.createPullRequest(pr), "https://github.com/other/app/pull/3");
   assert.deepEqual(
     calls().map(({ key }) => key),
-    ["GET repos/{owner}/{repo}", "POST repos/other/app/pulls"],
+    ["GET repos/other/app", "POST repos/other/app/pulls"],
   );
 });
 
 test("決めたホストをすべての gh api に渡し、応答のリポジトリが違うホストなら何も書かない（#493）", (t) => {
   const host = "ghe.example.test";
   const answer = (name: string): Reply => ({
-    body: { full_name: "o/r", html_url: `https://${name}/o/r`, login: "me" },
+    body: { full_name: "o/r", html_url: `https://${name}:8443/o/r`, login: "me" },
   });
   const open = (name: string, repo?: string) => {
     const gh = ghEnv(t, {
-      "GET repos/{owner}/{repo}": answer(name),
       "GET repos/o/r": answer(name),
       "POST repos/o/r/issues/1/comments": { body: {} },
-      "POST repos/o/r/pulls": { body: { html_url: `https://${host}/o/r/pull/3` } },
+      "POST repos/o/r/pulls": { body: { html_url: `https://${host}:8443/o/r/pull/3` } },
       "GET repos/o/r/pulls/3": pull({ html_url: `https://${host}/o/r/pull/3` }),
     });
-    const env = { ...gh.env, GH_HOST: host };
+    const env = { ...gh.env, GH_HOST: host, GH_REPO: `${host}/o/r` };
     return { gh, github: new GitHub({ cwd: process.cwd(), env, repo }) };
   };
   const right = open(host);
@@ -617,7 +618,7 @@ test("決めたホストをすべての gh api に渡し、応答のリポジト
   assert.equal(calls.length, 4);
   for (const call of calls) assert.equal(call.host, host, call.key);
 
-  for (const repo of [undefined, "o/r"]) {
+  for (const repo of [undefined, `${host}/o/r`]) {
     const wrong = open("github.com", repo);
     assert.throws(
       () => wrong.github.comment(1, passedText("x")),
@@ -626,6 +627,31 @@ test("決めたホストをすべての gh api に渡し、応答のリポジト
     assert.throws(() => wrong.github.createPullRequest(pr), /応答のリポジトリのホスト/);
     assert.ok(wrong.gh.calls().every((call) => call.key.startsWith("GET ")));
   }
+});
+
+test("GitHub Enterprise のトークンの環境変数があれば、GH_HOST で指定したホストにだけ送る（#493）", (t) => {
+  const host = "ghe.example.test";
+  const url = `https://${host}/o/r/pull/1`;
+  const gh = ghEnv(t, { "GET repos/o/r/pulls/1": pull({ html_url: url }) });
+  const peek = (extra: Record<string, string>, pr = url) =>
+    new GitHub({ cwd: process.cwd(), env: { ...gh.env, GH_HOST: "", ...extra } }).peekPullRequest(
+      pr,
+    );
+  const TOKEN = ["made", "up"].join("-");
+  for (const name of ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) {
+    assert.throws(
+      () => peek({ [name]: TOKEN }),
+      (error: unknown) =>
+        error instanceof GitHubError &&
+        error.message.includes("GH_HOST") &&
+        !error.message.includes(TOKEN),
+    );
+  }
+  assert.equal(gh.calls().length, 0);
+  peek({ GH_ENTERPRISE_TOKEN: TOKEN, GH_HOST: host });
+  peek({ GH_ENTERPRISE_TOKEN: TOKEN }, PR_URL);
+  peek({});
+  assert.equal(gh.calls().length, 3);
 });
 
 test("peekPullRequest は PR だけを読み、チェックを読めなくても状態を返す（#493）", (t) => {
