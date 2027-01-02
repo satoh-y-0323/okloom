@@ -67,7 +67,7 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
 
   // ふつうの成功では、マージの後の PR の読み直しは 1 回だけ（#467）
-  const firstCalls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const firstCalls = f.ops();
   const views = firstCalls
     .slice(firstCalls.indexOf("pr merge"))
     .filter((call) => call === "pr view");
@@ -101,15 +101,10 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
     parseVerificationTrailers(git(["log", "-1", "--format=%(trailers)", main], f.remote)),
     parseVerificationTrailers(pr.body),
   );
-  assert.ok(
-    f
-      .calls()
-      .some((args) =>
-        args.join(" ").startsWith(`pr merge ${pr.url} --squash --match-head-commit ${prHead}`),
-      ),
-  );
+  // 判定したコミットの sha を渡してマージした（偽の gh は、sha がなければ止まり、PR の先頭と違えば 409 で断る）
+  assert.equal(pr.mergedHeadCommit, prHead);
   // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
-  const calls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const calls = f.ops();
   const mergedAt = calls.indexOf("pr merge");
   assert.ok(mergedAt > 0, result.detail);
   assert.ok(
@@ -188,7 +183,7 @@ test("CI の定義の書き方：リストを親と同じ字下げで書いた�
   assert.match(result.stdout, /ワークフローの実行が現れるのを待っています: CI/, result.detail);
   assert.equal(merge?.status, "merged", result.detail);
   // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
-  const calls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const calls = f.ops();
   const mergedAt = calls.indexOf("pr merge");
   assert.ok(mergedAt > 0, result.detail);
   assert.ok(
@@ -211,7 +206,7 @@ test("CI の定義の書き方：リストを親と同じ字下げで書いた�
   assert.equal(merge?.rounds[0]?.outcome, "checks_failed", result.detail);
   assert.equal(merge?.rounds[0]?.ci?.verdict, "expected");
   assert.equal(f.remoteMain(), before);
-  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.ok(!f.ops().includes("pr merge"));
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
 });
 
@@ -247,7 +242,7 @@ test("作業ブランチへの push で動く CI：遅れて現れても、合�
     assert.equal(merge?.status, "needs_review", result.detail);
     assert.equal(merge?.rounds[0]?.outcome, "checks_failed", result.detail);
     assert.equal(f.remoteMain(), before);
-    assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+    assert.ok(!f.ops().includes("pr merge"));
   }
 });
 
@@ -274,7 +269,7 @@ test("ベースにある CI の定義が PR のコミットにない：ほかの
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
   assert.match(pr?.comments?.at(-1) ?? "", /Jenkinsfile/);
   assert.equal(f.remoteMain(), before);
-  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.ok(!f.ops().includes("pr merge"));
 });
 
 test("CI が来るかが分からない：必須チェックが読めず、チェックが現れないまま上限を過ぎたら、マージせずに人に回す（M7 #244）", () => {
@@ -299,7 +294,7 @@ test("CI が来るかが分からない：必須チェックが読めず、チ�
   const [pr] = f.state().pullRequests ?? [];
   assert.equal(pr?.state ?? "OPEN", "OPEN");
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
-  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.ok(!f.ops().includes("pr merge"));
   const merge = runOf(f, 1).merge;
   assert.equal(merge?.status, "needs_review");
   assert.equal(merge?.rounds[0]?.outcome, "timeout");
@@ -322,8 +317,8 @@ test("既定でないベースブランチ：来ないはずの CI でも付い�
   const run = runOf(f, 1);
   assert.equal(run.merge?.status, "merged");
   // 失敗で返ったマージは 1 回だけ。失敗の文を残し、マージのコミットとマージ後の検証はいつもどおり
-  assert.equal(f.calls().filter((args) => args[0] === "pr" && args[1] === "merge").length, 1);
-  assert.match(run.merge?.rounds.at(-1)?.error ?? "", /gh pr merge .*HTTP 502/);
+  assert.equal(f.ops().filter((op) => op === "pr merge").length, 1);
+  assert.match(run.merge?.rounds.at(-1)?.error ?? "", /のマージ（gh api .*HTTP 502/);
   const trial = git(["rev-parse", "refs/heads/trial"], f.remote);
   assert.equal(run.merge?.mergeCommit, trial);
   assert.equal(run.merge?.afterMerge?.gate?.ok, true, result.detail);

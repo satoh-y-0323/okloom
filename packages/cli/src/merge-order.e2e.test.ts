@@ -113,14 +113,13 @@ test("同時に動く 2 つの okloom run（別のプロジェクト）は、マ
 
 test("自動マージの途中の失敗：失敗した操作と元のエラーの文を、実行記録・PR のコメント・標準エラーに残して人に回す（M7 #286）", () => {
   const f = fixture("merge-error");
-  const stderr =
-    "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
-  f.gh([issueOf(11)], [], { failOnce: [{ args: ["pr", "merge"], stderr, exitCode: 1 }] });
+  const stderr = "gh: Base branch was modified. Review and try the merge again. (HTTP 405)";
+  f.gh([issueOf(11)], [], { failOnce: [{ on: "pr merge", stderr, exitCode: 1 }] });
   const result = runSync(f, "app", [worker("ok"), evaluator]);
   assert.equal(result.status, 0, result.detail);
   // 失敗した操作（コマンド）・終了コード・エラー出力
   const expected =
-    /gh pr merge \S+ .*が失敗しました（終了コード 1）: GraphQL: Base branch was modified/;
+    /PR \S+ のマージ（gh api .*）が失敗しました（終了コード 1）: gh: Base branch was modified/;
   assert.match(
     result.stderr,
     new RegExp(`自動マージの途中で失敗しました: ${expected.source}`),

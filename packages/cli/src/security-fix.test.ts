@@ -231,14 +231,29 @@ test("ゴールと完了条件のファイル：リンクを通した書き方�
   );
 });
 
-test("gh：読むだけの GitHub は、許したときだけ --repo のある gh pr create を通し、ほかの書き込みは止める", () => {
-  assert.ok(isPullRequestCreateCall(["pr", "create", "--base", "main"]));
-  assert.ok(!isPullRequestCreateCall(["pr", "merge"]));
+test("gh：読むだけの GitHub は、許したときだけ、決めたリポジトリに PR を作る呼び出しを通し、ほかの書き込みは止める", () => {
+  const fork = "example/repo-ghsa-2222-3333-4444";
+  const create = ["api", "--method", "POST", `repos/${fork}/pulls`, "--input", "-"];
+  assert.ok(isPullRequestCreateCall(create, fork));
+  for (const other of [
+    ["api", "--method", "POST", "repos/example/repo/pulls", "--input", "-"],
+    ["api", "--method", "PUT", `repos/${fork}/pulls/1/merge`, "--input", "-"],
+    [...create, "--hostname", "github.example.com"],
+    create.slice(0, 4),
+  ]) {
+    assert.ok(!isPullRequestCreateCall(other, fork), other.join(" "));
+  }
   assert.ok(isReadOnlyGhCall(["api", "repos/example/repo-ghsa-2222-3333-4444"]));
-  // 起動できないコマンドにして、止められたか（起動しようとしたか）を見分ける
-  const env = { ...process.env, OKLOOM_GH: join(workDir, "no-such-gh") };
+  // 読むだけの呼び出しには偽の gh が答える。フォークは偽の gh の状態に置かず、PR を作る呼び出しが届いたかを断る文で見分ける
+  const state = join(workDir, "read-only-gh.json");
+  writeFileSync(state, JSON.stringify({ issues: [], labels: [] }));
+  const env = {
+    ...process.env,
+    OKLOOM_GH: join(import.meta.dirname, "testing", "fake-gh.ts"),
+    OKLOOM_FAKE_GH_STATE: state,
+  };
   const pr = { base: "main", head: "b", title: passedText("t"), body: passedText("b") };
-  const blocked = /書き換えうる gh pr create を止めました/;
+  const blocked = /書き換えうる gh api --method POST .* を止めました/;
   assert.throws(
     () => new GitHub({ cwd: workDir, env, readOnly: true }).createPullRequest(pr),
     blocked,
@@ -260,9 +275,12 @@ test("gh：読むだけの GitHub は、許したときだけ --repo のある g
     readOnly: true,
     allowPullRequestCreate: true,
   });
-  assert.throws(() => forkGh.createPullRequest(pr), /起動できません/);
+  assert.throws(
+    () => forkGh.createPullRequest(pr),
+    /PR を作るリポジトリが状態の repositories にありません/,
+  );
   assert.throws(
     () => forkGh.comment(1, passedText("x")),
-    /書き換えうる gh issue comment を止めました/,
+    /書き換えうる gh api --method POST .* を止めました/,
   );
 });

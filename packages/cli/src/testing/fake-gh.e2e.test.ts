@@ -31,13 +31,17 @@ test("失敗で終わっても状態の印を残さない", () => {
     issues: [{ number: 1, title: "t", body: "", labels: [] }],
   };
   writeFileSync(statePath, JSON.stringify(state));
-  const failed = gh(statePath, ["issue", "edit", "1", "--add-label", "okloom:missing"]);
+  const failed = gh(
+    statePath,
+    ["api", "--method", "POST", "repos/{owner}/{repo}/issues/1/labels", "--input", "-"],
+    '{"labels":["okloom:missing"]}',
+  );
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /'okloom:missing' not found/);
   assert.equal(existsSync(`${statePath}.lock`), false);
   // 次の gh はすぐ動く
   const started = Date.now();
-  const next = gh(statePath, ["issue", "view", "1", "--json", "labels"]);
+  const next = gh(statePath, ["api", "repos/{owner}/{repo}/issues/1"]);
   assert.equal(next.status, 0, next.stderr);
   assert.ok(Date.now() - started < 20_000);
 });
@@ -60,12 +64,19 @@ test("コメントの問い合わせは、Okloom のコメントとほかの人�
     ],
   };
   writeFileSync(statePath, JSON.stringify(state));
-  assert.equal(gh(statePath, ["issue", "comment", "2", "--body-file", "-"], "質問").status, 0);
+  assert.equal(
+    gh(
+      statePath,
+      ["api", "--method", "POST", "repos/example/repo/issues/2/comments", "--input", "-"],
+      '{"body":"質問"}',
+    ).status,
+    0,
+  );
   const result = gh(statePath, [
     "api",
     "graphql",
     "-f",
-    "query=query { repository { issue { comments(first: 100) { nodes { id } } } } }",
+    "query=query { repository { issue { comments(first: 100) { nodes { id userContentEdits { totalCount } } } } } }",
     "-F",
     "number=2",
   ]);
@@ -89,4 +100,30 @@ test("コメントの問い合わせは、Okloom のコメントとほかの人�
   });
   const saved = JSON.parse(readFileSync(statePath, "utf8")) as FakeGhState;
   assert.equal(saved.issues[0]?.commentedAt?.length, 1);
+});
+
+test("GraphQL と、中で GraphQL を使う gh のコマンドは 403 で断る。書き換えた人の履歴だけは答え、denyHistory ならそれも断る（#493）", () => {
+  const statePath = join(dir, "graphql.json");
+  const state: FakeGhState = {
+    labels: [],
+    issues: [{ number: 1, title: "t", body: "", labels: [] }],
+  };
+  writeFileSync(statePath, JSON.stringify(state));
+  const query = (text: string) => ["api", "graphql", "-f", `query=${text}`, "-F", "number=1"];
+  const history = query("query { repository { issue { userContentEdits { totalCount } } } }");
+  const denied = [
+    ["issue", "view", "1"],
+    ["pr", "merge", "1", "--squash"],
+    ["repo", "view", "--json", "nameWithOwner"],
+    query("query { viewer { login } }"),
+    query("mutation { userContentEdits }"),
+  ];
+  for (const args of denied) {
+    const result = gh(statePath, args);
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr, /GraphQL is not available .*\(HTTP 403\)/, args.join(" "));
+  }
+  assert.equal(gh(statePath, history).status, 0);
+  writeFileSync(statePath, JSON.stringify({ ...state, denyHistory: true }));
+  assert.match(gh(statePath, history).stderr, /HTTP 403/);
 });

@@ -18,7 +18,7 @@ import { type LoadedRun, readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, fakeLogs, runCli, startCli } from "./cli-run.ts";
 import { e2eProjectsDir } from "./e2e-projects-dir.ts";
 import type { FakeRun } from "./fake-claude.ts";
-import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./fake-gh.ts";
+import type { FakeGhCall, FakeGhCheck, FakeGhIssue, FakeGhState } from "./fake-gh.ts";
 import { isolatedHome } from "./isolated-home.ts";
 import { MERGE_SAFETY_TIMEOUT_MS } from "./merge-timing.ts";
 
@@ -177,11 +177,12 @@ export function fixture(name: string, seedFiles: Record<string, string> = {}) {
       writeFileSync(ghState, JSON.stringify(state));
     },
     state: (): FakeGhState => readGhState(ghState),
-    calls: (): string[][] =>
+    /** gh にさせた操作の名前（fake-gh.ts の op）。呼んだ順 */
+    ops: (): string[] =>
       readFileSync(`${ghState}.calls.jsonl`, "utf8")
         .split("\n")
         .filter(Boolean)
-        .map((line) => (JSON.parse(line) as { args: string[] }).args),
+        .map((line) => (JSON.parse(line) as FakeGhCall).op),
   };
 }
 export type Fixture = ReturnType<typeof fixture>;

@@ -79,7 +79,7 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
     {
       permissions: { dev: "write", triager: "read", outsider: "read" },
       issueEdits: [
-        // 偽の gh は `issue edit` 1 回ごとに書き換えを 1 つ使う。#1〜#5 に人に回す印を付ける 5 回では何も変えない
+        // 偽の gh は、ラベルを付ける `issue edit` 1 回ごとに書き換えを 1 つ使う。#1〜#5 に人に回す印を付ける 5 回では何も変えない
         ...[1, 2, 3, 4, 5].map((issue) => ({ on: "issue edit", issue, editor: "maintainer" })),
         // #6 に取り込み中の印を付けた直後（作業役が動く前）に書き換える
         {
@@ -142,9 +142,8 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
   // 読み直す
   const asked = s
     .ghCalls()
-    // 起動した人を読む gh api user（#334）は権限の問い合わせではない
-    .filter((args) => args[0] === "api" && args[1] !== "graphql" && args[1] !== "user")
-    .map((args) => /collaborators\/([^/]+)\/permission$/.exec(args[1] ?? "")?.[1]);
+    .filter((call) => call.op === "permission")
+    .map((call) => call.target);
   assert.deepEqual(
     [asked.slice(0, 4).sort(), asked.slice(4).sort()],
     [
