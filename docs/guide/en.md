@@ -112,7 +112,7 @@ When the Issue is handed to a person (it failed verification too often, it canno
 
 ### 2.5 Move to GitHub
 
-1. Put the repository on GitHub and log in with `gh auth login` as an account with write access to it
+1. Put the repository on GitHub and log in with `gh auth login` as an account with write access to it. Okloom uses the Issues and PRs of the `origin` repository. To use those of another repository such as `upstream`, set the environment variable `GH_REPO` to `OWNER/REPO` (`HOST/OWNER/REPO` for GitHub Enterprise). Pushes still go to `origin`
 2. Open the PR that adds the project layer (the repository map CLAUDE.md, a verify skill and `.okloom/config.json`), review it and merge it
 
    ```sh
