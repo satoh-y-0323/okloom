@@ -9,7 +9,7 @@
  *   題名と本文）は渡さない。外の人（攻撃者を含む）の指示が混ざっているおそれがあり、作業役は書き換えもコマンドもできるから
  * - push 先は、アドバイザリーの一時的な非公開フォークだけ。フォークがなければ止めて、作り方を示す（Okloom はフォークを
  *   作らない）。公開のリポジトリ（origin）には push・PR・コメントをしない。GitHub に書く操作は、フォークへの push と
- *   フォークの中の `gh pr create` の 2 つだけ（github.ts の allowPullRequestCreate）
+ *   フォークの中に PR を作る gh api の 2 つだけ（github.ts の allowPullRequestCreate）
  * - 作業役のコミットは push の前に 1 つにまとめ、決まった文（FIX_COMMIT_MESSAGE）に置き換える。ブランチ名・PR の題名と
  *   本文も決まった形で、事案の中身（GHSA ID を含む）を入れない。push の前に findLeaks で確かめ、混ざっていれば止める
  * - 作業役・検証ゲート・評価役は封じた環境（sealedEnv）で動かす。gh のログインを外し、git の認証情報と SSH を効かなくし、

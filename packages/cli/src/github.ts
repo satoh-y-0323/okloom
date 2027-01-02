@@ -5,10 +5,14 @@
  * - 口の外の GitHub だけの機能（セキュリティアドバイザリー・一時的な非公開フォーク・読むだけの gh に絞る守り）も
  *   ここに置き、`okloom security` の処理（security.ts・security-fix.ts・evidence.ts）だけが直接使う
  *
+ * - 呼ぶのは `gh api` の REST だけ（decisions.md「#493」）。Claude の Cloud 環境のように GraphQL を断る場所では、中で GraphQL を
+ *   使う `gh issue`・`gh pr`・`gh repo view` が動かないため。例外は、Issue とコメントを書き換えた人の履歴の読み取り
+ *   （issueContent・issueComments）だけで、REST には履歴がない。断られても、ほかの窓口で試し直さない
+ * - REST の値は、口の共通の言葉（forge.ts）に直して返す。REST にない reviewDecision の組み立ては #reviewDecision
  * - 認証は gh に任せる（`gh auth login` 済みであること）。Okloom はトークンを持たない
  * - 起動するコマンドは、環境変数 OKLOOM_GH、なければ `gh`。`.js`・`.ts` などで終わるパスは、
  *   いま動いている Node.js で起動する（テスト用の偽の gh）
- * - 本文は標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
+ * - 書き込みの中身は JSON にして標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
  */
 
 import { spawnSync } from "node:child_process";
@@ -29,8 +33,8 @@ import {
   type NewPullRequest,
   OKLOOM_LABELS,
   type OutgoingText,
-  PULL_REQUEST_ACTIVITY_KINDS,
   type PullRequestActivity,
+  type PullRequestActivityKind,
   type PullRequestCheck,
   type PullRequestReviewed,
   type PullRequestTimeline,
@@ -38,19 +42,21 @@ import {
   type RawForge,
   sameLabelLook,
 } from "./forge.ts";
-import { redactBeforeCut } from "./redact.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** gh の失敗。口の失敗（ForgeError）を継ぐので、呼ぶ側は ForgeError で受ける */
 export class GitHubError extends ForgeError {
-  constructor(message: string) {
+  /** GitHub が返した HTTP の状態コード。gh を起動できない・応答が読めないなどなら null */
+  readonly status: number | null;
+  constructor(message: string, status: number | null = null) {
     super(message);
     this.name = "GitHubError";
+    this.status = status;
   }
 }
 
 export type GitHubOptions = {
-  /** gh を動かすディレクトリ（リポジトリの中）。gh はここの remote から対象のリポジトリを決める */
+  /** gh を動かすディレクトリ（リポジトリの中）。repo がなければ、gh がここの remote から対象のリポジトリを決める */
   readonly cwd: string;
   /** 対象のリポジトリ（`OWNER/REPO`）。省略時は gh が cwd から決める */
   readonly repo?: string | undefined;
@@ -61,7 +67,7 @@ export type GitHubOptions = {
    */
   readonly readOnly?: boolean;
   /**
-   * readOnly のときに、読むだけの gh に加えて `gh pr create` だけを許す。repo（`--repo`）が必ず要る。セキュリティ事案の
+   * readOnly のときに、読むだけの gh に加えて、repo のリポジトリに PR を作る呼び出しだけを許す。repo が必ず要る。セキュリティ事案の
    * 修正（security-fix.ts）が、アドバイザリーの一時的な非公開フォークの中にだけ PR を作るのに使う（decisions.md「M6 #218」）
    */
   readonly allowPullRequestCreate?: boolean;
@@ -69,9 +75,15 @@ export type GitHubOptions = {
   readonly timeoutMs?: number;
 };
 
-/** gh pr create か（readOnly で allowPullRequestCreate のときに許す、ただ 1 つの書き込み） */
-export function isPullRequestCreateCall(args: readonly string[]): boolean {
-  return args[0] === "pr" && args[1] === "create";
+/** PR を作る gh の呼び出しの引数 */
+function createPullRequestArgs(repo: string): string[] {
+  return ["api", "--method", "POST", `repos/${repo}/pulls`, "--input", "-"];
+}
+
+/** repo に PR を作る呼び出しか（readOnly で allowPullRequestCreate のときに許す、ただ 1 つの書き込み）。引数の並びごと比べる */
+export function isPullRequestCreateCall(args: readonly string[], repo: string): boolean {
+  const allowed = createPullRequestArgs(repo);
+  return args.length === allowed.length && allowed.every((arg, i) => args[i] === arg);
 }
 
 /** gh api repos/<o>/<r> で読むリポジトリのうち、使う欄 */
@@ -103,29 +115,27 @@ function isWriteFlag(arg: string): boolean {
 }
 
 /**
- * 読むだけの gh の呼び出しか。許すのは `gh repo view` と、メソッドも本文の欄も渡さない（GET の）`gh api <パス>` だけ。
+ * 読むだけの gh の呼び出しか。許すのは、メソッドも本文の欄も渡さない（GET の）`gh api <パス>` だけ。
  * GraphQL は mutation を送れるので、問い合わせでも許さない。`--flag=値` の形の書き込みの引数も見分ける
  */
 export function isReadOnlyGhCall(args: readonly string[]): boolean {
-  const [group, command, ...rest] = args;
-  if (group === "repo" && command === "view") return true;
-  if (group !== "api" || command === undefined || command.startsWith("-")) return false;
-  if (command === "graphql" || command.startsWith("/graphql")) return false;
+  const [group, endpoint, ...rest] = args;
+  if (group !== "api" || endpoint === undefined || endpoint.startsWith("-")) return false;
+  if (/(?:^|\/)graphql(?:[/?#]|$)/i.test(endpoint)) return false;
   return rest.every((arg) => !isWriteFlag(arg));
 }
 
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GH_TIMEOUT_MS = 120_000;
-/** 1 回の問い合わせで PR を確かめるコミットの数 */
-const COMMITS_PER_QUERY = 50;
+/** REST の一覧の 1 ページの件数（GitHub の上限） */
+const PER_PAGE = 100;
+/** 上限の件数を決めない一覧で読むページの数。超えたら、読み残しを見落とさないよう失敗にする */
+const MAX_PAGES = 100;
 const LIST_LIMIT = 200;
 /** 開いている PR を読む上限。これを超えると、PR のある Issue を取り込み直すことがある */
 const PR_LIST_LIMIT = 1000;
-/**
- * ラベルの一覧を読む上限。gh label list は既定で 30 件しか返さず、「すべて」の指定がないので、リポジトリのラベルの数が
- * 届かない大きな数を渡す。gh は 100 件ずつ、最後のページまで読んで止まる（この数だけ問い合わせるのではない）
- */
-const LABEL_LIST_LIMIT = 1_000_000;
+/** コミットの PR を引くときに、先にまとめて読む PR の一覧の上限 */
+const MERGED_LIST_LIMIT = 1000;
 
 /**
  * コマンドが見つからない・起動できない失敗か。PATH に入れないディレクトリがあると、Linux では見つからない
@@ -150,13 +160,19 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     this.#options = options;
   }
 
-  #nameWithOwner: string | undefined;
+  #repositoryRaw: Record<string, unknown> | undefined;
+  /** ワークフローの ID ごとの名前。名前が変わることはまれなので、GitHub を開いている間は覚える */
+  readonly #workflowNames = new Map<number, string>();
 
-  #gh(args: readonly string[], input?: string, withRepo = true): string {
-    const result = this.#spawnGh(args, input, withRepo);
+  /** gh を動かし、標準出力を返す。失敗したら、何をしようとしたか（what）を添えた GitHubError */
+  #gh(what: string, args: readonly string[], input?: string, hint = ""): string {
+    const result = this.#spawnGh(args, input);
     if (result.status !== 0) {
+      const shown = shownCall(args);
+      const { detail, status } = failureOf(result.stdout, result.stderr);
       throw new GitHubError(
-        `gh ${args.join(" ")} が失敗しました（終了コード ${result.status}）: ${result.stderr.trim() || result.stdout.trim()}`,
+        `${what}（${shown}）が失敗しました（終了コード ${result.status}）: ${detail}${hint}`,
+        status,
       );
     }
     return result.stdout;
@@ -166,17 +182,15 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   #spawnGh(
     args: readonly string[],
     input: string | undefined,
-    withRepo: boolean,
   ): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
     if (this.#options.readOnly === true && !isReadOnlyGhCall(args)) {
       const forkPullRequest =
         this.#options.allowPullRequestCreate === true &&
         this.#options.repo !== undefined &&
-        withRepo &&
-        isPullRequestCreateCall(args);
+        isPullRequestCreateCall(args, this.#options.repo);
       if (!forkPullRequest) {
         throw new GitHubError(
-          `読むだけの gh しか使わない処理で、書き換えうる gh ${args.slice(0, 2).join(" ")} を止めました`,
+          `読むだけの gh しか使わない処理で、書き換えうる ${shownCall(args.slice(0, 4))} を止めました`,
         );
       }
     }
@@ -188,10 +202,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     const [file, prefix] = SCRIPT_EXTENSIONS.test(command)
       ? [process.execPath, [command]]
       : [command, []];
-    const repoArgs =
-      this.#options.repo === undefined || !withRepo ? [] : ["--repo", this.#options.repo];
-    const fullArgs = [...prefix, ...args, ...repoArgs];
-    const result = spawnSync(file, fullArgs, {
+    const result = spawnSync(file, [...prefix, ...args], {
       cwd: this.#options.cwd,
       env,
       encoding: "utf8",
@@ -200,7 +211,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
     });
-    const shown = `gh ${args.join(" ")}`;
+    const shown = shownCall(args);
     if (result.error !== undefined) {
       const hint = isNotLaunchable(result.error)
         ? "。GitHub CLI（https://cli.github.com/）を入れて gh auth login でログインするか、環境変数 OKLOOM_GH に gh のパスを指定してください"
@@ -212,50 +223,160 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
-  /** ラベルがすべて付いた、開いている Issue。番号の小さい順 */
-  listOpenIssues(labels: readonly string[], filter: IssueFilter = {}): Issue[] {
-    const args = ["issue", "list", "--state", "open", "--limit", String(LIST_LIMIT)];
-    for (const label of labels) {
-      args.push("--label", label);
-    }
-    // gh は @me をログインしている人に読み替える
-    if (filter.assignee !== undefined) args.push("--assignee", filter.assignee);
-    args.push("--json", "number,title,body,url,labels");
-    const stdout = this.#gh(args);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(stdout);
-    } catch {
-      throw new GitHubError(
-        `gh issue list の出力を JSON として読めません: ${stdout.slice(0, 200)}`,
-      );
-    }
-    if (!Array.isArray(raw)) {
-      throw new GitHubError("gh issue list の出力が配列ではありません");
-    }
-    return raw.map(toIssue).sort((a, b) => a.number - b.number);
+  /** REST で読む（GET）。答えの JSON を返す */
+  #get(what: string, path: string, host?: string): unknown {
+    return parseJson(this.#gh(what, ["api", path, ...hostArgs(host)]), what);
   }
 
-  /** 対象のリポジトリ（`OWNER/REPO`）。`gh api` は --repo を受け付けないので、パスに書く */
-  #repository(): { readonly owner: string; readonly name: string } {
-    if (this.#nameWithOwner === undefined) {
-      const args = [
-        "repo",
-        "view",
-        ...(this.#options.repo === undefined ? [] : [this.#options.repo]),
-      ];
-      const raw = this.#jsonOf(
-        this.#gh([...args, "--json", "nameWithOwner"], undefined, false),
-        "gh repo view",
-      );
-      const value = (raw as Record<string, unknown>).nameWithOwner;
-      if (typeof value !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(value)) {
-        throw new GitHubError("gh repo view の出力に nameWithOwner がありません");
+  /** REST で書く。中身は JSON にして標準入力で渡す。答えの JSON（なければ null）を返す */
+  #send(
+    what: string,
+    method: "POST" | "PATCH" | "PUT" | "DELETE",
+    path: string,
+    body?: Readonly<Record<string, unknown>>,
+    host?: string,
+  ): unknown {
+    const args = ["api", "--method", method, path, ...hostArgs(host)];
+    const stdout =
+      body === undefined
+        ? this.#gh(what, args)
+        : this.#gh(what, [...args, "--input", "-"], JSON.stringify(body));
+    return stdout.trim() === "" ? null : parseJson(stdout, what);
+  }
+
+  /** 一覧の 1 ページ。次のページがあるかは Link の見出しで決め、見出しがなくても 1 ページが埋まっていれば続きを読む */
+  #page(
+    what: string,
+    path: string,
+    page: number,
+    host?: string,
+    itemsOf: (body: unknown) => unknown = (body) => body,
+  ): { readonly items: unknown[]; readonly body: unknown; readonly more: boolean } {
+    const url = `${path}${path.includes("?") ? "&" : "?"}per_page=${PER_PAGE}&page=${page}`;
+    const { head, body } = splitHead(this.#gh(what, ["api", url, "--include", ...hostArgs(host)]));
+    const parsed = parseJson(body, what);
+    const items = itemsOf(parsed);
+    if (!Array.isArray(items)) throw new GitHubError(`${what}の応答に一覧がありません`);
+    return {
+      items,
+      body: parsed,
+      more: /^link:.*\brel="next"/im.test(head) || items.length >= PER_PAGE,
+    };
+  }
+
+  /**
+   * 一覧を、最後のページか limit 件（keep に合うものの数）まで読む。limit がなければ MAX_PAGES ページまで読み、まだ
+   * 続きがあれば失敗にする。itemsOf で一覧を取り出す応答は、応答の total_count より少なければ、読み残しとして失敗にする
+   */
+  #pages(
+    what: string,
+    path: string,
+    options: {
+      readonly limit?: number;
+      readonly keep?: (item: unknown) => boolean;
+      readonly itemsOf?: (body: unknown) => unknown;
+      readonly host?: string | undefined;
+    } = {},
+  ): unknown[] {
+    const { limit, keep = () => true, itemsOf, host } = options;
+    const found: unknown[] = [];
+    let read = 0;
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const { items, body, more } = this.#page(what, path, page, host, itemsOf);
+      read += items.length;
+      found.push(...items.filter(keep));
+      if (limit !== undefined && found.length >= limit) return found.slice(0, limit);
+      if (more) continue;
+      if (itemsOf !== undefined) {
+        const total = record(body).total_count;
+        if (typeof total !== "number" || read < total) {
+          throw new GitHubError(
+            `${what}を読み切れません（${String(total)} 件のうち ${read} 件しか読めませんでした）`,
+          );
+        }
       }
-      this.#nameWithOwner = value;
+      return found;
     }
-    const [owner = "", name = ""] = this.#nameWithOwner.split("/");
+    throw new GitHubError(`${what}を読み切れません（${MAX_PAGES} ページを超えます）`);
+  }
+
+  /** ラベルがすべて付いた、開いている Issue。番号の小さい順 */
+  listOpenIssues(labels: readonly string[], filter: IssueFilter = {}): Issue[] {
+    const { assignee } = filter;
+    return this.#issues("Issue の一覧", {
+      state: "open",
+      labels,
+      // REST は @me を知らないので、ログインしている人に直す
+      assignee: assignee === "@me" ? this.viewer() : assignee,
+      limit: LIST_LIMIT,
+    })
+      .map(toIssue)
+      .sort((a, b) => a.number - b.number);
+  }
+
+  /** Issue の一覧（新しい順に limit 件）。REST は PR も Issue として返すので除く */
+  #issues(
+    what: string,
+    query: {
+      readonly state: "open" | "all";
+      readonly labels: readonly string[];
+      readonly assignee?: string | undefined;
+      readonly limit: number;
+    },
+  ): Record<string, unknown>[] {
+    const parts = [`state=${query.state}`];
+    if (query.labels.length > 0) {
+      parts.push(`labels=${query.labels.map(encodeURIComponent).join(",")}`);
+    }
+    if (query.assignee !== undefined) parts.push(`assignee=${encodeURIComponent(query.assignee)}`);
+    const found = this.#pages(what, `${this.#path()}/issues?${parts.join("&")}`, {
+      limit: query.limit,
+      keep: (item) => record(item).pull_request === undefined,
+    }).map(record);
+    // ページの間に Issue が増えると、同じものが次のページにもう一度出る
+    return [...new Map(found.map((issue) => [issue.number, issue])).values()];
+  }
+
+  /**
+   * 対象のリポジトリ（REST の答え）。リポジトリの決め方はここだけに書く。repo がなければ、gh が `{owner}`・`{repo}` を環境変数
+   * GH_REPO か cwd の remote から決める（`gh issue`・`gh pr` と同じ決め方。GH_REPO が先）
+   */
+  #repositoryInfo(): Record<string, unknown> {
+    if (this.#repositoryRaw === undefined) {
+      const { repo } = this.#options;
+      if (repo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${repo}`);
+      }
+      this.#repositoryRaw = record(
+        parseJson(
+          this.#gh(
+            "対象のリポジトリの読み取り",
+            ["api", repo === undefined ? "repos/{owner}/{repo}" : `repos/${repo}`],
+            undefined,
+            repo === undefined
+              ? "。対象のリポジトリを決められないときは、環境変数 GH_REPO に OWNER/REPO の形で指定してください"
+              : "",
+          ),
+          "対象のリポジトリの読み取り",
+        ),
+      );
+    }
+    return this.#repositoryRaw;
+  }
+
+  #repository(): { readonly owner: string; readonly name: string } {
+    const value = this.#repositoryInfo().full_name;
+    if (typeof value !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)) {
+      throw new GitHubError("対象のリポジトリの応答に full_name がありません");
+    }
+    const [owner = "", name = ""] = value.split("/");
     return { owner, name };
+  }
+
+  /** 対象のリポジトリの REST のパス */
+  #path(): string {
+    const { owner, name } = this.#repository();
+    return `repos/${owner}/${name}`;
   }
 
   /**
@@ -263,13 +384,8 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * リポジトリの管理者とセキュリティ管理者、アドバイザリーの協力者だけ。形は security.ts の parseAdvisory が確かめる
    */
   securityAdvisory(ghsaId: string): unknown {
-    const { owner, name } = this.#repository();
-    const stdout = this.#gh(
-      ["api", `repos/${owner}/${name}/security-advisories/${ghsaId}`],
-      undefined,
-      false,
-    );
-    return this.#jsonOf(stdout, "gh api security-advisories");
+    const what = "セキュリティアドバイザリーの読み取り";
+    return asObject(this.#get(what, `${this.#path()}/security-advisories/${ghsaId}`), what);
   }
 
   /**
@@ -277,67 +393,55 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * 受け取る）。読むには、gh のトークンに公開リポジトリなら public_repo、非公開なら security_events のスコープが要る
    */
   openAlerts(): unknown[] {
-    const { owner, name } = this.#repository();
-    const stdout = this.#dependabot([
+    const what = "Dependabot alerts の読み取り";
+    return this.#dependabot(what, [
       "api",
       "--paginate",
-      `repos/${owner}/${name}/dependabot/alerts?state=open&per_page=100`,
+      `${this.#path()}/dependabot/alerts?state=open&per_page=100`,
       "--jq",
       ".[]",
-    ]);
-    return stdout
+    ])
       .split("\n")
       .filter((line) => line.trim() !== "")
-      .map((line) => this.#jsonOf(line, "gh api dependabot/alerts"));
+      .map((line) => asObject(parseJson(line, what), what));
   }
 
   /** Dependabot alert 1 件（`gh api repos/<o>/<r>/dependabot/alerts/<番号>`） */
   alert(number: number): unknown {
-    const { owner, name } = this.#repository();
-    return this.#jsonOf(
-      this.#dependabot(["api", `repos/${owner}/${name}/dependabot/alerts/${number}`]),
-      "gh api dependabot/alerts",
-    );
+    const what = `Dependabot alert ${number} の読み取り`;
+    const stdout = this.#dependabot(what, ["api", `${this.#path()}/dependabot/alerts/${number}`]);
+    return asObject(parseJson(stdout, what), what);
   }
 
   /** Dependabot alerts を読む。読めなければ、要る権限を添えた GitHubError */
-  #dependabot(args: readonly string[]): string {
-    const result = this.#spawnGh(args, undefined, false);
-    if (result.status !== 0) {
-      throw new GitHubError(
-        `gh ${args.join(" ")} が失敗しました（終了コード ${result.status}）: ${result.stderr.trim() || result.stdout.trim()}。Dependabot alerts を有効にし、gh のトークンに読む権限（非公開のリポジトリなら gh auth refresh -s security_events）があるかを確かめてください`,
-      );
-    }
-    return result.stdout;
+  #dependabot(what: string, args: readonly string[]): string {
+    return this.#gh(
+      what,
+      args,
+      undefined,
+      "。Dependabot alerts を有効にし、gh のトークンに読む権限（非公開のリポジトリなら gh auth refresh -s security_events）があるかを確かめてください",
+    );
   }
 
   /** ラベルの付いた Issue（開いているものと閉じたもの）。本文で Dependabot alert を見分ける */
   labeledIssues(label: string): { number: number; state: string; body: string }[] {
-    const raw = this.#jsonArrayOf(
-      this.#gh([
-        "issue",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        String(PR_LIST_LIMIT),
-        "--label",
-        label,
-        "--json",
-        "number,state,body",
-      ]),
-      "gh issue list",
-    );
-    return raw.map((item) => {
-      const o = item as Record<string, unknown>;
+    return this.#issues(`ラベル ${label} の Issue の一覧`, {
+      state: "all",
+      labels: [label],
+      limit: PR_LIST_LIMIT,
+    }).map((o) => {
       if (typeof o.number !== "number" || typeof o.state !== "string") {
-        throw new GitHubError("gh issue list の出力に number か state がありません");
+        throw new GitHubError("Issue の一覧の応答に number か state がありません");
       }
-      return { number: o.number, state: o.state, body: typeof o.body === "string" ? o.body : "" };
+      return {
+        number: o.number,
+        state: o.state.toUpperCase(),
+        body: typeof o.body === "string" ? o.body : "",
+      };
     });
   }
 
-  /** 対象のリポジトリの `OWNER/REPO`（`gh repo view --json nameWithOwner`） */
+  /** 対象のリポジトリの `OWNER/REPO` */
   nameWithOwner(): string {
     const { owner, name } = this.#repository();
     return `${owner}/${name}`;
@@ -351,10 +455,8 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fullName)) {
       throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${fullName}`);
     }
-    const raw = this.#jsonOf(
-      this.#gh(["api", `repos/${fullName}`], undefined, false),
-      "gh api repos",
-    ) as Record<string, unknown>;
+    const what = `リポジトリ ${fullName} の読み取り`;
+    const raw = asObject(this.#get(what, `repos/${fullName}`), what);
     const { full_name, clone_url, default_branch } = raw;
     if (
       typeof full_name !== "string" ||
@@ -385,10 +487,11 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fullName)) {
       throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${fullName}`);
     }
-    const raw = this.#jsonOf(
-      this.#gh(["api", `repos/${fullName}`, "--hostname", host], undefined, false),
-      "gh api repos",
-    ) as Record<string, unknown>;
+    const what = `リポジトリ ${fullName} の公開の範囲の読み取り`;
+    const raw = asObject(
+      parseJson(this.#gh(what, ["api", `repos/${fullName}`, "--hostname", host]), what),
+      what,
+    );
     const { visibility } = raw;
     if (visibility === "public" || visibility === "internal" || visibility === "private") {
       return visibility;
@@ -398,84 +501,72 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
 
   /** gh でログインしている人のログイン名（`gh api user --jq .login`） */
   viewer(): string {
-    const login = this.#gh(["api", "user", "--jq", ".login"], undefined, false).trim();
+    const login = this.#gh("ログインしている人の読み取り", [
+      "api",
+      "user",
+      "--jq",
+      ".login",
+    ]).trim();
     if (login === "") throw new GitHubError("gh api user の出力に login がありません");
     return login;
   }
 
-  /** `gh repo view --json <項目>` の値 */
-  #repoField(field: string): unknown {
-    const args = [
-      "repo",
-      "view",
-      ...(this.#options.repo === undefined ? [] : [this.#options.repo]),
-    ];
-    const raw = this.#jsonOf(
-      this.#gh([...args, "--json", field], undefined, false),
-      "gh repo view",
-    );
-    return (raw as Record<string, unknown>)[field];
-  }
-
   /** リポジトリの画面の URL */
   repositoryUrl(): string {
-    const url = this.#repoField("url");
+    const url = this.#repositoryInfo().html_url;
     if (typeof url !== "string" || url === "") {
-      throw new GitHubError("gh repo view の出力に url がありません");
+      throw new GitHubError("対象のリポジトリの応答に html_url がありません");
     }
     return url;
   }
 
-  /** コミットごとの、branch にマージされた PR の番号（GraphQL の associatedPullRequests。COMMITS_PER_QUERY 件ずつ） */
+  /**
+   * コミットごとの、branch にマージされた PR の番号。squash とマージのコミットは、閉じた PR の一覧（新しく動いた順）の
+   * merge_commit_sha でまとめて引き、残り（マージで入った途中のコミットや直接の push）だけをコミットごとに読む
+   */
   pullRequestsOfCommits(branch: string, commits: readonly string[]): Map<string, number | null> {
-    const { owner, name } = this.#repository();
+    if (commits.some((commit) => !/^[0-9a-f]{40,64}$/.test(commit))) {
+      throw new GitHubError("コミットの ID の形が違います");
+    }
     const found = new Map<string, number | null>();
-    for (let i = 0; i < commits.length; i += COMMITS_PER_QUERY) {
-      const part = commits.slice(i, i + COMMITS_PER_QUERY);
-      if (part.some((commit) => !/^[0-9a-f]{40,64}$/.test(commit))) {
-        throw new GitHubError("コミットの ID の形が違います");
-      }
-      const objects = part.map(
-        (commit, n) =>
-          `c${n}: object(oid: "${commit}") { ... on Commit { associatedPullRequests(first: 20) { nodes { number state baseRefName } } } }`,
-      );
-      const query = `query CommitPullRequests($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${objects.join(" ")} } }`;
-      const stdout = this.#gh(
-        ["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`],
-        undefined,
-        false,
-      );
-      const raw = this.#jsonOf(stdout, "gh api graphql") as {
-        data?: { repository?: Record<string, unknown> | null };
-      };
-      part.forEach((commit, n) => {
-        const object = raw.data?.repository?.[`c${n}`] as
-          | { associatedPullRequests?: { nodes?: unknown } }
-          | null
-          | undefined;
-        const nodes = object?.associatedPullRequests?.nodes;
-        if (!Array.isArray(nodes)) {
-          throw new GitHubError(
-            `コミット ${commit.slice(0, 12)} の PR を GitHub で確かめられません`,
-          );
-        }
-        const merged = nodes.find(
+    if (commits.length === 0) return found;
+    const path = this.#path();
+    const merged = (items: readonly unknown[]): Record<string, unknown>[] =>
+      items
+        .map(record)
+        .filter(
           (pr) =>
-            pr?.state === "MERGED" && pr.baseRefName === branch && Number.isInteger(pr.number),
+            typeof pr.merged_at === "string" &&
+            record(pr.base).ref === branch &&
+            Number.isInteger(pr.number),
         );
-        found.set(commit, merged === undefined ? null : merged.number);
-      });
+    const listed = new Map<unknown, number>();
+    const closed = this.#pages(
+      `${branch} にマージした PR の一覧`,
+      `${path}/pulls?state=closed&base=${encodeURIComponent(branch)}&sort=updated&direction=desc`,
+      { limit: Math.min(MERGED_LIST_LIMIT, (Math.ceil(commits.length / PER_PAGE) + 1) * PER_PAGE) },
+    );
+    for (const pr of merged(closed)) listed.set(pr.merge_commit_sha, pr.number as number);
+    for (const commit of commits) {
+      const known = listed.get(commit);
+      const number =
+        known ??
+        merged(
+          this.#pages(
+            `コミット ${commit.slice(0, 12)} の PR の読み取り`,
+            `${path}/commits/${commit}/pulls`,
+          ),
+        )[0]?.number;
+      found.set(commit, typeof number === "number" ? number : null);
     }
     return found;
   }
 
-  /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */
+  /** リポジトリの既定のブランチ */
   defaultBranch(): string {
-    const ref = this.#repoField("defaultBranchRef");
-    const name =
-      typeof ref === "object" && ref !== null ? (ref as Record<string, unknown>).name : undefined;
+    const name = this.#repositoryInfo().default_branch;
     if (typeof name !== "string" || name === "") {
-      throw new GitHubError("gh repo view の出力に defaultBranchRef.name がありません");
+      throw new GitHubError("対象のリポジトリの応答に default_branch がありません");
     }
     return name;
   }
@@ -485,24 +576,19 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * GraphQL で読む。入力の安全対策（trust.ts）が、書き手の権限で受け付けるかを決める
    */
   issueContent(issue: number): IssueContent {
+    const what = `Issue #${issue} の本文と書き手の読み取り`;
+    return toIssueContent(this.#issueHistory(what, ISSUE_CONTENT_QUERY, issue), issue);
+  }
+
+  /**
+   * Issue の中身を、書き換えた人の履歴（userContentEdits）と一緒に GraphQL で読む。REST には履歴がない。中身だけを
+   * REST で読むと、中身と書き手が別々の時点のものになるので、1 回の問い合わせで読む（decisions.md「#493」）
+   */
+  #issueHistory(what: string, query: string, issue: number): unknown {
     const { owner, name } = this.#repository();
-    const stdout = this.#gh(
-      [
-        "api",
-        "graphql",
-        "-f",
-        `query=${ISSUE_CONTENT_QUERY}`,
-        "-F",
-        `owner=${owner}`,
-        "-F",
-        `name=${name}`,
-        "-F",
-        `number=${issue}`,
-      ],
-      undefined,
-      false,
-    );
-    return toIssueContent(this.#jsonOf(stdout, "gh api graphql"), issue);
+    const args = ["api", "graphql", "-f", `query=${query}`];
+    args.push("-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${issue}`);
+    return asObject(parseJson(this.#gh(what, args), what), what);
   }
 
   /**
@@ -510,135 +596,44 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * （decisions.md「M6 #201」）でだけ使い、受け付けるかは trust.ts の judgeComment が書き手の権限で決める
    */
   issueComments(issue: number): IssueComments {
-    const { owner, name } = this.#repository();
-    const stdout = this.#gh(
-      [
-        "api",
-        "graphql",
-        "-f",
-        `query=${ISSUE_COMMENTS_QUERY}`,
-        "-F",
-        `owner=${owner}`,
-        "-F",
-        `name=${name}`,
-        "-F",
-        `number=${issue}`,
-      ],
-      undefined,
-      false,
-    );
-    return toIssueComments(this.#jsonOf(stdout, "gh api graphql"), issue);
+    const what = `Issue #${issue} のコメントと書き手の読み取り`;
+    return toIssueComments(this.#issueHistory(what, ISSUE_COMMENTS_QUERY, issue), issue);
   }
 
-  /**
-   * Issue にラベルを付けた出来事（新しいほうから最大 100 件のうち、name のラベルのもの。古い順）。緊急停止の
-   * 合図を付けた人と時刻を決める（stop.ts）
-   */
+  /** Issue にラベルを付けた出来事（name のラベルのもの。古い順）。緊急停止の合図を付けた人と時刻を決める（stop.ts） */
   labelEvents(issue: number, label: string): LabelEvent[] {
-    const { owner, name } = this.#repository();
-    const stdout = this.#gh(
-      [
-        "api",
-        "graphql",
-        "-f",
-        `query=${LABEL_EVENTS_QUERY}`,
-        "-F",
-        `owner=${owner}`,
-        "-F",
-        `name=${name}`,
-        "-F",
-        `number=${issue}`,
-      ],
-      undefined,
-      false,
-    );
-    return toLabelEvents(this.#jsonOf(stdout, "gh api graphql"), issue, label);
+    return this.#pages(
+      `Issue #${issue} のラベルの履歴の読み取り`,
+      `${this.#path()}/issues/${issue}/timeline`,
+    ).flatMap((item) => {
+      const v = record(item);
+      if (v.event !== "labeled" || record(v.label).name !== label) return [];
+      if (typeof v.created_at !== "string") return [];
+      return [{ actor: restWriter(v.actor, "author"), createdAt: v.created_at }];
+    });
   }
 
   /**
    * PR に人や Okloom がした操作（マージ・閉じる・開き直す・ラベルの付け外し・レビュー。PR ごとに新しいほうから最大
-   * 100 件を古い順に）。監査ログ（audit.ts。decisions.md「M7 #228」）が人の承認を拾う。レビューの本文は読まない。
-   * 監査ログは同期のたびに読み終わっていない PR をすべて読むので、PR の数だけ gh を起動しないよう、
-   * `PULL_REQUEST_ACTIVITY_BATCH` 件ずつ別名を付けて 1 つの問い合わせにまとめる。読めない PR（消えた・見えない）が
-   * 混ざると、GitHub はほかの PR の答えと一緒にエラーを返し、gh は答えを出して 1 で終わるので、答えのある PR は
-   * 読み、読めない PR だけを GitHubError にする
+   * 100 件を古い順に）。監査ログ（audit.ts。decisions.md「M7 #228」）が人の承認を拾う。レビューの本文は返さない。
+   * 操作とレビューは timeline の 1 つの一覧にそろっているので、PR 1 件に 1 回（100 件を超えたら次のページ）で読む。
+   * 監査ログが渡すのは、まだ終わっていない PR だけ。読めない PR（消えた・見えない）は、その PR だけを GitHubError にする
    */
   pullRequestActivities(
     prUrls: readonly string[],
   ): Map<string, PullRequestActivity[] | GitHubError> {
     const out = new Map<string, PullRequestActivity[] | GitHubError>();
-    const refs: PullRequestRef[] = [];
     for (const url of new Set(prUrls)) {
-      const ref = pullRequestRefOf(url);
-      if (ref === null) out.set(url, new GitHubError(`PR の URL として読めません: ${url}`));
-      else refs.push(ref);
-    }
-    for (let i = 0; i < refs.length; i += PULL_REQUEST_ACTIVITY_BATCH) {
-      const chunk = refs.slice(i, i + PULL_REQUEST_ACTIVITY_BATCH);
-      for (const [url, activity] of this.#readActivities(chunk)) out.set(url, activity);
-    }
-    return out;
-  }
-
-  #readActivities(
-    refs: readonly PullRequestRef[],
-  ): Map<string, PullRequestActivity[] | GitHubError> {
-    const out = new Map<string, PullRequestActivity[] | GitHubError>();
-    const result = this.#spawnGh(
-      ["api", "graphql", "-f", `query=${pullRequestActivityQuery(refs)}`],
-      undefined,
-      false,
-    );
-    let raw: unknown;
-    try {
-      raw = JSON.parse(result.stdout);
-    } catch {
-      raw = undefined;
-    }
-    const body = (typeof raw === "object" && raw !== null ? raw : {}) as {
-      data?: unknown;
-      errors?: unknown;
-    };
-    const data =
-      typeof body.data === "object" && body.data !== null
-        ? (body.data as Record<string, unknown>)
-        : null;
-    // 答えがなければ（認証・通信・問い合わせの誤り）、組の PR をすべて読めなかったことにする
-    if (data === null) {
-      const reason = redactBeforeCut(result.stderr.trim() || result.stdout.trim()).slice(0, 500);
-      const error = new GitHubError(
-        `PR の操作の問い合わせ（gh api graphql、${refs.length} 件）が失敗しました（終了コード ${result.status}）: ${reason}`,
-      );
-      for (const ref of refs) out.set(ref.url, error);
-      return out;
-    }
-    const errors = Array.isArray(body.errors) ? body.errors : [];
-    refs.forEach((ref, index) => {
-      const alias = `p${index}`;
-      const repository = data[alias];
-      const pr =
-        typeof repository === "object" && repository !== null
-          ? (repository as Record<string, unknown>).pullRequest
-          : undefined;
-      if (pr === null || pr === undefined) {
-        const message = errors
-          .map((e) => (typeof e === "object" && e !== null ? (e as Record<string, unknown>) : {}))
-          .find((e) => Array.isArray(e.path) && e.path[0] === alias)?.message;
-        out.set(
-          ref.url,
-          new GitHubError(
-            `${ref.url} の操作の履歴を GraphQL で読めません${typeof message === "string" ? `: ${message}` : ""}`,
-          ),
-        );
-        return;
-      }
       try {
-        out.set(ref.url, toPullRequestActivity(pr, ref.url));
+        const ref = pullRequestRefOf(url);
+        const path = `${ref.repo}/issues/${ref.number}/timeline`;
+        const items = this.#pages(`PR ${url} の操作の履歴の読み取り`, path, { host: ref.host });
+        out.set(url, items.flatMap(toPullRequestActivity).slice(-PULL_REQUEST_ACTIVITY_LIMIT));
       } catch (error) {
         if (!(error instanceof GitHubError)) throw error;
-        out.set(ref.url, error);
+        out.set(url, error);
       }
-    });
+    }
     return out;
   }
 
@@ -647,69 +642,46 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * 公開リポジトリの collaborator でない人は read、ユーザーがいなければ（404）none
    */
   permissionOf(login: string): Permission {
-    const { owner, name } = this.#repository();
-    let stdout: string;
+    return this.#permissionIn(this.#path(), login);
+  }
+
+  #permissionIn(repo: string, login: string, host?: string): Permission {
+    const what = `${login} の権限の読み取り`;
+    let raw: unknown;
     try {
-      stdout = this.#gh(
-        ["api", `repos/${owner}/${name}/collaborators/${login}/permission`],
-        undefined,
-        false,
-      );
+      raw = this.#get(what, `${repo}/collaborators/${login}/permission`, host);
     } catch (error) {
-      if (error instanceof GitHubError && /HTTP 404/.test(error.message)) return "none";
+      if (error instanceof GitHubError && error.status === 404) return "none";
       throw error;
     }
-    const permission = (this.#jsonOf(stdout, "gh api collaborators") as Record<string, unknown>)
-      .permission;
+    const { permission } = asObject(raw, what);
     return permission === "admin" || permission === "write" || permission === "read"
       ? permission
       : "none";
   }
 
-  #jsonOf(stdout: string, shown: string): unknown {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(stdout);
-    } catch {
-      throw new GitHubError(`${shown} の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
-    }
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      throw new GitHubError(`${shown} の出力がオブジェクトではありません`);
-    }
-    return raw;
-  }
-
-  /** 開いている PR の head のブランチ名。同じ名前のブランチを持つフォークから出した PR は数えない（#441） */
+  /**
+   * 開いている PR の head のブランチ名（新しい順に PR_LIST_LIMIT 件）。同じ名前のブランチを持つフォークから出した PR は
+   * 数えない（#441）。REST のページは番号で進むので、読む間にほかの PR が閉じると、次のページの先頭が前のページに
+   * ずれて抜ける。2 ページ以上あれば、後ろのページから読み直したものと合わせる（ずれる先のページを後で読むので抜けない）
+   */
   listOpenPullRequestHeads(): string[] {
-    const stdout = this.#gh([
-      "pr",
-      "list",
-      "--state",
-      "open",
-      "--limit",
-      String(PR_LIST_LIMIT),
-      "--json",
-      "headRefName,isCrossRepository",
-    ]);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(stdout);
-    } catch {
-      throw new GitHubError(`gh pr list の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
+    const what = "開いている PR の一覧";
+    const path = `${this.#path()}/pulls?state=open`;
+    const pulls = this.#pages(what, path, { limit: PR_LIST_LIMIT });
+    for (let page = Math.ceil(pulls.length / PER_PAGE); page >= 1 && pulls.length > PER_PAGE; ) {
+      pulls.push(...this.#page(what, path, page).items);
+      page -= 1;
     }
-    if (!Array.isArray(raw)) {
-      throw new GitHubError("gh pr list の出力が配列ではありません");
-    }
-    return raw.flatMap((pr: unknown) =>
-      typeof pr === "object" &&
-      pr !== null &&
-      "headRefName" in pr &&
-      typeof pr.headRefName === "string" &&
-      "isCrossRepository" in pr &&
-      pr.isCrossRepository === false
-        ? [pr.headRefName]
-        : [],
-    );
+    const heads = pulls.flatMap((item) => {
+      const { head, base } = record(item);
+      const from = record(record(head).repo).id;
+      // フォークが消えていると head の repo は null になる
+      if (from === undefined || from !== record(record(base).repo).id) return [];
+      const { ref } = record(head);
+      return typeof ref === "string" ? [ref] : [];
+    });
+    return [...new Set(heads)];
   }
 
   /**
@@ -718,17 +690,10 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    */
   #existingLabels(): Map<string, Record<string, unknown>> | null {
     try {
-      const args = ["label", "list", "--limit", String(LABEL_LIST_LIMIT)];
-      args.push("--json", "name,color,description");
-      const raw = this.#jsonArrayOf(this.#gh(args), "gh label list");
+      const labels = this.#pages("ラベルの一覧", `${this.#path()}/labels`).map(record);
       return new Map(
-        raw.flatMap((label: unknown) =>
-          typeof label === "object" &&
-          label !== null &&
-          "name" in label &&
-          typeof label.name === "string"
-            ? [[label.name.toLowerCase(), label as Record<string, unknown>] as const]
-            : [],
+        labels.flatMap((label) =>
+          typeof label.name === "string" ? [[label.name.toLowerCase(), label] as const] : [],
         ),
       );
     } catch (error) {
@@ -739,93 +704,209 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   /**
-   * Okloom が使うラベルをそろえる（decisions.md「#399」）。書き込みの --force は、もうあれば色と説明だけを直すので、
-   * 一覧の後にほかの okloom が同じラベルを作っていても失敗しない
+   * Okloom が使うラベルをそろえる（decisions.md「#399」）。一覧になかったのに、もうあると断られたら（一覧の後にほかの
+   * okloom が作った・一覧を読めなかった）、色と説明だけを直す
    */
   ensureLabels(): void {
     const existing = this.#existingLabels();
-    for (const label of OKLOOM_LABELS) {
-      const found = existing?.get(label.name.toLowerCase());
-      if (found !== undefined && sameLabelLook(found, label)) continue;
-      this.#gh([
-        "label",
-        "create",
-        label.name,
-        "--color",
-        label.color,
-        "--description",
-        label.description,
-        "--force",
-      ]);
+    const path = `${this.#path()}/labels`;
+    for (const { name, color, description } of OKLOOM_LABELS) {
+      const found = existing?.get(name.toLowerCase());
+      if (found !== undefined && sameLabelLook(found, { name, color, description })) continue;
+      const update = (): unknown =>
+        this.#send(`ラベル ${name} の書き直し`, "PATCH", `${path}/${encodeURIComponent(name)}`, {
+          color,
+          description,
+        });
+      if (found !== undefined) {
+        update();
+        continue;
+      }
+      try {
+        this.#send(`ラベル ${name} の作成`, "POST", path, { name, color, description });
+      } catch (error) {
+        if (!(error instanceof GitHubError) || error.status !== 422) throw error;
+        if (!/\balready_exists\b/.test(error.message)) throw error;
+        update();
+      }
     }
   }
 
+  /**
+   * ラベルを付けてから外す。外すのは、いま付いているものだけを 1 つずつ。全部を置き換える呼び出しは、その間に人が付けた
+   * ラベルを消すので使わない
+   */
   editLabels(
     issue: number,
     change: { readonly add?: readonly string[]; readonly remove?: readonly string[] },
   ): void {
-    const args = ["issue", "edit", String(issue)];
-    if (change.add !== undefined && change.add.length > 0) {
-      args.push("--add-label", change.add.join(","));
+    const { add = [], remove = [] } = change;
+    const path = `${this.#path()}/issues/${issue}/labels`;
+    if (add.length > 0) this.#addLabels(`Issue #${issue}`, path, add);
+    if (remove.length === 0) return;
+    const attached = new Set(this.issueLabels(issue).map((label) => label.toLowerCase()));
+    for (const label of remove) {
+      if (!attached.has(label.toLowerCase())) continue;
+      const what = `Issue #${issue} のラベル ${label} の取り外し`;
+      try {
+        this.#send(what, "DELETE", `${path}/${encodeURIComponent(label)}`);
+      } catch (error) {
+        // 読んだ後にほかの人が外していれば 404 になる。読み直して、もう付いていなければ済んだことにする
+        if (!(error instanceof GitHubError) || error.status !== 404) throw error;
+        const now = this.issueLabels(issue).map((name) => name.toLowerCase());
+        if (now.includes(label.toLowerCase())) throw error;
+      }
     }
-    if (change.remove !== undefined && change.remove.length > 0) {
-      args.push("--remove-label", change.remove.join(","));
-    }
-    this.#gh(args);
+  }
+
+  #addLabels(target: string, path: string, labels: readonly string[], host?: string): void {
+    this.#send(
+      `${target} へのラベル ${labels.join("・")} の付け足し`,
+      "POST",
+      path,
+      { labels },
+      host,
+    );
   }
 
   comment(issue: number, body: OutgoingText): void {
-    this.#gh(["issue", "comment", String(issue), "--body-file", "-"], body);
+    const path = `${this.#path()}/issues/${issue}/comments`;
+    this.#send(`Issue #${issue} へのコメント`, "POST", path, { body });
+  }
+
+  #issue(issue: number): Record<string, unknown> {
+    const what = `Issue #${issue} の読み取り`;
+    return asObject(this.#get(what, `${this.#path()}/issues/${issue}`), what);
   }
 
   /** Issue が開いているか（OPEN・CLOSED） */
   issueState(issue: number): string {
-    const raw = this.#json(["issue", "view", String(issue), "--json", "state"], "gh issue view");
-    const state = (raw as Record<string, unknown>).state;
-    if (typeof state !== "string") throw new GitHubError("gh issue view の state が読めません");
-    return state;
+    const { state } = this.#issue(issue);
+    if (typeof state !== "string") throw new GitHubError(`Issue #${issue} の state が読めません`);
+    return state.toUpperCase();
   }
 
   /** Issue を「完了」として閉じる */
   closeIssue(issue: number): void {
-    this.#gh(["issue", "close", String(issue), "--reason", "completed"]);
+    this.#send(`Issue #${issue} を閉じる操作`, "PATCH", `${this.#path()}/issues/${issue}`, {
+      state: "closed",
+      state_reason: "completed",
+    });
   }
 
   /** Issue のいまのラベル */
   issueLabels(issue: number): string[] {
-    const raw = this.#json(["issue", "view", String(issue), "--json", "labels"], "gh issue view");
-    return labelNames((raw as Record<string, unknown>).labels);
+    const { labels } = this.#issue(issue);
+    if (!Array.isArray(labels)) throw new GitHubError(`Issue #${issue} の labels が読めません`);
+    return labelNames(labels);
   }
 
-  /** PR のいまの状態（自動マージの前に読み直す） */
+  /** PR 1 件（REST の答え） */
+  #pullRequest(ref: PullRequestRef): Record<string, unknown> {
+    const what = `PR ${ref.url} の読み取り`;
+    return asObject(this.#get(what, `${ref.repo}/pulls/${ref.number}`, ref.host), what);
+  }
+
+  /**
+   * PR のいまの状態（自動マージの前に読み直す）。チェックは、いま読んだ head のコミットに付いたものだけを読む。開いていない
+   * PR では使わないので読まない（マージの後の確かめを、余計な読み取りの失敗で止めない）
+   */
   viewPullRequest(pr: string): PullRequestView {
-    const raw = this.#json(
-      ["pr", "view", pr, "--json", PULL_REQUEST_VIEW_FIELDS.join(",")],
-      "gh pr view",
-    ) as Record<string, unknown>;
-    const { state, isDraft, headRefOid, baseRefName, mergeStateStatus, reviewDecision } = raw;
-    if (
-      typeof state !== "string" ||
-      typeof headRefOid !== "string" ||
-      typeof baseRefName !== "string" ||
-      typeof mergeStateStatus !== "string"
-    ) {
-      throw new GitHubError(
-        "gh pr view の出力に、state・headRefOid・baseRefName・mergeStateStatus の足りないものがあります",
-      );
+    const ref = pullRequestRefOf(pr);
+    const raw = this.#pullRequest(ref);
+    const common = pullRequestCommon(raw, pr);
+    const baseRefName = record(raw.base).ref;
+    if (typeof baseRefName !== "string") {
+      throw new GitHubError(`PR の応答に base.ref がありません（${pr}）`);
     }
-    const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
+    const open = common.state === "OPEN";
+    const checks = open ? this.#checks(ref, common.headRefOid) : [];
+    const mergeStateStatus = mergeStateOf(raw);
     return {
-      state,
-      isDraft: isDraft === true,
+      state: common.state,
+      isDraft: raw.draft === true,
       labels: labelNames(raw.labels),
-      headRefOid,
+      headRefOid: common.headRefOid,
       baseRefName,
       mergeStateStatus,
-      reviewDecision: typeof reviewDecision === "string" ? reviewDecision : "",
-      checks: Array.isArray(raw.statusCheckRollup) ? raw.statusCheckRollup.map(toCheck) : [],
-      mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
+      reviewDecision:
+        open && mergeStateStatus === "BLOCKED"
+          ? this.#reviewDecision(ref, common.headRefOid, baseRefName, checks)
+          : "",
+      checks,
+      mergeCommit: common.mergeCommit,
     };
+  }
+
+  /** コミットに付いたチェック（GitHub Actions などの check run と、外部の commit status）。読み切れなければ GitHubError */
+  #checks(ref: PullRequestRef, commit: string): PullRequestCheck[] {
+    const path = `${ref.repo}/commits/${commit}`;
+    const { host } = ref;
+    const runs = this.#pages(
+      `コミット ${commit.slice(0, 12)} のチェックの読み取り`,
+      `${path}/check-runs`,
+      {
+        itemsOf: (body) => record(body).check_runs,
+        host,
+      },
+    );
+    const statuses = this.#pages(
+      `コミット ${commit.slice(0, 12)} の status の読み取り`,
+      `${path}/status`,
+      {
+        itemsOf: (body) => record(body).statuses,
+        host,
+      },
+    );
+    return [...runs.map(runCheck), ...statuses.map(statusCheck)];
+  }
+
+  /**
+   * マージが止められている（BLOCKED の）PR のレビューの状態。REST に reviewDecision はなく、レビューの保護の設定は管理者しか
+   * 読めないので、読める値から組み立てる（decisions.md「#493」）。
+   *
+   * 1. 書き込み権限のある人の最後の判断に変更の要求があれば CHANGES_REQUESTED
+   * 2. 必須チェックに、まだないか通っていないものがあれば、それを待っているとみて空
+   * 3. どちらでもなければ（必須チェックを読めないときも）、PR を読み直す。チェックを読む間に状態が変わっていれば空（次の
+   *    巡で読み直す）、同じ head のまま止められていれば、人に回る REVIEW_REQUIRED
+   */
+  #reviewDecision(
+    ref: PullRequestRef,
+    head: string,
+    base: string,
+    checks: readonly PullRequestCheck[],
+  ): string {
+    for (const [login, state] of lastOpinions(this.#reviews(ref))) {
+      if (state !== "CHANGES_REQUESTED") continue;
+      const permission = this.#permissionIn(ref.repo, login, ref.host);
+      if (permission === "admin" || permission === "write") return "CHANGES_REQUESTED";
+    }
+    let required: readonly string[];
+    try {
+      required = this.#requiredChecksIn(ref.repo, base, ref.host);
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      required = [];
+    }
+    const waiting = required.some((name) => {
+      const own = checks.filter((check) => check.name === name);
+      return own.length === 0 || own.some((check) => check.bucket !== "pass");
+    });
+    if (waiting) return "";
+    const again = this.#pullRequest(ref);
+    const same = record(again.head).sha === head && mergeStateOf(again) === "BLOCKED";
+    return same ? "REVIEW_REQUIRED" : "";
+  }
+
+  /** PR のレビュー（古い順） */
+  #reviews(ref: PullRequestRef): Record<string, unknown>[] {
+    return this.#pages(
+      `PR ${ref.url} のレビューの読み取り`,
+      `${ref.repo}/pulls/${ref.number}/reviews`,
+      {
+        host: ref.host,
+      },
+    ).map(record);
   }
 
   /**
@@ -835,64 +916,46 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * 読めなければ GitHubError
    */
   requiredStatusChecks(branch: string): string[] {
-    const { owner, name } = this.#repository();
-    const path = `repos/${owner}/${name}`;
-    const ref = branch.split("/").map(encodeURIComponent).join("/");
-    const names: string[] = [];
-    const protection = (
-      this.#jsonOf(
-        this.#gh(["api", `${path}/branches/${ref}`], undefined, false),
-        "gh api branches",
-      ) as {
-        protection?: { required_status_checks?: { contexts?: unknown; checks?: unknown } };
-      }
-    ).protection?.required_status_checks;
-    if (Array.isArray(protection?.contexts)) {
-      names.push(...protection.contexts.filter((c): c is string => typeof c === "string"));
-    }
-    if (Array.isArray(protection?.checks)) {
-      for (const check of protection.checks as Array<{ context?: unknown }>) {
-        if (typeof check?.context === "string") names.push(check.context);
-      }
-    }
-    const rules = this.#jsonArrayOf(
-      this.#gh(["api", `${path}/rules/branches/${ref}?per_page=100`], undefined, false),
-      "gh api rules/branches",
-    );
-    for (const rule of rules as Array<Record<string, unknown>>) {
-      if (rule?.type !== "required_status_checks") continue;
-      const checks = (rule.parameters as { required_status_checks?: unknown } | undefined)
-        ?.required_status_checks;
-      if (!Array.isArray(checks)) continue;
-      for (const check of checks as Array<{ context?: unknown }>) {
-        if (typeof check?.context === "string") names.push(check.context);
-      }
-    }
-    return [...new Set(names)];
+    return this.#requiredChecksIn(this.#path(), branch);
   }
 
-  /** コミットに付いた GitHub Actions のワークフローの実行（`gh run list --commit`。自動マージが CI を待つ） */
-  workflowRuns(commit: string): WorkflowRun[] {
-    const raw = this.#jsonArrayOf(
-      this.#gh([
-        "run",
-        "list",
-        "--commit",
-        commit,
-        "--limit",
-        String(LIST_LIMIT),
-        "--json",
-        "workflowName,event,status,conclusion",
-      ]),
-      "gh run list",
+  #requiredChecksIn(repo: string, branch: string, host?: string): string[] {
+    const ref = branch.split("/").map(encodeURIComponent).join("/");
+    const names: unknown[] = [];
+    const contexts = (checks: unknown): unknown[] =>
+      Array.isArray(checks) ? checks.map((check) => record(check).context) : [];
+    const what = `ブランチ ${branch} の保護の読み取り`;
+    const info = asObject(this.#get(what, `${repo}/branches/${ref}`, host), what);
+    const protection = record(record(info.protection).required_status_checks);
+    if (Array.isArray(protection.contexts)) names.push(...protection.contexts);
+    names.push(...contexts(protection.checks));
+    const rules = this.#pages(
+      `ブランチ ${branch} のルールセットの読み取り`,
+      `${repo}/rules/branches/${ref}`,
+      { host },
     );
-    return raw.map((value: unknown) => {
-      const v = (typeof value === "object" && value !== null ? value : {}) as Record<
-        string,
-        unknown
-      >;
+    for (const rule of rules.map(record)) {
+      if (rule.type !== "required_status_checks") continue;
+      names.push(...contexts(record(rule.parameters).required_status_checks));
+    }
+    return [...new Set(names.filter((name): name is string => typeof name === "string"))];
+  }
+
+  /**
+   * コミットに付いた GitHub Actions のワークフローの実行（自動マージが CI を待つ）。実行の name はワークフローの名前と
+   * 違うことがある（Dependabot の実行など）ので、workflow_id から名前を読む
+   */
+  workflowRuns(commit: string): WorkflowRun[] {
+    const path = this.#path();
+    return this.#pages(
+      `コミット ${commit.slice(0, 12)} のワークフローの実行の読み取り`,
+      `${path}/actions/runs?head_sha=${commit}`,
+      { limit: LIST_LIMIT, itemsOf: (body) => record(body).workflow_runs },
+    ).map((value) => {
+      const v = record(value);
       return {
-        workflowName: String(v.workflowName ?? ""),
+        workflowName:
+          typeof v.workflow_id === "number" ? this.#workflowName(path, v.workflow_id) : "",
         event: String(v.event ?? ""),
         status: String(v.status ?? ""),
         conclusion: String(v.conclusion ?? ""),
@@ -900,35 +963,32 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     });
   }
 
+  #workflowName(path: string, id: number): string {
+    const known = this.#workflowNames.get(id);
+    if (known !== undefined) return known;
+    const what = `ワークフロー ${id} の名前の読み取り`;
+    const { name } = asObject(this.#get(what, `${path}/actions/workflows/${id}`), what);
+    if (typeof name !== "string") throw new GitHubError(`${what}の応答に name がありません`);
+    this.#workflowNames.set(id, name);
+    return name;
+  }
+
   /** PR を作った時刻とマージ・閉じた時刻（指標。metrics.ts） */
   pullRequestTimeline(pr: string): PullRequestTimeline {
-    const raw = this.#json(
-      ["pr", "view", pr, "--json", "number,url,state,createdAt,mergedAt,closedAt,mergeCommit"],
-      "gh pr view",
-    ) as Record<string, unknown>;
-    const { number, url, state, createdAt, mergedAt, closedAt } = raw;
+    const raw = this.#pullRequest(pullRequestRefOf(pr));
+    const { number, url, state, mergeCommit } = pullRequestCommon(raw, pr);
     const time = (value: unknown): string | null =>
       typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value)) ? value : null;
-    const created = time(createdAt);
-    if (
-      typeof number !== "number" ||
-      typeof url !== "string" ||
-      (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") ||
-      created === null
-    ) {
-      throw new GitHubError(
-        `gh pr view の出力に、number・url・state・createdAt の足りないものがあります（${pr}）`,
-      );
-    }
-    const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
+    const createdAt = time(raw.created_at);
+    if (createdAt === null) throw new GitHubError(`PR の応答に created_at がありません（${pr}）`);
     return {
       number,
       url,
       state,
-      createdAt: created,
-      mergedAt: time(mergedAt),
-      closedAt: time(closedAt),
-      mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
+      createdAt,
+      mergedAt: time(raw.merged_at),
+      closedAt: time(raw.closed_at),
+      mergeCommit,
     };
   }
 
@@ -937,44 +997,17 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
    * ログイン名のまま返す（信頼してよいかは呼ぶ側が権限で決める）
    */
   pullRequestReviewed(pr: string): PullRequestReviewed {
-    const raw = this.#json(
-      ["pr", "view", pr, "--json", "number,url,state,headRefOid,mergeCommit,reviews"],
-      "gh pr view",
-    ) as Record<string, unknown>;
-    const { number, url, state, headRefOid } = raw;
-    if (
-      typeof number !== "number" ||
-      typeof url !== "string" ||
-      (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") ||
-      typeof headRefOid !== "string"
-    ) {
-      throw new GitHubError(
-        `gh pr view の出力に、number・url・state・headRefOid の足りないものがあります（${pr}）`,
-      );
-    }
-    const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
-    const reviews = (Array.isArray(raw.reviews) ? raw.reviews : []).map((value) => {
-      const v = (typeof value === "object" && value !== null ? value : {}) as Record<
-        string,
-        unknown
-      >;
-      const author = v.author as { login?: unknown } | null | undefined;
-      return {
-        author: typeof author?.login === "string" ? author.login : null,
-        state: typeof v.state === "string" ? v.state : "",
-        body: typeof v.body === "string" ? v.body : "",
-      };
-    });
-    return {
-      number,
-      url,
-      state,
-      headRefOid,
-      mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
-      reviews,
-    };
+    const ref = pullRequestRefOf(pr);
+    const common = pullRequestCommon(this.#pullRequest(ref), pr);
+    const reviews = this.#reviews(ref).map((v) => ({
+      author: restWriter(v.user, "editor")?.login ?? null,
+      state: typeof v.state === "string" ? v.state.toUpperCase() : "",
+      body: typeof v.body === "string" ? v.body : "",
+    }));
+    return { ...common, reviews };
   }
 
+  /** 人が手元で直すときのコマンド。人の端末では gh issue・gh pr が使える */
   labelFix(target: LabelTarget, change: LabelChange): string | null {
     const { repo } = this.#options;
     return labelFixCommand(
@@ -991,112 +1024,230 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   addPullRequestLabels(pr: string, labels: readonly string[]): void {
-    this.#gh(["pr", "edit", pr, "--add-label", labels.join(",")]);
+    const ref = pullRequestRefOf(pr);
+    this.#addLabels(`PR ${pr}`, `${ref.repo}/issues/${ref.number}/labels`, labels, ref.host);
   }
 
   commentPullRequest(pr: string, body: OutgoingText): void {
-    this.#gh(["pr", "comment", pr, "--body-file", "-"], body);
+    const ref = pullRequestRefOf(pr);
+    const path = `${ref.repo}/issues/${ref.number}/comments`;
+    this.#send(`PR ${pr} へのコメント`, "POST", path, { body }, ref.host);
   }
 
   /**
-   * PR を squash でマージする。PR の head が headCommit でなければ GitHub が断る（判定していない
-   * コミットをマージしない）。`--delete-branch` は手元のブランチまで切り替えるので使わない
+   * PR を squash でマージする。PR の head が headCommit（sha）でなければ GitHub が断る（HTTP 409。判定していない
+   * コミットをマージしない）。題名は渡さず、GitHub の既定（PR の題名と番号など、リポジトリの設定）に任せる
    */
   mergePullRequest(pr: string, merge: MergeRequest<OutgoingText>): void {
-    this.#gh(
-      ["pr", "merge", pr, "--squash", "--match-head-commit", merge.headCommit, "--body-file", "-"],
-      merge.body,
-    );
+    const ref = pullRequestRefOf(pr);
+    const body = { sha: merge.headCommit, merge_method: "squash", commit_message: merge.body };
+    this.#send(`PR ${pr} のマージ`, "PUT", `${ref.repo}/pulls/${ref.number}/merge`, body, ref.host);
   }
 
   /** Issue を作り、URL を返す。ラベルは先に作っておく */
   createIssue(issue: NewIssue<OutgoingText>): string {
-    const labelArgs = (issue.labels ?? []).flatMap((label) => ["--label", label]);
-    const stdout = this.#gh(
-      ["issue", "create", "--title", issue.title, ...labelArgs, "--body-file", "-"],
-      issue.body,
-    );
-    return lastUrl(stdout, "gh issue create");
-  }
-
-  #json(args: readonly string[], shown: string): unknown {
-    return this.#jsonOf(this.#gh(args), shown);
-  }
-
-  /** JSON の配列の出力（gh run list・gh api rules/branches）を読む */
-  #jsonArrayOf(stdout: string, shown: string): unknown[] {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(stdout);
-    } catch {
-      throw new GitHubError(`${shown} の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
+    const what = "Issue の作成";
+    const labels = issue.labels ?? [];
+    const made = this.#send(what, "POST", `${this.#path()}/issues`, {
+      title: issue.title,
+      body: issue.body,
+      labels,
+    });
+    const url = urlOf(made, what);
+    // 書き込み権限がないと、GitHub はラベルを黙って落とす
+    const attached = labelNames(record(made).labels).map((name) => name.toLowerCase());
+    const missing = labels.filter((label) => !attached.includes(label.toLowerCase()));
+    if (missing.length > 0) {
+      throw new GitHubError(
+        `Issue（${url}）は作りましたが、ラベル ${missing.join("・")} が付いていません`,
+      );
     }
-    if (!Array.isArray(raw)) throw new GitHubError(`${shown} の出力が配列ではありません`);
-    return raw;
+    return url;
   }
 
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
   createPullRequest(pr: NewPullRequest<OutgoingText>): string {
-    const labelArgs = (pr.labels ?? []).flatMap((label) => ["--label", label]);
-    const stdout = this.#gh(
-      [
-        "pr",
-        "create",
-        "--base",
-        pr.base,
-        "--head",
-        pr.head,
-        "--title",
-        pr.title,
-        ...labelArgs,
-        "--body-file",
-        "-",
-      ],
-      pr.body,
-    );
-    return lastUrl(stdout, "gh pr create");
+    const what = `PR の作成（${pr.head} → ${pr.base}）`;
+    const { repo } = this.#options;
+    const body = { title: pr.title, head: pr.head, base: pr.base, body: pr.body };
+    const args = createPullRequestArgs(repo ?? this.nameWithOwner());
+    const url = urlOf(parseJson(this.#gh(what, args, JSON.stringify(body)), what), what);
+    const labels = pr.labels ?? [];
+    if (labels.length > 0) this.addPullRequestLabels(url, labels);
+    return url;
   }
 }
 
-/** gh は作った PR・Issue の URL を最後の行に書く */
-function lastUrl(stdout: string, shown: string): string {
-  const url = stdout.trim().split("\n").at(-1)?.trim() ?? "";
-  if (!/^https?:\/\//.test(url)) {
-    throw new GitHubError(`${shown} の出力から URL を読めません: ${stdout.slice(0, 200)}`);
+/** オブジェクトならそのまま、ほかは空のオブジェクト */
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asObject(value: unknown, what: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new GitHubError(`${what}の応答がオブジェクトではありません`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function parseJson(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new GitHubError(`${what}の応答を JSON として読めません: ${text.slice(0, 200)}`);
+  }
+}
+
+/** `gh api --include` の出力を、応答の見出しと本体に分ける。見出しがなければ、全体が本体 */
+function splitHead(stdout: string): { readonly head: string; readonly body: string } {
+  const end = stdout.startsWith("HTTP/") ? /\r?\n\r?\n/.exec(stdout) : null;
+  if (end === null) return { head: "", body: stdout };
+  return { head: stdout.slice(0, end.index), body: stdout.slice(end.index + end[0].length) };
+}
+
+/** 失敗の文に出す呼び出し。GraphQL の長い問い合わせは省く */
+function shownCall(args: readonly string[]): string {
+  return `gh ${args.map((arg) => (arg.startsWith("query=") ? "query=…" : arg)).join(" ")}`;
+}
+
+/** github.com は gh の既定なので渡さない */
+function hostArgs(host: string | undefined): string[] {
+  return host === undefined || host === "github.com" ? [] : ["--hostname", host];
+}
+
+/**
+ * gh の失敗の中身と HTTP の状態コード。gh は応答の errors のうち message のないものを表示しないので、足す。回数の上限は
+ * 権限がないときと同じ 403 で返ることがあるので、見分けられるように書く
+ */
+function failureOf(
+  stdout: string,
+  stderr: string,
+): { readonly detail: string; readonly status: number | null } {
+  const { body } = splitHead(stdout);
+  let errors: unknown;
+  try {
+    errors = record(JSON.parse(body)).errors;
+  } catch {
+    errors = undefined;
+  }
+  const silent = (Array.isArray(errors) ? errors : []).filter(
+    (error) => typeof error !== "string" && typeof record(error).message !== "string",
+  );
+  const text = stderr.trim() || body.trim();
+  const status = /\(HTTP (\d{3})\)/.exec(stderr)?.[1];
+  const limited = /rate limit/i.test(text) || status === "429";
+  return {
+    detail: [
+      text,
+      ...(silent.length > 0 ? [` ${JSON.stringify(silent)}`] : []),
+      ...(limited
+        ? [
+            "。GitHub の API を呼べる回数の上限に当たりました（権限の問題ではありません）。時間をおいてやり直してください",
+          ]
+        : []),
+    ].join(""),
+    status: status === undefined ? null : Number(status),
+  };
+}
+
+/** 作った PR・Issue の画面の URL */
+function urlOf(made: unknown, what: string): string {
+  const url = record(made).html_url;
+  if (typeof url !== "string" || !/^https?:\/\//.test(url)) {
+    throw new GitHubError(`${what}の応答から URL を読めません`);
   }
   return url;
 }
 
-/** `gh pr view --json` で読む項目 */
-const PULL_REQUEST_VIEW_FIELDS = [
-  "state",
-  "isDraft",
-  "labels",
-  "headRefOid",
-  "baseRefName",
-  "mergeStateStatus",
-  "reviewDecision",
-  "statusCheckRollup",
-  "mergeCommit",
-] as const;
-
-const PASSED_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
-
 /**
- * statusCheckRollup の 1 件を、合格・不合格・待ちに分ける。CheckRun は status と conclusion、
- * StatusContext は state を見る。終わっていて SUCCESS・NEUTRAL・SKIPPED 以外は不合格にする
+ * REST の人（user・actor）を、GraphQL の Actor と同じ言葉に直す。REST は bot の名前に `[bot]` を付け、消えた人を
+ * `ghost` にする。GraphQL では、bot の名前に何も付かず、消えた人は null になる
  */
-function toCheck(value: unknown): PullRequestCheck {
-  const v = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
-  const name = String(v.name ?? v.context ?? "(名前なし)");
-  if (v.__typename === "StatusContext") {
-    const state = String(v.state ?? "");
-    if (state === "SUCCESS") return { name, bucket: "pass" };
-    if (state === "PENDING" || state === "EXPECTED") return { name, bucket: "pending" };
-    return { name, bucket: "fail" };
+function restWriter(user: unknown, role: Writer["role"]): Writer | null {
+  const { login, type } = record(user);
+  if (typeof login !== "string" || login === "ghost") return null;
+  const kind = typeof type === "string" ? type : "Unknown";
+  return { login: kind === "Bot" ? login.replace(/\[bot\]$/, "") : login, type: kind, role };
+}
+
+/** PR の、どの読み方でも要る項目。REST の state は open・closed だけなので、merged_at でマージしたかを決める */
+function pullRequestCommon(
+  raw: Record<string, unknown>,
+  pr: string,
+): Omit<PullRequestReviewed, "reviews"> {
+  const { number, html_url, state, merge_commit_sha } = raw;
+  const headRefOid = record(raw.head).sha;
+  if (
+    typeof number !== "number" ||
+    typeof html_url !== "string" ||
+    (state !== "open" && state !== "closed") ||
+    typeof headRefOid !== "string"
+  ) {
+    throw new GitHubError(
+      `PR の応答に、number・html_url・state・head.sha の足りないものがあります（${pr}）`,
+    );
   }
-  if (v.status !== "COMPLETED") return { name, bucket: "pending" };
+  const merged = typeof raw.merged_at === "string";
+  return {
+    number,
+    url: html_url,
+    state: merged ? "MERGED" : state === "open" ? "OPEN" : "CLOSED",
+    headRefOid,
+    // マージする前の merge_commit_sha は、GitHub が試しにマージしたコミット
+    mergeCommit: merged && typeof merge_commit_sha === "string" ? merge_commit_sha : null,
+  };
+}
+
+/** GraphQL の MergeStateStatus の言葉。REST の mergeable_state は、同じ言葉の小文字 */
+const MERGE_STATES = new Set([
+  "BEHIND",
+  "BLOCKED",
+  "CLEAN",
+  "DIRTY",
+  "DRAFT",
+  "HAS_HOOKS",
+  "UNKNOWN",
+  "UNSTABLE",
+]);
+
+/** マージできるか。知らない言葉は、まだ決められない UNKNOWN にする（自動マージは待ち、上限で人に回す） */
+function mergeStateOf(raw: Record<string, unknown>): string {
+  const state = String(raw.mergeable_state ?? "").toUpperCase();
+  return MERGE_STATES.has(state) ? state : "UNKNOWN";
+}
+
+/** レビューした人ごとの最後の判断。コメントだけのレビューは前の判断を消さず、取り下げられた判断は数えない */
+function lastOpinions(reviews: readonly Record<string, unknown>[]): Map<string, string> {
+  const last = new Map<string, string>();
+  for (const review of reviews) {
+    const writer = restWriter(review.user, "editor");
+    const state = String(review.state ?? "").toUpperCase();
+    // bot の権限は読めないので数えない。bot の要求で止まっていれば、必須チェックがそろった後に人に回る
+    if (writer === null || writer.login === null || writer.type !== "User") continue;
+    if (state === "APPROVED" || state === "CHANGES_REQUESTED") last.set(writer.login, state);
+    if (state === "DISMISSED") last.delete(writer.login);
+  }
+  return last;
+}
+
+const PASSED_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+/** check run を、合格・不合格・待ちに分ける。終わっていて success・neutral・skipped 以外は不合格にする */
+function runCheck(value: unknown): PullRequestCheck {
+  const v = record(value);
+  const name = String(v.name ?? "(名前なし)");
+  if (v.status !== "completed") return { name, bucket: "pending" };
   return { name, bucket: PASSED_CONCLUSIONS.has(String(v.conclusion)) ? "pass" : "fail" };
+}
+
+/** commit status を分ける。success と pending 以外は不合格にする */
+function statusCheck(value: unknown): PullRequestCheck {
+  const v = record(value);
+  const name = String(v.context ?? "(名前なし)");
+  if (v.state === "success") return { name, bucket: "pass" };
+  return { name, bucket: v.state === "pending" ? "pending" : "fail" };
 }
 
 function labelNames(labels: unknown): string[] {
@@ -1112,19 +1263,16 @@ function labelNames(labels: unknown): string[] {
     : [];
 }
 
-function toIssue(value: unknown): Issue {
-  if (typeof value !== "object" || value === null) {
-    throw new GitHubError("gh issue list の出力に、オブジェクトでない要素があります");
-  }
-  const { number, title, body, url, labels } = value as Record<string, unknown>;
-  if (typeof number !== "number" || typeof title !== "string" || typeof url !== "string") {
-    throw new GitHubError("gh issue list の出力に、number・title・url の足りない要素があります");
+function toIssue(value: Record<string, unknown>): Issue {
+  const { number, title, body, html_url, labels } = value;
+  if (typeof number !== "number" || typeof title !== "string" || typeof html_url !== "string") {
+    throw new GitHubError("Issue の一覧の応答に、number・title・html_url の足りない要素があります");
   }
   return {
     number,
     title,
     body: typeof body === "string" ? body : "",
-    url,
+    url: html_url,
     labels: labelNames(labels),
   };
 }
@@ -1149,124 +1297,57 @@ const ISSUE_CONTENT_QUERY = `query($owner: String!, $name: String!, $number: Int
   }
 }`;
 
-/** ラベルを付けた出来事を読む上限（新しいほうから） */
-const LABEL_EVENT_LIMIT = 100;
-
-const LABEL_EVENTS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    issue(number: $number) {
-      timelineItems(itemTypes: [LABELED_EVENT], last: ${LABEL_EVENT_LIMIT}) {
-        nodes { ... on LabeledEvent { createdAt label { name } actor { __typename login } } }
-      }
-    }
-  }
-}`;
-
-function toLabelEvents(raw: unknown, number: number, label: string): LabelEvent[] {
-  const data = (raw as { data?: { repository?: { issue?: unknown } } }).data;
-  const issue = data?.repository?.issue;
-  if (typeof issue !== "object" || issue === null) {
-    throw new GitHubError(`Issue #${number} のラベルの履歴を GraphQL で読めません`);
-  }
-  const timeline = (issue as Record<string, unknown>).timelineItems;
-  const nodes =
-    typeof timeline === "object" && timeline !== null
-      ? (timeline as Record<string, unknown>).nodes
-      : undefined;
-  if (!Array.isArray(nodes)) {
-    throw new GitHubError(`Issue #${number} のラベルの履歴の GraphQL の出力に nodes がありません`);
-  }
-  return nodes.flatMap((node: unknown) => {
-    const v = (typeof node === "object" && node !== null ? node : {}) as Record<string, unknown>;
-    const labelName = (v.label as Record<string, unknown> | null | undefined)?.name;
-    if (labelName !== label || typeof v.createdAt !== "string") return [];
-    return [
-      {
-        actor: v.actor === null || v.actor === undefined ? null : toWriter(v.actor, "author"),
-        createdAt: v.createdAt,
-      },
-    ];
-  });
-}
-
-/** PR の操作を読む上限（新しいほうから） */
+/** PR の操作を返す上限（新しいほうから） */
 const PULL_REQUEST_ACTIVITY_LIMIT = 100;
 
-/** 1 つの問い合わせにまとめる PR の数 */
-const PULL_REQUEST_ACTIVITY_BATCH = 20;
-
-/** PR の URL を分けたもの */
+/** PR の URL を分けたもの。repo は REST のパス（`repos/<o>/<r>`） */
 type PullRequestRef = {
   readonly url: string;
-  readonly owner: string;
-  readonly name: string;
+  readonly host: string;
+  readonly repo: string;
   readonly number: number;
 };
 
-function pullRequestRefOf(url: string): PullRequestRef | null {
-  // 問い合わせの文に埋め込むので、GitHub の名前に使える文字だけを受け付ける
-  const ref = /^https:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/.exec(url);
-  if (ref === null) return null;
-  const [, owner = "", name = "", number = ""] = ref;
-  return { url, owner, name, number: Number(number) };
+function pullRequestRefOf(url: string): PullRequestRef {
+  // REST のパスに埋め込むので、GitHub の名前に使える文字だけを受け付ける
+  const ref =
+    /^https:\/\/([A-Za-z0-9.-]+(?::\d+)?)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/.exec(
+      url,
+    );
+  if (ref === null) throw new GitHubError(`PR の URL として読めません: ${url}`);
+  const [, host = "", owner = "", name = "", number = ""] = ref;
+  return { url, host, repo: `repos/${owner}/${name}`, number: Number(number) };
 }
 
-/** PR ごとに別名（p0・p1…）を付けて、1 つの問い合わせにまとめる */
-function pullRequestActivityQuery(refs: readonly PullRequestRef[]): string {
-  const parts = refs.map(
-    (ref, index) =>
-      `  p${index}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.name)}) { pullRequest(number: ${ref.number}) { ...PullRequestActivityItems } }`,
-  );
-  return `query PullRequestActivity {
-${parts.join("\n")}
-}
-fragment PullRequestActivityItems on PullRequest {
-  timelineItems(last: ${PULL_REQUEST_ACTIVITY_LIMIT}, itemTypes: [MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, UNLABELED_EVENT, PULL_REQUEST_REVIEW]) {
-    nodes {
-      __typename
-      ... on MergedEvent { id createdAt actor { __typename login } commit { oid } }
-      ... on ClosedEvent { id createdAt actor { __typename login } }
-      ... on ReopenedEvent { id createdAt actor { __typename login } }
-      ... on LabeledEvent { id createdAt actor { __typename login } label { name } }
-      ... on UnlabeledEvent { id createdAt actor { __typename login } label { name } }
-      ... on PullRequestReview { id submittedAt state author { __typename login } }
-    }
-  }
-}`;
-}
+/** timeline の event と、口の共通の言葉（GraphQL の __typename） */
+const ACTIVITY_KINDS: Readonly<Record<string, PullRequestActivityKind>> = {
+  merged: "MergedEvent",
+  closed: "ClosedEvent",
+  reopened: "ReopenedEvent",
+  labeled: "LabeledEvent",
+  unlabeled: "UnlabeledEvent",
+  reviewed: "PullRequestReview",
+};
 
-function toPullRequestActivity(pr: unknown, prUrl: string): PullRequestActivity[] {
-  if (typeof pr !== "object" || pr === null) {
-    throw new GitHubError(`${prUrl} の操作の履歴を GraphQL で読めません`);
-  }
-  const timeline = (pr as Record<string, unknown>).timelineItems;
-  const nodes =
-    typeof timeline === "object" && timeline !== null
-      ? (timeline as Record<string, unknown>).nodes
-      : undefined;
-  if (!Array.isArray(nodes)) {
-    throw new GitHubError(`${prUrl} の操作の履歴の GraphQL の出力に nodes がありません`);
-  }
-  return nodes.flatMap((node: unknown): PullRequestActivity[] => {
-    const v = (typeof node === "object" && node !== null ? node : {}) as Record<string, unknown>;
-    const kind = PULL_REQUEST_ACTIVITY_KINDS.find((k) => k === v.__typename);
-    const at = kind === "PullRequestReview" ? v.submittedAt : v.createdAt;
-    if (kind === undefined || typeof v.id !== "string" || typeof at !== "string") return [];
-    const who = kind === "PullRequestReview" ? v.author : v.actor;
-    const labelName = (v.label as Record<string, unknown> | null | undefined)?.name;
-    const oid = (v.commit as Record<string, unknown> | null | undefined)?.oid;
-    return [
-      {
-        id: v.id,
-        kind,
-        at,
-        actor: who === null || who === undefined ? null : toWriter(who, "editor"),
-        label: typeof labelName === "string" ? labelName : null,
-        state: typeof v.state === "string" ? v.state : null,
-        commit: typeof oid === "string" ? oid : null,
-      },
-    ];
-  });
+/** timeline の 1 件。ほかの種類の出来事（コメント・コミットなど）は捨てる。node_id は GraphQL の ID と同じ */
+function toPullRequestActivity(item: unknown): PullRequestActivity[] {
+  const v = record(item);
+  const kind = ACTIVITY_KINDS[String(v.event)];
+  const review = kind === "PullRequestReview";
+  const at = review ? v.submitted_at : v.created_at;
+  if (kind === undefined || typeof v.node_id !== "string" || typeof at !== "string") return [];
+  const label = record(v.label).name;
+  return [
+    {
+      id: v.node_id,
+      kind,
+      at,
+      actor: restWriter(review ? v.user : v.actor, "editor"),
+      label: typeof label === "string" ? label : null,
+      state: review && typeof v.state === "string" ? v.state.toUpperCase() : null,
+      commit: kind === "MergedEvent" && typeof v.commit_id === "string" ? v.commit_id : null,
+    },
+  ];
 }
 
 /** コメントを読む上限。超えたら読み切れないとして、返事待ちの Issue を人に回す */

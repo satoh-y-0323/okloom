@@ -11,7 +11,7 @@
  *
  * 判定：
  * - expected（来るはず）：必須チェックがある、または条件なしで pull_request か作業ブランチへの push で動くワークフローがある。必須チェックは
- *   名前ごとに現れて終わるまで、ワークフローはワークフローごとに head のコミットの実行（`gh run list`）が現れて
+ *   名前ごとに現れて終わるまで、ワークフローはワークフローごとに head のコミットの実行が現れて
  *   完了するまで待つ
  * - none（来ないはず）：必須チェックが読めて空で、pull_request か作業ブランチへの push で動くワークフローも、外部の CI の定義もない。待たない。
  *   ワークフローは、動かないと読み取れたときだけ「動かない」に数える（読み取れなければ unknown。#453）
@@ -70,7 +70,7 @@ export type EventTrigger = {
 export type WorkflowTrigger = {
   /** リポジトリのルートからのパス */
   readonly file: string;
-  /** `gh run list` の workflowName と同じ名前（`name:` がなければファイルのパス） */
+  /** 実行の一覧の workflowName と同じ名前（`name:` がなければファイルのパス） */
   readonly name: string;
   /** `name:` を確かに読めない（name はファイルのパスで、実行の名前とは限らない） */
   readonly nameUnreadable?: boolean;
@@ -82,7 +82,7 @@ export type WorkflowTrigger = {
   readonly push?: EventTrigger;
 };
 
-/** head のコミットに付いたワークフローの実行（`gh run list --commit`） */
+/** head のコミットに付いたワークフローの実行 */
 export type WorkflowRun = {
   readonly workflowName: string;
   readonly event: string;

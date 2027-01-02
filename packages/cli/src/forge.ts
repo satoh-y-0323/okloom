@@ -289,7 +289,7 @@ export type LabelEvent = {
   readonly createdAt: string;
 };
 
-/** PR の操作の種類（GitHub の GraphQL の __typename の言葉） */
+/** PR の操作の種類（GitHub の GraphQL の __typename の言葉。REST の言葉は github.ts が直す） */
 export const PULL_REQUEST_ACTIVITY_KINDS = [
   "MergedEvent",
   "ClosedEvent",
@@ -302,7 +302,7 @@ export type PullRequestActivityKind = (typeof PULL_REQUEST_ACTIVITY_KINDS)[numbe
 
 /** PR にした操作 1 件 */
 export type PullRequestActivity = {
-  /** 置き場所での操作の ID（同じ操作を 2 度記録しないための鍵。GitHub は GraphQL のノード ID） */
+  /** 置き場所での操作の ID（同じ操作を 2 度記録しないための鍵。GitHub はノード ID） */
   readonly id: string;
   readonly kind: PullRequestActivityKind;
   readonly at: string;

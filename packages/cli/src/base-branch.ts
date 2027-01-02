@@ -6,7 +6,7 @@
  *
  * 1. 手元の `refs/remotes/origin/HEAD`（clone したリポジトリにはある。ネットワークを使わない）
  * 2. `git ls-remote --symref origin HEAD`（`git init` から push したリポジトリには 1 がない。git だけで origin に聞く）
- * 3. 置き場所の既定のブランチ（2 で origin の HEAD が読めないとき。GitHub は `gh repo view`、GitLab は `glab api` で聞く）
+ * 3. 置き場所の既定のブランチ（2 で origin の HEAD が読めないとき。GitHub は `gh api`、GitLab は `glab api` で聞く）
  *
  * origin がなければ探さない。見つけた方法を表示に使い、見つからないときだけ `--base` を求める。
  */
@@ -95,7 +95,7 @@ export function resolveBaseBranch(top: string, options: BaseBranchOptions = {}):
       source:
         forge.kind === "gitlab"
           ? "GitLab のプロジェクトの設定から（glab api）"
-          : "GitHub のリポジトリの設定から（gh repo view）",
+          : "GitHub のリポジトリの設定から（gh api）",
     };
   } catch (error) {
     // gh の失敗は 1 行目だけを示す（起動できないときの出力は長い）
