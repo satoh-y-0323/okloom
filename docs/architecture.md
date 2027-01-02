@@ -383,7 +383,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 ### GitHub とのやりとり（#493）
 
 - **呼び方**：利用者の `gh`（GitHub CLI）の `gh api` で、GitHub の REST API だけを呼ぶ。中で GraphQL を使う `gh issue`・`gh pr`・`gh repo view` は使わない。Claude の Cloud 環境のように、GraphQL を断って REST だけを通す場所でも動くようにするため。認証は gh に任せ、Okloom はトークンを持たない
-- **ホストとリポジトリ**：`github-host.ts` が、ホストもリポジトリの名前も origin の URL（ssh の別名は `ssh -G` で直す）から決める。`--repo` か環境変数 `GH_REPO`（`OWNER/REPO` か `HOST/OWNER/REPO`）があればそれを使う。`GH_HOST` と食い違うか、決められなければ、推測せずに止まって案内する。GitHub Enterprise も同じ。順番は `docs/decisions.md`「2027-01-02（#493）」
+- **ホストとリポジトリ**：`github-host.ts` が、ホストもリポジトリの名前も origin の URL（ssh の別名は `ssh -G` で直す）から決める。`--repo` か環境変数 `GH_REPO`（`OWNER/REPO` か `HOST/OWNER/REPO`、`https://HOST/OWNER/REPO`）があればそれを使う。`GH_HOST` と食い違うか、決められなければ、推測せずに止まって案内する。GitHub Enterprise も同じ。順番は `docs/decisions.md`「2027-01-02（#493）」
 - **例外**：Issue とコメントを書き換えた人の履歴の読み取りだけは GraphQL のまま（REST に履歴がない）。そのため、GraphQL を断る場所では `okloom run` の取り込みはまだ通らず、#494 で扱う
 - **断られたとき**：何をしようとしたか・呼び出し・GitHub の文を出して止まり、ほかの窓口で試し直さない。回数の上限（403・429）は、権限がない失敗と見分けられる文にする。GitHub の応答は、秘密を伏せてから切って出す
 - **自動マージ**：送る直前に PR を読み直し、開いていて、判定したコミットのままで、止められていないときだけ送る。REST の `sha` にも判定したコミットを渡すので、PR の先頭が違えば GitHub が断る。ブランチ保護で止められた PR は、来るはずの CI を待っていない間に 2 巡続いたら人に回す。REST にない `reviewDecision` の組み立てと、呼ぶ回数の見積もりは `docs/decisions.md`「2027-01-02（#493）」

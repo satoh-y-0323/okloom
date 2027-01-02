@@ -2,8 +2,8 @@
  * GitHub のどのホスト（github.com か GitHub Enterprise）の、どのリポジトリとやりとりするかを、1 か所で決める
  * （docs/decisions.md「#493」）。github.ts は、決めたホストをすべての `gh api` に `--hostname` で渡し、決めた名前をパスに書く。
  *
- * 1. 名指し（`--repo` か環境変数 GH_REPO。`[HOST/]OWNER/REPO`）があれば、名前はその値。ホストは、名指しのホスト →
- *    GH_HOST → origin のホスト → github.com の順
+ * 1. 名指し（`--repo` か環境変数 GH_REPO。`[HOST/]OWNER/REPO` か `https://HOST/OWNER/REPO`）があれば、
+ *    名前はその値。ホストは、名指しのホスト → GH_HOST → origin のホスト → github.com の順
  * 2. 名指しがなければ、ホストも名前も origin の URL から読む。URL は git が使う形（`url.*.insteadOf` で書き換えた後）で、
  *    ssh の別名は `ssh -G` で本当のホスト名にする
  * 3. origin のホストがループバックか IP アドレス・手元のパス・origin がないときは、origin を読めないものとして扱う
@@ -28,6 +28,20 @@ const HOST_NAME = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 /** ssh の設定に書く名前。`-` で始まるものは ssh の引数になるので受け付けない */
 const SSH_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const REPO_NAME = /^(?!\.{1,2}(?:\/|$))[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+
+/** 環境変数の値。Windows では名前の大文字小文字を区別しない（env を写したオブジェクトでは、区別して引かれるため） */
+export function envValue(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (platform !== "win32" || env[name] !== undefined) return env[name];
+  // 綴りの違う名前が並ぶときは、Node が子のプロセスに渡すものと同じく、並べて先に来るもの
+  const key = Object.keys(env)
+    .sort()
+    .find((key) => key.toUpperCase() === name && env[key] !== undefined);
+  return key === undefined ? undefined : env[key];
+}
 
 /** 小文字にし、ポートを除く。`ssh.github.com`・`www.github.com` などは、gh と同じく github.com にする */
 export function normalizeHost(host: string): string {
@@ -120,12 +134,11 @@ function readOrigin(options: GitHubTargetOptions): Origin | null {
 /** やりとりするホストとリポジトリ。決められなければ ForgeError */
 export function gitHubTarget(options: GitHubTargetOptions): GitHubTarget {
   const { env } = options;
-  const value = options.repo ?? (env.GH_REPO ?? "").trim();
+  const value = options.repo ?? (envValue(env, "GH_REPO") ?? "").trim();
   const named = value === "" ? null : parseNamed(value, options.repo !== undefined);
+  const hostName = (envValue(env, "GH_HOST") ?? "").trim();
   const configured =
-    (env.GH_HOST ?? "").trim() === ""
-      ? null
-      : checkedHost(normalizeHost(env.GH_HOST ?? ""), "環境変数 GH_HOST");
+    hostName === "" ? null : checkedHost(normalizeHost(hostName), "環境変数 GH_HOST");
   if (named !== null && named.host !== null) {
     return { host: agreed(configured, named.host, "名指ししたリポジトリ"), repo: named.repo };
   }
@@ -152,12 +165,19 @@ function parseNamed(
   value: string,
   option: boolean,
 ): { readonly host: string | null; readonly repo: string } {
-  const parts = value.split("/");
+  const web = /^https:\/\//i.test(value);
+  const what = option ? "リポジトリの名前" : "環境変数 GH_REPO";
+  // URL にはログインの情報が入っていることがあるので、中身は示さない
+  if (value.includes("@")) {
+    throw new ForgeError(`${what}に、ログインの情報（@ の前）を入れないでください。${REPO_GUIDE}`);
+  }
+  const remote = web ? parseRemote(value) : null;
+  const parts = (remote === null ? value : `${remote.host}/${remote.path}`).split("/");
   const host = parts.length === 3 ? normalizeHost(parts.shift() ?? "") : null;
   const repo = parts.join("/");
-  if (!REPO_NAME.test(repo) || (host !== null && !HOST_NAME.test(host))) {
+  if (!REPO_NAME.test(repo) || (web && host === null) || (host !== null && !HOST_NAME.test(host))) {
     throw new ForgeError(
-      `${option ? "リポジトリの名前" : "環境変数 GH_REPO"}が OWNER/REPO か HOST/OWNER/REPO の形ではありません: ${value}`,
+      `${what}が OWNER/REPO か HOST/OWNER/REPO、https://HOST/OWNER/REPO の形ではありません${web ? "" : `: ${value}`}`,
     );
   }
   return { host, repo };
@@ -180,8 +200,10 @@ function checkedHost(host: string, what: string): string {
  * トークンの値は読まず、あるかどうかだけを見る
  */
 export function requireNamedEnterpriseHost(host: string, env: NodeJS.ProcessEnv): void {
-  if (host === "github.com" || normalizeHost(env.GH_HOST ?? "") === host) return;
-  const token = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].find((name) => env[name]);
+  if (host === "github.com" || normalizeHost(envValue(env, "GH_HOST") ?? "") === host) return;
+  const token = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].find((name) =>
+    envValue(env, name),
+  );
   if (token === undefined) return;
   throw new ForgeError(
     `環境変数 ${token} を使って ${host} とやりとりするには、環境変数 GH_HOST に ${host} を指定してください`,

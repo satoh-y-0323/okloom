@@ -4,7 +4,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { gitHubTarget, sshHostNameOf } from "./github-host.ts";
+import {
+  envValue,
+  gitHubTarget,
+  requireNamedEnterpriseHost,
+  sshHostNameOf,
+} from "./github-host.ts";
 
 const cwd = mkdtempSync(join(tmpdir(), "okloom-github-host-"));
 after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -43,6 +48,7 @@ function target(origin: string | null, given: Given = {}, ssh = true): string {
   } catch (error) {
     assert.ok(asked.every((name) => !name.startsWith("-")));
     const message = error instanceof Error ? error.message : "";
+    assert.ok(!message.includes("secret"), message);
     return `止まる ${["GH_HOST", "GH_REPO"].filter((name) => message.includes(name)).join("・")}`;
   }
 }
@@ -101,7 +107,14 @@ test("名指し（--repo・GH_REPO）と GH_HOST：名前は名指しを使い�
     ["../app.git", { repo: "a/b" }, "github.com/a/b"],
     [null, { GH_REPO: "a/b" }, "github.com/a/b"],
     [hub, { GH_REPO: "a" }, "止まる GH_REPO"],
-    [hub, { GH_REPO: "https://github.com/a/b" }, "止まる GH_REPO"],
+    [hub, { GH_REPO: "https://github.com/a/b" }, "github.com/a/b"],
+    [hub, { repo: `https://${GHE}:8443/a/b.git` }, `${GHE}/a/b`],
+    [hub, { GH_REPO: `https://${GHE}/a/b/`, GH_HOST: "github.com" }, BOTH],
+    [hub, { GH_REPO: "https://github.com/a" }, "止まる GH_REPO"],
+    [hub, { GH_REPO: "https://github.com/a/b/c" }, "止まる GH_REPO"],
+    [hub, { GH_REPO: "https://me:secret@github.com/a/b" }, "止まる GH_REPO"],
+    [hub, { GH_REPO: "https://github.com/a/b?token=secret" }, "止まる GH_REPO"],
+    [hub, { repo: "https://secret@github.com/a/b" }, "止まる GH_REPO"],
     [hub, { GH_REPO: "../b" }, "止まる GH_REPO"],
   ];
   for (const [origin, given, expected] of cases) {
@@ -117,4 +130,16 @@ test("ssh を起動できなければ、点のある名前はそのまま使い�
   assert.equal(sshHostNameOf(output.join("\n")), "ssh.github.com");
   assert.equal(sshHostNameOf(output.join("\r\n")), "ssh.github.com");
   assert.equal(sshHostNameOf("host x\nhostkeyalias hostname y\n"), null);
+});
+
+test("環境変数の名前は、Windows では大文字小文字を区別せずに探す（#493）", () => {
+  const env = { gh_host: GHE, Gh_Enterprise_Token: "t" };
+  assert.equal(envValue(env, "GH_HOST", "win32"), GHE);
+  assert.equal(envValue(env, "GH_HOST", "linux"), undefined);
+  assert.equal(envValue({ gh_host: "b", GH_HOST: "a" }, "GH_HOST", "win32"), "a");
+  assert.equal(envValue({ gh_host: "b", Gh_Host: "a" }, "GH_HOST", "win32"), "a");
+  const ask = () => requireNamedEnterpriseHost("other.example.test", env);
+  if (process.platform === "win32") assert.throws(ask, /GH_ENTERPRISE_TOKEN.*GH_HOST/);
+  else assert.doesNotThrow(ask);
+  assert.doesNotThrow(() => requireNamedEnterpriseHost(GHE, env));
 });

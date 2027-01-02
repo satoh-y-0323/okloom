@@ -112,7 +112,7 @@ GitHub や GitLab を整える前に、手元の git のリポジトリだけで
 
 ### 2.5 GitHub の運用に移る
 
-1. リポジトリを GitHub に置き、`gh auth login` で、リポジトリへの書き込み権限のあるアカウントでログインする。Okloom は `origin` のリポジトリの Issue と PR を使います。`upstream` など別のリポジトリのものを使うときは、環境変数 `GH_REPO` に `OWNER/REPO`（GitHub Enterprise なら `HOST/OWNER/REPO`）を指定します。push 先は `origin` のままです
+1. リポジトリを GitHub に置き、`gh auth login` で、リポジトリへの書き込み権限のあるアカウントでログインする。Okloom は `origin` のリポジトリの Issue と PR を使います。`upstream` など別のリポジトリのものを使うときは、環境変数 `GH_REPO` に `OWNER/REPO`（GitHub Enterprise なら `HOST/OWNER/REPO`）か、リポジトリの `https://` の URL を指定します。push 先は `origin` のままです
 2. プロジェクト層（リポジトリの地図の CLAUDE.md・verify スキル・`.okloom/config.json`）を入れる PR を作り、中身を確かめてマージする
 
    ```sh

@@ -3977,9 +3977,12 @@ Claude の Cloud 環境は、セッションの中の GitHub の GraphQL を断�
 
 | 場面 | 名前 | ホスト |
 |---|---|---|
-| 名指し（`--repo` か環境変数 `GH_REPO`。`OWNER/REPO` か `HOST/OWNER/REPO`）がある | 名指しの値 | 名指しのホスト → `GH_HOST` → origin のホスト → github.com の順 |
+| 名指し（`--repo` か環境変数 `GH_REPO`。`OWNER/REPO` か `HOST/OWNER/REPO`、`https://HOST/OWNER/REPO`）がある | 名指しの値 | 名指しのホスト → `GH_HOST` → origin のホスト → github.com の順 |
 | 名指しがない | origin の URL のパス（`.git` はあってもなくてもよい） | origin の URL のホスト |
 
+- 名指しの URL にログインの情報が入っていれば断る
+- 環境変数の名前は、Windows では大文字小文字を区別せずに探す
+- `okloom security --fix` がフォークに PR を作るときは、アドバイザリーを読んだホストまで名指しする
 - 名指しがなく、origin の URL のパスがちょうど `OWNER/REPO` でなければ、止まって `GH_REPO` を案内する
 - origin のホストがループバックか IP アドレスのとき・origin が手元のパスのとき・origin がないときは、origin を読めないものとして扱う。名指しがなければ、止まって `GH_HOST` と `GH_REPO` を案内する
 - `GH_HOST` が、名指しのホスト（なければ、読めた origin のホスト）と違えば、どちらかを選ばずに止まる

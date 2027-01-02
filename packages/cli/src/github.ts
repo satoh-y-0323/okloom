@@ -68,7 +68,7 @@ export class GitHubError extends ForgeError {
 export type GitHubOptions = {
   /** gh を動かすディレクトリ（リポジトリの中）。repo も GH_REPO もなければ、ここの origin から対象のリポジトリを決める */
   readonly cwd: string;
-  /** 対象のリポジトリ（`OWNER/REPO`）。省略時は GH_REPO か origin から決める（github-host.ts） */
+  /** 対象のリポジトリ（`OWNER/REPO` か `HOST/OWNER/REPO`、`https://HOST/OWNER/REPO`）。省略時は GH_REPO か origin から決める（github-host.ts） */
   readonly repo?: string | undefined;
   readonly env?: NodeJS.ProcessEnv;
   /**
@@ -187,6 +187,11 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
 
   #host(): string {
     return this.#target().host;
+  }
+
+  /** 同じホストの別のリポジトリを、ホストまで名指しする形（`HOST/OWNER/REPO`）にする */
+  onSameHost(fullName: string): string {
+    return `${this.#host()}/${fullName}`;
   }
 
   /** gh を動かし、標準出力を返す。失敗したら、何をしようとしたか（what）を添えた GitHubError */

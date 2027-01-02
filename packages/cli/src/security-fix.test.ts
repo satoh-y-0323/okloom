@@ -99,6 +99,7 @@ test("封じた環境：GitHub のトークンを除き、gh の設定・git の
       PATH: "p",
       GH_TOKEN: "t1",
       GITHUB_TOKEN: "t2",
+      gh_enterprise_token: "t3",
       GIT_CONFIG_COUNT: "1",
       GIT_CONFIG_KEY_0: "core.autocrlf",
       GIT_CONFIG_VALUE_0: "false",
@@ -107,6 +108,7 @@ test("封じた環境：GitHub のトークンを除き、gh の設定・git の
   );
   assert.equal(env.GH_TOKEN, undefined);
   assert.equal(env.GITHUB_TOKEN, undefined);
+  assert.equal(env.gh_enterprise_token, undefined);
   assert.equal(env.PATH, "p");
   assert.equal(env.GH_CONFIG_DIR, "/tmp/empty");
   assert.equal(env.GIT_TERMINAL_PROMPT, "0");

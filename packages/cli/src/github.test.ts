@@ -202,6 +202,14 @@ test("ラベルの直し方：対象のリポジトリを付けたコマンド�
     "gh issue edit 7 --repo ghe.example.test/o/r --remove-label okloom:in-progress",
   );
   assert.equal(repo.labelFix({ issue: 7 }, { add: ["a;b"] }), null);
+  assert.equal(
+    new GitHub({
+      cwd: process.cwd(),
+      env: { ...process.env, GH_HOST: "" },
+      repo: "ghe.example.test/o/r",
+    }).onSameHost("o/fork"),
+    "ghe.example.test/o/fork",
+  );
 });
 
 // ---- REST の応答を決めて確かめる（#493） ----
