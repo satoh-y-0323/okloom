@@ -62,6 +62,11 @@ test("リモートの URL から、ホストとプロジェクトのパスを読
 test("置き場所の種類は、git の設定 okloom.forge、なければ origin のホスト（gitlab.com）で決め、ほかは GitHub", () => {
   assert.equal(detectForge(repo("gitlab-com", "git@gitlab.com:group/app.git")).kind, "gitlab");
   assert.equal(detectForge(repo("github-com", "https://github.com/o/r.git")).kind, "github");
+  // .git の付かない URL（Claude の Cloud 環境の origin の形）も同じに読む
+  assert.deepEqual(detectForge(repo("github-com-bare", "https://github.com/o/r")).origin, {
+    host: "github.com",
+    path: "o/r",
+  });
   assert.equal(detectForge(repo("no-origin", null)).kind, "github");
   const selfHosted = repo("self-hosted", "https://git.example.test/g/app.git", "gitlab");
   assert.deepEqual(detectForge(selfHosted), {

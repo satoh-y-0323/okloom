@@ -43,10 +43,10 @@ test("okloom dashboard：実行記録と置き場所から、チームのペー�
   const first = s.run();
   assert.equal(first.status, 0, first.detail);
 
-  // Issue 2：bob が 2 回続けて人に回す
+  // Issue 3（2 は PR の番号）：bob が 2 回続けて人に回す
   s.setState((state) => {
     state.viewer = "bob";
-    state.issues.push(issueOf(2, "二つ目"));
+    state.issues.push(issueOf(3, "二つ目"));
   });
   const second = s.run();
   assert.equal(second.status, 1, second.detail);
@@ -102,7 +102,7 @@ test("okloom dashboard：実行記録と置き場所から、チームのペー�
   assert.equal(d.outcomes.costUsd.total, 2.25);
   assert.deepEqual(
     d.stuck.items.map((i) => [i.number, i.consecutiveFailures, i.lastCause]),
-    [[2, 2, "worker.no_changes"]],
+    [[3, 2, "worker.no_changes"]],
   );
   assert.deepEqual(
     d.people.map((p) => [

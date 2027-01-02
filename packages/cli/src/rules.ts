@@ -96,7 +96,7 @@ okloom rules check  承認された自作のチェックを動かす（okloom ru
 オプション:
   --root <dir>    プロジェクトのディレクトリ（既定は今のディレクトリ）
   --base <branch> PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
-  --repo <o/r>    PR を作るリポジトリ（既定は gh が origin から決める）
+  --repo <o/r>    PR を作るリポジトリ（既定は環境変数 GH_REPO か origin から決める）
   --run           計画どおりに振り分けて PR を作る
   -h, --help      この説明を表示する
 `;

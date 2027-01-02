@@ -17,6 +17,7 @@ import {
   MERGE_RESULT_READS,
   mergeTimingFromEnv,
   nextMergeStep,
+  notReadyReason,
   readCiExpectation,
   readMergeResult,
   TAKEOVER_SUFFIX,
@@ -119,12 +120,49 @@ test("GitHub が head を反映するまで・マージできるかわかるま�
   assert.equal(nextMergeStep(view({ mergeStateStatus: "UNKNOWN" }), settled).kind, "wait");
   assert.equal(nextMergeStep(view({ mergeStateStatus: "BLOCKED" }), settled).kind, "wait");
   assert.equal(nextMergeStep(view({ mergeStateStatus: MERGE_IN_PROGRESS }), settled).kind, "wait");
-  const review = nextMergeStep(
-    view({ mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" }),
-    settled,
-  );
-  assert.equal(review.kind, "hand_off");
-  if (review.kind === "hand_off") assert.equal(review.outcome, "escalated");
+});
+
+test("ブランチ保護に止められた PR は、待つ CI がなく 2 巡続いたときだけ人に回す。変更の要求ならすぐ回す（#493）", () => {
+  const blocked = (reviewDecision: string, extra: object = {}) =>
+    nextMergeStep(view({ mergeStateStatus: "BLOCKED", reviewDecision }), { ...settled, ...extra });
+  const first = blocked("REVIEW_REQUIRED");
+  assert.equal(first.kind === "wait" && first.protection, true);
+  const second = blocked("REVIEW_REQUIRED", { protectedBefore: true });
+  assert.deepEqual([second.kind, "outcome" in second && second.outcome], ["hand_off", "escalated"]);
+  const ci = { kind: "wait", reason: "CI を待っています" };
+  assert.deepEqual(blocked("REVIEW_REQUIRED", { protectedBefore: true, ci }), ci);
+  // 来るかが分からないだけの CI は待たずに数える
+  const unsure = { protectedBefore: true, ci: { ...ci, uncertain: true } };
+  assert.equal(blocked("REVIEW_REQUIRED", unsure).kind, "hand_off");
+  assert.equal(blocked("CHANGES_REQUESTED", { ci }).kind, "hand_off");
+});
+
+test("マージの操作を送る直前に、開いていて head とベースが同じで、止められていないことを確かめる（#493）", () => {
+  const expected = {
+    headCommit: view().headRefOid,
+    baseBranch: view().baseRefName,
+    mergeStateStatus: "CLEAN",
+  };
+  for (const mergeStateStatus of ["CLEAN", "UNSTABLE", "HAS_HOOKS"]) {
+    const same = notReadyReason(view({ mergeStateStatus }), { ...expected, mergeStateStatus });
+    assert.equal(same, null, mergeStateStatus);
+  }
+  const blocked = { ...expected, mergeStateStatus: "BLOCKED" };
+  assert.notEqual(notReadyReason(view({ mergeStateStatus: "BLOCKED" }), blocked), null);
+  const changed = [
+    { mergeStateStatus: "UNSTABLE" },
+    { mergeStateStatus: "BLOCKED" },
+    { mergeStateStatus: "UNKNOWN" },
+    { mergeStateStatus: "BEHIND" },
+    { state: "CLOSED" },
+    { headRefOid: "b".repeat(40) },
+    { baseRefName: "other" },
+    { isDraft: true },
+    { labels: ["okloom:needs-review"] },
+  ];
+  for (const extra of changed) {
+    assert.match(notReadyReason(view(extra), expected) ?? "", /変わっていました/);
+  }
 });
 
 test("ベースが進んで取り込みが要る（BEHIND・DIRTY）なら、取り込み直す", () => {
@@ -542,13 +580,22 @@ test("マージの操作を送った後の結末：緊急停止と記録する�
   const commit = run(["rev-parse", "HEAD"]);
   const issue = { title: "t", body: "b", state: "OPEN", labels: [] };
 
-  /** failed：マージの操作が失敗で返る。reads：その後の PR の読み取りごとの状態（最後のものが続く） */
+  /** failed：マージの操作が失敗で返る。reads：その後の PR の読み取りごとの状態（最後のものが続く）。before：送る直前の読み取りごとの状態（なくなれば送ってよい） */
   const outcomeOf = async (
     failed: boolean,
     stop: string | null,
     reads: readonly Partial<PullRequestView>[],
+    before: readonly Partial<PullRequestView>[] = [],
+    /** 待つ間の読み取りごとの状態（最後のものが続く）と、必須チェックを読めるか */
+    waiting: {
+      readonly views?: readonly Partial<PullRequestView>[];
+      readonly required?: () => string[];
+    } = {},
   ) => {
+    const { views = [{}], required = () => [] } = waiting;
+    let looked = 0;
     let sent = false;
+    let peeks = 0;
     let read = 0;
     let halted = 0;
     const comments: string[] = [];
@@ -579,10 +626,16 @@ test("マージの操作を送った後の結末：緊急停止と記録する�
       halted: () => halted++,
       output: { stdout: () => {}, stderr: () => {} },
       forge: {
-        ci: { requiredStatusChecks: () => [], definitions: GITHUB_ACTIONS, workflowRuns: () => [] },
+        ci: { requiredStatusChecks: required, definitions: GITHUB_ACTIONS, workflowRuns: () => [] },
         issueContent: () => issue,
-        viewPullRequest: () => {
-          const now = sent ? reads[Math.min(read++, reads.length - 1)] : {};
+        viewPullRequest: () =>
+          view({
+            headRefOid: commit,
+            checks: [],
+            ...views[Math.min(looked++, views.length - 1)],
+          }),
+        peekPullRequest: () => {
+          const now = sent ? reads[Math.min(read++, reads.length - 1)] : before[peeks++];
           return view({ headRefOid: commit, checks: [], ...now });
         },
         mergePullRequest: () => {
@@ -594,12 +647,36 @@ test("マージの操作を送った後の結末：緊急停止と記録する�
         commentPullRequest: (_: string, body: string) => comments.push(body),
       },
     } as unknown as AutoMergeOptions);
-    return { result, halted, issueLabels, comment: comments.join("\n") };
+    return { result, halted, sent, peeks, looked, issueLabels, comment: comments.join("\n") };
   };
 
-  const closed = await outcomeOf(true, "合図", [{}, { state: "CLOSED" }]);
+  // 送る直前に止められていれば送らずに待ち、送ってよい状態になってから送る（#493）
+  const blocked = { mergeStateStatus: "BLOCKED" };
+  const closed = await outcomeOf(true, "合図", [{}, { state: "CLOSED" }], [blocked, blocked]);
+  assert.deepEqual([closed.sent, closed.peeks], [true, 3]);
   assert.deepEqual([closed.result.status, closed.halted], ["stopped", 0], closed.comment);
   assert.match(closed.result.reason ?? "", /閉じられていました/);
+
+  // 読み直した状態が、その巡で先に読んだものと違えば、次の巡で判断し直す
+  const changed = { mergeStateStatus: "UNSTABLE" };
+  const again = await outcomeOf(true, "合図", [{}, { state: "CLOSED" }], [changed]);
+  assert.deepEqual([again.sent, again.peeks, again.looked], [true, 2, 2]);
+
+  // ブランチ保護で止められたままなら、CI が来るかが分からなくても 2 巡で人に回す。間に変われば数え直す
+  const held = { mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" };
+  const unreadable = (): string[] => {
+    throw new ForgeError("HTTP 403");
+  };
+  const unknown = { mergeStateStatus: "UNKNOWN" };
+  for (const [views, required, rounds] of [
+    [[held], () => [], 2],
+    [[held], unreadable, 2],
+    [[held, unknown, held], () => [], 4],
+  ] as const) {
+    const handed = await outcomeOf(true, null, [{}], [], { views, required });
+    assert.deepEqual([handed.sent, handed.looked], [false, rounds], handed.comment);
+    assert.match(handed.result.reason ?? "", /ブランチ保護でマージが止められています/);
+  }
 
   const other = { state: "MERGED", headRefOid: "b".repeat(40), mergeCommit: "c".repeat(40) };
   const elsewhere = await outcomeOf(true, "合図", [{}, other]);

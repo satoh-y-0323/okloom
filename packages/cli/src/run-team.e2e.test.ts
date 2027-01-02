@@ -277,7 +277,7 @@ test("チーム：--assignee で、自分の担当の Issue だけを取り込�
   t.gh(
     state.issues.map((i) => (i.number === 2 ? { ...i, assignees: ["alice"] } : i)),
     "alice",
-    [{ args: ["issue", "edit", "2"], stderr: "HTTP 502", exitCode: 1 }],
+    [{ on: "issue edit", target: "2", stderr: "HTTP 502", exitCode: 1 }],
   );
   const result = t.alice.run({ [keyOf(4)]: [worker(3, "alice"), evaluator] }, [
     "--assignee",

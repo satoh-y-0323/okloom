@@ -200,7 +200,7 @@ test("ラベルの一覧を読めなくても okloom stop は止める。知ら�
   const f = fixture("labels-unread");
   f.gh({
     issues: [issue(1)],
-    failOnce: [{ args: ["label", "list"], stderr: "HTTP 502: Bad Gateway", exitCode: 1 }],
+    failOnce: [{ on: "label list", stderr: "HTTP 502: Bad Gateway", exitCode: 1 }],
   });
   const stop = f.okloom(["stop", "--reason", "本番で障害"]);
   assert.equal(stop.status, 0, stop.detail);

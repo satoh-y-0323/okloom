@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { MAX_COMMIT_READS } from "./forge.ts";
 import { GitHub } from "./github.ts";
-import { GitLab, MAX_COMMIT_READS } from "./gitlab.ts";
+import { GitLab } from "./gitlab.ts";
 
 const work = mkdtempSync(join(tmpdir(), "okloom-commit-pr-"));
 after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }));

@@ -49,6 +49,7 @@ import {
   type LabelTarget,
   labelFixCommand,
   labelsUnreadNotice,
+  MAX_COMMIT_READS,
   MERGE_IN_PROGRESS,
   type MergeRequest,
   type NewIssue,
@@ -57,6 +58,7 @@ import {
   type OutgoingText,
   type PullRequestActivity,
   type PullRequestCheck,
+  type PullRequestPeek,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
@@ -111,8 +113,6 @@ export function isGitLabUsername(name: string): boolean {
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GLAB_TIMEOUT_MS = 120_000;
 const PER_PAGE = 100;
-/** コミットごとに MR を読む回数の上限（1 件 3 秒ほどなので、長くて 5 分） */
-export const MAX_COMMIT_READS = 100;
 /** 開いている Issue を読む上限（GitHub と同じ 200 件） */
 const ISSUE_PAGES = 2;
 /** 開いている MR を読む上限（GitHub と同じ 1000 件） */
@@ -929,6 +929,11 @@ export class GitLab implements RawForge, ForgeCi {
       checks,
       mergeCommit: mergeCommitOf(mr),
     };
+  }
+
+  /** マージリクエスト 1 件の読み取りに、パイプラインも承認の状態も入っているので、同じ読み方でよい */
+  peekPullRequest(pr: string): PullRequestPeek {
+    return this.viewPullRequest(pr);
   }
 
   pullRequestTimeline(pr: string): PullRequestTimeline {

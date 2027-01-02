@@ -37,6 +37,7 @@ import {
   type NewPullRequest,
   type OutgoingText,
   type PullRequestActivity,
+  type PullRequestPeek,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
@@ -571,6 +572,10 @@ export class LocalForge implements RawForge {
       return created;
     });
     return pull.url;
+  }
+
+  peekPullRequest(url: string): PullRequestPeek {
+    return this.viewPullRequest(url);
   }
 
   viewPullRequest(url: string): PullRequestView {

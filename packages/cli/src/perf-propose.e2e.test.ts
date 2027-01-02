@@ -30,7 +30,7 @@ import { CLAUDE_RECORD_FILE, LOGS_DIR, PROFILE_DIR, PROPOSALS_FILE } from "./per
 import { withRealPath } from "./real-path.ts";
 import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
-import type { FakeGhState } from "./testing/fake-gh.ts";
+import type { FakeGhCall, FakeGhState } from "./testing/fake-gh.ts";
 
 const pluginDir = fileURLToPath(new URL("../../../plugin", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
@@ -176,10 +176,7 @@ function ghCreates(fixture: Fixture): number {
   return readFileSync(file, "utf8")
     .split("\n")
     .filter(Boolean)
-    .filter((line) => {
-      const args = (JSON.parse(line) as { args: string[] }).args;
-      return args[0] === "issue" && args[1] === "create";
-    }).length;
+    .filter((line) => (JSON.parse(line) as FakeGhCall).op === "issue create").length;
 }
 
 /** 実行の記録の置き場所（ただ 1 つの実行） */

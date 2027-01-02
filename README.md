@@ -42,7 +42,7 @@ okloom init --project-layer --run      # open a PR with CLAUDE.md, a verify skil
 
 Notes on these steps:
 
-- `--project-layer --run` opens its PR against the default branch of `origin`. If `refs/remotes/origin/HEAD` is missing (for example, a repository created with `git init` and pushed), Okloom asks the remote (`git ls-remote`) and then GitHub (`gh repo view`), and prints how it found the branch. Pass `--base <branch>` only when none of these works. `okloom rules` and `okloom misses` do the same.
+- `--project-layer --run` opens its PR against the default branch of `origin`. If `refs/remotes/origin/HEAD` is missing (for example, a repository created with `git init` and pushed), Okloom asks the remote (`git ls-remote`) and then GitHub (`gh api`), and prints how it found the branch. Pass `--base <branch>` only when none of these works. `okloom rules` and `okloom misses` do the same.
 - If `.okloom/config.json` cannot be made from the report (for example, no check command passes), `--project-layer --run` opens no PR and exits with an error that lists the failing commands. Fix them and run `okloom init --commands --run` again.
 - `--commands --run` and `--baseline --run` format the JSON files they rewrite with your project's formatter (the command they found that rewrites files), so you can commit them as they are.
 
@@ -231,7 +231,7 @@ okloom init --project-layer --run      # CLAUDE.md・verify スキル・.okloom/
 
 各段の注意：
 
-- `--project-layer --run` は、origin の既定のブランチをベースに PR を作ります。`refs/remotes/origin/HEAD` がない（`git init` してから push したリポジトリなど）ときは、origin（`git ls-remote`）、次に GitHub（`gh repo view`）に問い合わせ、見つけた方法を表示します。どれでもわからないときだけ `--base <branch>` で指定します。`okloom rules`・`okloom misses`・`okloom incident-cases`・`okloom run` も同じです。
+- `--project-layer --run` は、origin の既定のブランチをベースに PR を作ります。`refs/remotes/origin/HEAD` がない（`git init` してから push したリポジトリなど）ときは、origin（`git ls-remote`）、次に GitHub（`gh api`）に問い合わせ、見つけた方法を表示します。どれでもわからないときだけ `--base <branch>` で指定します。`okloom rules`・`okloom misses`・`okloom incident-cases`・`okloom run` も同じです。
 - 報告から `.okloom/config.json` を作れない（通る check がないなど）ときは、`--project-layer --run` は PR を作らずに、通らなかったコマンドを示して失敗で終わります。直してから `okloom init --commands --run` をやり直します。
 - `--commands --run` と `--baseline --run` は、書き直した JSON をプロジェクトの整形のコマンド（見つけたコマンドのうちファイルを書き換えるもの）で整えます。そのままコミットできます。
 

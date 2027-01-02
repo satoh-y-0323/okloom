@@ -495,7 +495,7 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --base <branch>  ベースブランチ（既定: ${REMOTE} の既定のブランチ。refs/remotes/${REMOTE}/HEAD がなければ git ls-remote・gh で調べる）
-  --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --repo <o/r>     Issue を読むリポジトリ（既定: 環境変数 GH_REPO か origin から決める）
   --assignee <who> 担当者で絞って取り込む。<who> はログイン名か @me（gh・glab でログインしている人）。
                    担当者のいない Issue と、ほかの人だけの担当の Issue は取り込まない（--local では使えない）
   --no-merge       PR を作るところで止め、自動マージしない
@@ -1700,7 +1700,7 @@ export function reportRunFailure(input: {
     | "labelFix"
     | "comment"
     | "issueComments"
-    | "viewPullRequest"
+    | "peekPullRequest"
     | "addPullRequestLabels"
     | "commentPullRequest"
   >;
@@ -1730,7 +1730,7 @@ export function reportRunFailure(input: {
   }
   // 閉じた・マージ済みの PR と、もう人に回してある PR には書かない。読めなければ、書いておく
   try {
-    const view = readAgain(() => forge.viewPullRequest(pullRequest));
+    const view = readAgain(() => forge.peekPullRequest(pullRequest));
     if (view.state !== "OPEN" || view.labels.includes(LABEL_NEEDS_REVIEW)) return;
   } catch (error) {
     output.stderr(`okloom: PR の状態を読めませんでした: ${messageOf(error)}\n`);
@@ -4851,7 +4851,7 @@ ${LABEL_QUARANTINED} は外してから取り込む。書き手の権限と見�
                    やり直す。ほかの okloom run が動いていないことを確かめてから使う。--clean と一緒なら、
                    コミットされていない変更があっても worktree を消す
   --base <branch>  ベースブランチ（既定: 前の実行のベースブランチ）
-  --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --repo <o/r>     Issue を読むリポジトリ（既定: 環境変数 GH_REPO か origin から決める）
   --no-merge       PR を作るところで止め、自動マージしない
   --local          お試しモードの実行をやり直す（okloom run --local）
   -h, --help       この説明を表示する

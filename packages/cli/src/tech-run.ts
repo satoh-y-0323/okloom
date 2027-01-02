@@ -133,7 +133,7 @@ export const TECH_HELP = `使い方: okloom tech [オプション]
   --issue <番号>   この Issue だけを進める
   --project <dir>  リポジトリのルートから見たプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --base <branch>  PR のベースのブランチ（既定: origin の既定のブランチ）
-  --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --repo <o/r>     Issue を読むリポジトリ（既定: 環境変数 GH_REPO か origin から決める）
   -h, --help       この説明を表示する
 
 環境変数は okloom run と同じ（okloom run --help）。お試しモード（--local）では使えない。

@@ -90,7 +90,7 @@ okloom misses --run  origin のベースのブランチから一時的な worktr
 オプション:
   --root <dir>    プロジェクトのディレクトリ（既定は今のディレクトリ）
   --base <branch> PR のベースと、リバートを探すブランチ（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
-  --repo <o/r>    PR を読み書きするリポジトリ（既定は gh が origin から決める）
+  --repo <o/r>    PR を読み書きするリポジトリ（既定は環境変数 GH_REPO か origin から決める）
   --run           案を作り、反証して PR を作る
   -h, --help      この説明を表示する
 

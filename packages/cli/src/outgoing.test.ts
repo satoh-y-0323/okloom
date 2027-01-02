@@ -40,8 +40,17 @@ function callWrites(forge: ReturnType<typeof openForge>, pr: string): void {
   forge.mergePullRequest(pr, { headCommit: "0".repeat(40), body: `mb ${NASTY}` });
 }
 
-/** 受け取った引数と標準入力を 1 行ずつ残し、決まった答えを返す偽のコマンド */
-function recorder(name: string, answer: string): { command: string; log: string } {
+/** 偽の gh の答え。どの読み書きの応答としても読める 1 つの JSON にする */
+const GH_ANSWER = JSON.stringify({
+  full_name: "example/repo",
+  html_url: "https://github.com/example/repo/pull/1",
+  number: 1,
+  state: "open",
+  labels: [],
+});
+
+/** 受け取った引数と標準入力を 1 行ずつ残し、決まった答え（Issue の一覧なら list）を返す偽のコマンド */
+function recorder(name: string, answer: string, list = answer): { command: string; log: string } {
   const command = join(root, `${name}.mjs`);
   const log = join(root, `${name}.jsonl`);
   writeFileSync(
@@ -50,7 +59,7 @@ function recorder(name: string, answer: string): { command: string; log: string 
 let input = "";
 try { input = readFileSync(0, "utf8"); } catch {}
 appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), input }) + "\\n");
-process.stdout.write(${JSON.stringify(answer)});
+process.stdout.write(process.argv[3]?.includes("/issues?") ? ${JSON.stringify(list)} : ${JSON.stringify(answer)});
 `,
   );
   return { command, log };
@@ -64,6 +73,9 @@ function assertClean(log: string, writes: number): string {
     .flatMap((call) => [...call.args, call.input])
     .filter((text) => text.includes("a.ts:3"));
   const all = sent.join("\n");
+  for (const kind of ["comment", "it", "ib", "pt", "pb", "pc", "mb"]) {
+    assert.ok(all.includes(`${kind} [REDACTED:APP_TOKEN]`), `${kind} が届いていない: ${all}`);
+  }
   assert.ok(sent.length >= writes, all);
   assert.ok(!all.includes(SECRET), all);
   assert.ok(!all.includes("@octocat"), all);
@@ -75,14 +87,15 @@ function assertClean(log: string, writes: number): string {
 }
 
 test("GitHub に書く題名・本文・コメント・マージのメッセージは、すべて伏せる処理を通る（#440）", () => {
-  const { command, log } = recorder("gh", "https://github.com/example/repo/pull/1\n");
+  const { command, log } = recorder("gh", GH_ANSWER);
   const forge = openForge({
     kind: "github",
     cwd: repo,
     env: { ...process.env, ...env, OKLOOM_GH: command },
   });
   callWrites(forge, "https://github.com/example/repo/pull/1");
-  assertClean(log, 7);
+  // 題名と本文は、1 回の本文の JSON で送る
+  assertClean(log, 5);
 });
 
 test("GitLab に書く題名・本文・コメント・マージのメッセージは、すべて伏せる処理を通る（#440）", () => {
@@ -110,7 +123,7 @@ test("手元の置き場所に書くコメントも、伏せる処理を通る�
 
 test("調査キットの設定で認証情報と書いた環境変数の値は、口を開いた後に読んだ設定のものも伏せる", () => {
   const value = ["log", "in"].join("-x9-");
-  const { command, log } = recorder("gh-credential", "https://github.com/example/repo/pull/1\n");
+  const { command, log } = recorder("gh-credential", GH_ANSWER);
   const forge = openForge({
     kind: "github",
     cwd: repo,
@@ -454,12 +467,13 @@ test("上限を超える本文は切り、隠し印は残す。終わりのな�
 test("Okloom が作った Issue を読むときは、入れた空白を除き、印の形は直したままにする", () => {
   const { command } = recorder(
     "gh-read",
+    GH_ANSWER,
     JSON.stringify([
       {
         number: 1,
         title: markdown("@a/b"),
         body: markdown("@a/b <!-- okloom:x -->"),
-        url: "u",
+        html_url: "u",
         labels: [],
       },
     ]),

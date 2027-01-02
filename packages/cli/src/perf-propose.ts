@@ -96,7 +96,7 @@ okloom perf propose --run  origin のベースのブランチの最新から一�
 オプション:
   --root <dir>    プロジェクトのディレクトリ（既定は今のディレクトリ）
   --base <branch> プロファイラーを動かすブランチ（既定は origin の既定のブランチ）
-  --repo <o/r>    Issue を作るリポジトリ（既定は gh が origin から決める）
+  --repo <o/r>    Issue を作るリポジトリ（既定は環境変数 GH_REPO か origin から決める）
   --max <数>      1 回で作る Issue の数の上限（1〜${MAX_PROPOSALS}。既定 ${DEFAULT_PROPOSALS}）
   --local         お試しモード。いまは Issue を作れないので、理由を示して止まる
   --run           プロファイラーを動かし、案を作って Issue にする

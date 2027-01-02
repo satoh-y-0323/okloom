@@ -193,10 +193,20 @@ export function missesScenario(issues: FakeGhIssue[], escalatePaths: readonly st
   /** 人が偽の gh で PR をマージする */
   const humanMerge = (file: string) => {
     const pr = pullRequestOf(file);
+    const sha = git(["rev-parse", `refs/heads/${pr.head}`], remote);
+    const input = JSON.stringify({ sha, merge_method: "squash", commit_message: "人がマージ" });
     const merged = spawnSync(
       process.execPath,
-      [fakeGh, "pr", "merge", pr.url, "--squash", "--body-file", "-"],
-      { cwd: user, encoding: "utf8", input: "人がマージ", env },
+      [
+        fakeGh,
+        "api",
+        "--method",
+        "PUT",
+        `repos/example/repo/pulls/${pr.number}/merge`,
+        "--input",
+        "-",
+      ],
+      { cwd: user, encoding: "utf8", input, env },
     );
     assert.equal(merged.status, 0, merged.stderr);
   };

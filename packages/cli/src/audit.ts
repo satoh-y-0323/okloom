@@ -928,7 +928,7 @@ export type SyncResult = {
 export type ActivityReader = {
   /** 置き場所の種類（した人の書き方に使う。なければ GitHub） */
   readonly kind?: "github" | "gitlab" | "local" | undefined;
-  /** PR ごとの操作か、読めなかった理由（forge.ts。まとめて読み、PR の数だけ gh を起動しない） */
+  /** PR ごとの操作か、読めなかった理由（forge.ts） */
   readonly pullRequestActivities: (
     prs: readonly string[],
   ) => ReadonlyMap<string, PullRequestActivity[] | ForgeError>;

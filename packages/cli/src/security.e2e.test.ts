@@ -2,7 +2,7 @@
  * ビルドした CLI（dist/okloom.js）の `okloom security <GHSA ID>` を、偽の gh（アドバイザリーと一時的な非公開フォークを
  * 状態に置く）と偽の claude で動かし、事案の中身が公開の場所に出ないことを確かめる（docs/decisions.md「M6 #205」）。
  *
- * - gh は読むだけ（GET の gh api と gh repo view）しか呼ばれず、Issue・PR・コメント・ラベルは変わらない
+ * - gh は読むだけ（GET の gh api）しか呼ばれず、Issue・PR・コメント・ラベルは変わらない
  * - origin とリポジトリのブランチ名・コミットのメッセージに、アドバイザリーの中身の断片が出ない。作業ツリーも変わらない
  * - 下書きは git の共通ディレクトリの下の okloom/security/<GHSA ID>/<実行 ID>/ にだけ書き、非公開フォークの名前を含む
  * - claude は Read・Grep・Glob だけで起動され、秘密らしいファイルの読み取りは hook が止めて同じ置き場所に記録する

@@ -54,6 +54,7 @@ import {
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
   MERGE_IN_PROGRESS,
+  type PullRequestPeek,
   type PullRequestView,
 } from "./forge.ts";
 import { settlePullRequest } from "./forge-writes.ts";
@@ -317,7 +318,8 @@ function sleep(ms: number): Promise<void> {
 
 export type MergeStep =
   | { readonly kind: "merge" }
-  | { readonly kind: "wait"; readonly reason: string }
+  /** protection は、来るはずの CI を待っていないのにブランチ保護で止められているとき。次の巡も同じなら人に回す */
+  | { readonly kind: "wait"; readonly reason: string; readonly protection?: true }
   /** ベースが進んで、PR がベースの先端を含まなくなった */
   | { readonly kind: "base_moved" }
   /** 人が止めた（ラベル・閉じた・下書き・人がマージした） */
@@ -330,7 +332,8 @@ export type MergeStep =
 
 /**
  * PR の状態から、次にすることを決める。headCommit は push した（判定した）コミット、baseBranch は実行の対象のブランチ、ci は来るはずの CI が
- * そろって終わったか（ci-expectation.ts の ciProgress）
+ * そろって終わったか（ci-expectation.ts の ciProgress）、protectedBefore は、前の巡も同じ head でブランチ保護に止められていたか
+ * （置き場所がマージできるかを決め直すのは、チェックが終わるより遅れることがある）
  */
 export function nextMergeStep(
   view: PullRequestView,
@@ -338,6 +341,7 @@ export function nextMergeStep(
     readonly headCommit: string;
     readonly baseBranch: string;
     readonly ci: CiProgress;
+    readonly protectedBefore?: boolean;
   },
 ): MergeStep {
   if (view.state === "MERGED") return { kind: "stop", reason: "PR はすでにマージされていました" };
@@ -381,15 +385,24 @@ export function nextMergeStep(
     case "DIRTY":
       return { kind: "base_moved" };
     case "BLOCKED":
-      if (
-        view.reviewDecision === "REVIEW_REQUIRED" ||
-        view.reviewDecision === "CHANGES_REQUESTED"
-      ) {
+      if (view.reviewDecision === "CHANGES_REQUESTED") {
         return {
           kind: "hand_off",
           outcome: "escalated",
-          reason: `ブランチ保護がレビューを求めています（${view.reviewDecision}）`,
+          reason: "レビューで変更が求められ、ブランチ保護でマージが止められています",
         };
+      }
+      // 来るはずの CI は待つ。来るかが分からないだけなら、レビュー待ちなどで止められているとみて数える
+      if (expected.ci.kind === "wait" && expected.ci.uncertain !== true) {
+        return { kind: "wait", reason: expected.ci.reason };
+      }
+      if (view.reviewDecision === "REVIEW_REQUIRED") {
+        const ci =
+          expected.ci.kind === "wait" ? "CI が来るかは分からず" : "待つチェックはありませんが";
+        const reason = `${ci}、ブランチ保護でマージが止められています（必要なレビュー・会話の解決など）`;
+        return expected.protectedBefore === true
+          ? { kind: "hand_off", outcome: "escalated", reason }
+          : { kind: "wait", reason, protection: true };
       }
       return { kind: "wait", reason: "ブランチ保護が求める条件（チェックなど）を待っています" };
     case "UNKNOWN":
@@ -399,6 +412,34 @@ export function nextMergeStep(
   }
   if (expected.ci.kind === "wait") return { kind: "wait", reason: expected.ci.reason };
   return { kind: "merge" };
+}
+
+/** マージの操作を送ってよい mergeStateStatus */
+const READY_STATES = new Set(["CLEAN", "UNSTABLE", "HAS_HOOKS"]);
+
+/**
+ * マージの操作を送る直前に読み直した PR が、まだ送ってよい状態か。違えば理由（送らずに、次の巡で判断し直す）
+ */
+export function notReadyReason(
+  peek: PullRequestPeek,
+  expected: {
+    readonly headCommit: string;
+    readonly baseBranch: string;
+    /** この巡で先に読んだ状態 */
+    readonly mergeStateStatus: string;
+  },
+): string | null {
+  const ready =
+    peek.state === "OPEN" &&
+    !peek.isDraft &&
+    !peek.labels.includes(LABEL_NEEDS_REVIEW) &&
+    peek.baseRefName === expected.baseBranch &&
+    peek.headRefOid === expected.headCommit &&
+    peek.mergeStateStatus === expected.mergeStateStatus &&
+    READY_STATES.has(peek.mergeStateStatus);
+  return ready
+    ? null
+    : `マージの直前に読み直すと、PR の状態が変わっていました（${peek.state}・${peek.mergeStateStatus}）`;
 }
 
 /** マージの操作を送った後に、PR を読み直して分かったこと */
@@ -418,7 +459,7 @@ export type MergeResult =
  * 読み直しのどの例外も投げずに unknown にする
  */
 export async function readMergeResult(options: {
-  readonly view: () => PullRequestView;
+  readonly view: () => PullRequestPeek;
   readonly headCommit: string;
   readonly baseBranch: string;
   readonly pollMs: number;
@@ -427,7 +468,7 @@ export async function readMergeResult(options: {
 }): Promise<MergeResult> {
   const { headCommit, baseBranch, clock } = options;
   const read = (): MergeResult => {
-    let view: PullRequestView;
+    let view: PullRequestPeek;
     try {
       view = options.view();
     } catch (error) {
@@ -1173,6 +1214,24 @@ async function mergeRounds(
       ci = expectation;
       output.stdout(`自動マージ ${round} 巡目：${formatCiExpectation(expectation)}\n`);
       let lastWait = "";
+      let protectedBefore = false;
+      /** 理由を示して次の巡まで待つ。時間の上限を過ぎていれば、人に回した結末を返す */
+      const pause = async (reason: string): Promise<MergeRecord | null> => {
+        if (Date.now() >= deadline) {
+          record({ base, commit, gate: gateSummary, approval, outcome: "timeout" });
+          return handOff(
+            formatMergeTimeoutHeadline(timing.timeoutMs),
+            `最後の状態：${reason}`,
+            lockWaitMs,
+          );
+        }
+        if (reason !== lastWait) {
+          output.stdout(`自動マージ ${round} 巡目：${reason}\n`);
+          lastWait = reason;
+        }
+        await sleep(timing.pollMs);
+        return null;
+      };
       for (;;) {
         const waiting = stopIfSignaled(base, commit, gateSummary, approval);
         if (waiting !== null) return waiting;
@@ -1185,7 +1244,9 @@ async function mergeRounds(
           headCommit: commit,
           baseBranch: options.baseBranch,
           ci: ciProgress(expectation, view.checks, runs),
+          protectedBefore,
         });
+        protectedBefore = step.kind === "wait" && step.protection === true;
         if (step.kind === "wait") {
           if (view.headRefOid !== commit && remoteHead(options.branch, worktree) !== commit) {
             const pushed = `PR の head：\`${view.headRefOid}\`、Okloom が判定したコミット：\`${commit}\``;
@@ -1196,19 +1257,8 @@ async function mergeRounds(
               lockWaitMs,
             );
           }
-          if (Date.now() >= deadline) {
-            record({ base, commit, gate: gateSummary, approval, outcome: "timeout" });
-            return handOff(
-              formatMergeTimeoutHeadline(timing.timeoutMs),
-              `最後の状態：${step.reason}`,
-              lockWaitMs,
-            );
-          }
-          if (step.reason !== lastWait) {
-            output.stdout(`自動マージ ${round} 巡目：${step.reason}\n`);
-            lastWait = step.reason;
-          }
-          await sleep(timing.pollMs);
+          const timedOut = await pause(step.reason);
+          if (timedOut !== null) return timedOut;
           continue;
         }
         if (step.kind === "stop") {
@@ -1233,6 +1283,16 @@ async function mergeRounds(
           }
           const beforeMerge = stopIfSignaled(base, commit, gateSummary, approval);
           if (beforeMerge !== null) return beforeMerge;
+          const notReady = notReadyReason(forge.peekPullRequest(pullRequest), {
+            headCommit: commit,
+            baseBranch: options.baseBranch,
+            mergeStateStatus: view.mergeStateStatus,
+          });
+          if (notReady !== null) {
+            const timedOut = await pause(notReady);
+            if (timedOut !== null) return timedOut;
+            continue;
+          }
           // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
           let failure: string | null = null;
           try {
@@ -1252,7 +1312,7 @@ async function mergeRounds(
           // 操作の返事ではなく、読み直した事実で決める（#467）。失敗で返ってもマージされていることがあり、成功で返っても
           // マージキューに入っただけのことがある
           const result = await readMergeResult({
-            view: () => forge.viewPullRequest(pullRequest),
+            view: () => forge.peekPullRequest(pullRequest),
             headCommit: commit,
             baseBranch: options.baseBranch,
             pollMs: timing.pollMs,

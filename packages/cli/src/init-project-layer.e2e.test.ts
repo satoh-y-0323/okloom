@@ -520,7 +520,7 @@ test("既存の CLAUDE.md は書き換えずに案と差分を PR に載せ、ch
   assert.equal(viaGh.code, 0, viaGh.detail);
   assert.match(
     viaGh.stdout,
-    /origin\/main（GitHub のリポジトリの設定から（gh repo view））/,
+    /origin\/main（GitHub のリポジトリの設定から（gh api））/,
     viaGh.detail,
   );
 

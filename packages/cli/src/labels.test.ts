@@ -17,7 +17,7 @@ import {
 } from "./forge.ts";
 import { GitHub, GitHubError } from "./github.ts";
 import { GitLab, GitLabError } from "./gitlab.ts";
-import type { FakeGhState } from "./testing/fake-gh.ts";
+import type { FakeGhCall, FakeGhState } from "./testing/fake-gh.ts";
 import type { FakeGlabLabel, FakeGlabState } from "./testing/fake-glab.ts";
 
 const work = mkdtempSync(join(tmpdir(), "okloom-labels-test-"));
@@ -54,7 +54,7 @@ function ensure(t: TestContext, forge: GitHub | GitLab, state: string) {
   const calls = readFileSync(`${state}.calls.jsonl`, "utf8")
     .split("\n")
     .filter(Boolean)
-    .map((line) => (JSON.parse(line) as { args: string[] }).args);
+    .map((line) => JSON.parse(line) as FakeGhCall);
   return { stderr, error, calls };
 }
 
@@ -72,9 +72,11 @@ function github(t: TestContext, initial: Partial<FakeGhState>) {
   const result = ensure(t, forge, state);
   return {
     ...result,
-    reads: result.calls.filter((args) => args[1] === "list").length,
-    /** 書いたラベルの名前 */
-    writes: result.calls.filter((args) => args[1] !== "list").map((args) => args[2]),
+    reads: result.calls.filter((call) => call.op === "label list").length,
+    /** 書き込みの操作（label create・label edit） */
+    writes: result.calls
+      .map((call) => call.op)
+      .filter((op) => op === "label create" || op === "label edit"),
     labels: (JSON.parse(readFileSync(state, "utf8")) as FakeGhState).labels,
   };
 }
@@ -93,7 +95,7 @@ function gitlab(t: TestContext, initial: Partial<FakeGlabState>) {
     },
   });
   const result = ensure(t, forge, state);
-  const methods = result.calls.map((args) => args[args.indexOf("--method") + 1] ?? "");
+  const methods = result.calls.map(({ args }) => args[args.indexOf("--method") + 1] ?? "");
   return {
     ...result,
     reads: methods.filter((method) => method === "GET").length,
@@ -134,13 +136,13 @@ test("GitHub：そろっていれば一覧を 1 回読むだけで、書き込�
 test("GitHub：足りない 1 つだけを作り、色か説明の違うものだけを直し、関係のないラベルには触らない", (t) => {
   const other = { name: "bug", color: "D73A4A", description: "" };
   const missing = github(t, { labels: [other, ...without(all(), LABEL_STOP)] });
-  assert.deepEqual(missing.writes, [LABEL_STOP]);
+  assert.deepEqual(missing.writes, ["label create"]);
   assert.deepEqual(missing.labels, [other, ...without(all(), LABEL_STOP), definition(LABEL_STOP)]);
 
   for (const change of [{ color: "000000" }, { description: "古い説明" }]) {
     const labels = all().map((l) => (l.name === LABEL_DEPS ? { ...l, ...change } : l));
     const r = github(t, { labels: [other, ...labels] });
-    assert.deepEqual(r.writes, [LABEL_DEPS]);
+    assert.deepEqual(r.writes, ["label edit"]);
     assert.deepEqual(r.labels, [other, ...all()]);
   }
 });
@@ -152,39 +154,39 @@ test("GitHub：大文字と小文字だけ違う名前は同じラベルとみ�
 
   const drifted = renamed.map((l) => (l.name === upper ? { ...l, color: "000000" } : l));
   const r = github(t, { labels: drifted });
-  assert.deepEqual(r.writes, [LABEL_STOP]);
+  assert.deepEqual(r.writes, ["label edit"]);
   assert.deepEqual(r.labels, renamed);
 });
 
-test("GitHub：ラベルが多くても見落とさない（gh label list の既定は 30 件）", (t) => {
+test("GitHub：ラベルが多くても見落とさない（1 ページは 100 件なので、最後のページまで読む）", (t) => {
   const many = Array.from({ length: 1500 }, (_, i) => ({ name: `area-${i}`, color: "ededed" }));
   const r = github(t, { labels: [...many, ...all()] });
-  assert.equal(r.reads, 1);
+  assert.equal(r.reads, Math.ceil((1500 + OKLOOM_LABELS.length) / 100));
   assert.deepEqual(r.writes, []);
 });
 
 test("GitHub：一覧を読めなければ、理由を標準エラーに 1 行出して、すべてを書く", (t) => {
-  const failOnce = [{ args: ["label", "list"], stderr: "HTTP 502:\nBad Gateway", exitCode: 1 }];
+  const failOnce = [{ on: "label list", stderr: "HTTP 502:\nBad Gateway", exitCode: 1 }];
   const r = github(t, { labels: without(all(), LABEL_STOP), failOnce });
   assert.equal(r.error, undefined);
-  assert.equal(r.writes.length, OKLOOM_LABELS.length);
+  // まず作ろうとし、もうあると断られたものだけを書き直す
+  const creates = r.writes.filter((op) => op === "label create");
+  assert.equal(creates.length, OKLOOM_LABELS.length);
+  assert.equal(r.writes.length - creates.length, OKLOOM_LABELS.length - 1);
   assert.deepEqual(r.labels, [...without(all(), LABEL_STOP), definition(LABEL_STOP)]);
   assert.match(r.stderr, /^ラベルの一覧を読めないので、.*HTTP 502: Bad Gateway\n$/);
 });
 
 test("GitHub：書き込みも失敗すれば、最初の 1 つのエラーで止まる", (t) => {
   const stderr = "HTTP 401: Bad credentials";
-  const failOnce = [
-    ["label", "list"],
-    ["label", "create"],
-  ].map((args) => ({
-    args,
+  const failOnce = ["label list", "label create"].map((on) => ({
+    on,
     stderr,
     exitCode: 1,
   }));
   const r = github(t, { failOnce });
   assert.ok(r.error instanceof GitHubError);
-  assert.match(r.error.message, /gh label create .*HTTP 401/s);
+  assert.match(r.error.message, /ラベル .* の作成（gh api .*HTTP 401/s);
   assert.equal(r.writes.length, 1);
 });
 
@@ -194,7 +196,7 @@ test("GitHub：一覧の後にほかの okloom が同じラベルを作っても
     labelsAfterList: [definition(LABEL_STOP)],
   });
   assert.equal(r.error, undefined);
-  assert.deepEqual(r.writes, [LABEL_STOP]);
+  assert.deepEqual(r.writes, ["label create", "label edit"]);
   assert.deepEqual(r.labels, [...without(all(), LABEL_STOP), definition(LABEL_STOP)]);
 });
 

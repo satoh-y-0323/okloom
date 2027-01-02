@@ -6,7 +6,7 @@
  *   使わせず、gh のログイン・git の認証情報・push 先を効かなくした環境で動かす
  * - 検証ゲート（再現テストの確かめを含む）と評価役を通した変更を、1 つのコミット（決まった文）にまとめて非公開フォークに
  *   だけ push し、フォークの中に PR を作る。作業役のコミットのメッセージ（中身を含む）は push しない
- * - 公開のリポジトリ（origin）には push・PR・コメントをしない。gh は読むだけと、フォークの中の pr create だけ
+ * - 公開のリポジトリ（origin）には push・PR・コメントをしない。gh は読むだけと、フォークの中に PR を作るものだけ
  * - 記録は git の共通ディレクトリの下の okloom/security/<GHSA ID>/<実行 ID>/ にだけ書き、終われば worktree を片付ける
  * - フォークがなければ止めて作り方を示し（作らない）、作業ツリーの中のファイル・作業役の中からの起動は断る
  */
@@ -323,12 +323,12 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
     result.detail,
   );
 
-  // 公開のリポジトリには何も出ない。gh は読むだけと、フォークの中の pr create だけ
+  // 公開のリポジトリには何も出ない。gh は読むだけと、フォークの中に PR を作るものだけ
   const publicNow = publicText(fixture);
   assert.equal(publicNow, before);
   assert.deepEqual(findLeaks(publicNow, fragments), []);
   for (const args of ghCalls(fixture)) {
-    const forkPr = isPullRequestCreateCall(args) && args[args.indexOf("--repo") + 1] === FORK;
+    const forkPr = isPullRequestCreateCall(args, FORK);
     assert.ok(isReadOnlyGhCall(args) || forkPr, `許していない gh: ${args.join(" ")}`);
   }
 

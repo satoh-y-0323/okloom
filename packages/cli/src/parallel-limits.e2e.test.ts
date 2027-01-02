@@ -132,7 +132,7 @@ test("並列：1 件の自動マージの結果を確かめられなければ、
   assert.equal(run.merge?.rounds.at(-1)?.outcome, "error");
   assert.match(
     run.merge?.rounds.at(-1)?.error ?? "",
-    /gh pr merge .*HTTP 502[\s\S]*PR を読めません/,
+    /のマージ（gh api .*HTTP 502[\s\S]*PR を読めません/,
   );
   assert.match(
     result.stdout,

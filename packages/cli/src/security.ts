@@ -5,7 +5,7 @@
  * - 受け付けの入り口は GitHub のセキュリティアドバイザリー（Private vulnerability reporting で届いた報告と、人が作った
  *   下書き）だけ。人がこのコマンドで明示して起動したときだけ動き、`okloom run` の無人の取り込みからは動かない。
  *   作業役・評価役の中（OKLOOM_RUN_ID・OKLOOM_EVALUATOR_RUN_ID がある）からは起動を断る
- * - GitHub は読むだけ（github.ts の readOnly。GET の gh api と gh repo view 以外の gh は起動せずに止める）。Issue・PR・
+ * - GitHub は読むだけ（github.ts の readOnly。GET の gh api 以外の gh は起動せずに止める）。Issue・PR・
  *   コメント・コミット・ブランチを作らず、git も書き換えない
  * - `--run` を付けると、claude を読むだけの道具（Read・Grep・Glob）で起動し、アドバイザリーをデータとして読ませて、
  *   対応の手順の下書きの材料（失効させる鍵の候補・確かめる記録・影響する版・告知に書くこと）を構造化して返させる。
@@ -83,7 +83,7 @@ SHA-256 と集めた時刻・情報源・コマンドを一覧（manifest.json�
   --task <file>    --fix で作業役に渡すゴール・理由・完了条件のファイル。作業ツリーの外か、
                    git の共通ディレクトリの下の okloom/security/<GHSA ID>/ に置く
   --root <dir>     プロジェクトのディレクトリ（既定は今のディレクトリ）
-  --repo <o/r>     アドバイザリーを読むリポジトリ（既定は gh が origin から決める）
+  --repo <o/r>     アドバイザリーを読むリポジトリ（既定は環境変数 GH_REPO か origin から決める）
   -h, --help       この説明を表示する
 `;
 

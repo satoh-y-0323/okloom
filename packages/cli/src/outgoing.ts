@@ -439,6 +439,7 @@ export const FORGE_OPERATIONS = {
   closeIssue: "other",
   listOpenPullRequestHeads: "other",
   viewPullRequest: "other",
+  peekPullRequest: "other",
   pullRequestTimeline: "other",
   pullRequestReviewed: "other",
   pullRequestActivities: "other",

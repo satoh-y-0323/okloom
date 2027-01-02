@@ -40,7 +40,7 @@ test("衝突：取り込むと衝突したらマージせず、PR に okloom:nee
   assert.match(pr.comments?.[0] ?? "", /衝突したファイル:\n\n- `app\/src\/value\.txt`/);
   assert.match(pr.comments?.[0] ?? "", /\| 1 \| `[0-9a-f]{7}` \| — \| — \| 衝突 \|/);
   assert.equal(f.remoteMain(), side);
-  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.ok(!f.ops().includes("pr merge"));
   // Issue は人に回さない（PR が開いているので取り込み直さない）
   assert.deepEqual(f.state().issues[0]?.labels, ["okloom", "example:app"]);
 
@@ -152,11 +152,12 @@ test("人が止める・入力の安全対策：取り込んだ後に、障害�
   const addLabel = (label: string) => [
     process.execPath,
     fakeGh,
-    "issue",
-    "edit",
-    "5",
-    "--add-label",
-    label,
+    "api",
+    "--method",
+    "POST",
+    "repos/{owner}/{repo}/issues/5/labels",
+    "-f",
+    `labels[]=${label}`,
   ];
   // 障害の Issue なので、再現テスト（value が ok でなければ落ちる）も足す（M6 #200）
   const reproTest = `import { readFileSync } from "node:fs";
@@ -268,7 +269,7 @@ test("人が止める・入力の安全対策：CI を待つ間に Issue に okl
     [["escalated", null]],
   );
   // マージはしていない
-  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.ok(!f.ops().includes("pr merge"));
 });
 
 test("CI のチェックが落ちたら、マージせずに人に回す", () => {
@@ -279,7 +280,7 @@ test("CI のチェックが落ちたら、マージせずに人に回す", () =>
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /CI のチェックが落ちました: test \(windows\)/, result.detail);
   assert.equal(f.remoteMain(), before, "ベースブランチが動いた");
-  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.ok(!f.ops().includes("pr merge"));
   assert.equal(runOf(f, 5).merge?.rounds[0]?.outcome, "checks_failed");
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
 });

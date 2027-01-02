@@ -20,7 +20,7 @@ type Name =
   | "editLabels"
   | "comment"
   | "issueComments"
-  | "viewPullRequest"
+  | "peekPullRequest"
   | "addPullRequestLabels"
   | "commentPullRequest";
 
@@ -54,8 +54,8 @@ function fakeForge(
       act("issueComments", "");
       return { comments: comments.map((body) => ({ body })), complete: options.complete ?? true };
     },
-    viewPullRequest: () => {
-      act("viewPullRequest", "");
+    peekPullRequest: () => {
+      act("peekPullRequest", "");
       return { state: "OPEN", labels: [], ...options.view };
     },
     addPullRequestLabels: (_url: string, labels: string[]) =>
@@ -193,7 +193,7 @@ test("ランナー自身の失敗：PR がなければ Issue を、あれば PR 
   const pr = fakeForge();
   report(pr, { pullRequest: url });
   assert.deepEqual(pr.calls, [
-    "viewPullRequest",
+    "peekPullRequest",
     "addPullRequestLabels okloom:needs-review",
     "commentPullRequest",
   ]);
@@ -206,7 +206,7 @@ test("ランナー自身の失敗：PR がなければ Issue を、あれば PR 
 
   const merged = fakeForge({}, { view: { state: "MERGED" } });
   report(merged, { pullRequest: url });
-  assert.deepEqual(merged.calls, ["viewPullRequest"]);
+  assert.deepEqual(merged.calls, ["peekPullRequest"]);
   const unknown = fakeForge();
   report(unknown, { pullRequest: url, merge: { status: "unknown" } as RunRecord["merge"] });
   assert.deepEqual(unknown.calls, []);

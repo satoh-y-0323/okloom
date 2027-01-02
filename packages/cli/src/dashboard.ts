@@ -519,7 +519,7 @@ function readNow(places: readonly Place[], warn: Warn): Now {
       const url = run?.pullRequest ?? null;
       if (run === undefined || url === null) continue;
       const read = attempt(`PR ${pullRequestLabel(url)}`, () => ({
-        view: forge.viewPullRequest(url),
+        view: forge.peekPullRequest(url),
         timeline: forge.pullRequestTimeline(url),
       }));
       if (read === null) {

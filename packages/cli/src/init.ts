@@ -185,7 +185,7 @@ export const INIT_HELP = `使い方: okloom init [オプション]
                  --first-e2e の対象のプロジェクト（${STACK_FILE} の path。1 つだけなら省ける）
   --base <branch>
                  --project-layer・--scaffold・--first-e2e の PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
-  --repo <o/r>   --project-layer・--scaffold・--first-e2e の PR を作るリポジトリ（既定は gh が origin から決める）
+  --repo <o/r>   --project-layer・--scaffold・--first-e2e の PR を作るリポジトリ（既定は環境変数 GH_REPO か origin から決める）
   --run          --commands・--baseline・--project-layer・--scaffold・--first-e2e の計画どおりに動かす
   --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）
   --timeout <秒> 1 回のコマンドの時間の上限（1〜86400。既定は ${DEFAULT_TIMEOUT_SECONDS}。--commands では、

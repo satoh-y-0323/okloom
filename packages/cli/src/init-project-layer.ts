@@ -84,7 +84,7 @@ export type ProjectLayerOptions = {
   readonly run: boolean;
   /** ベースのブランチ。省略時は origin の既定のブランチ */
   readonly base?: string | undefined;
-  /** 対象のリポジトリ（`OWNER/REPO`）。省略時は gh が決める */
+  /** 対象のリポジトリ（`OWNER/REPO`）。省略時は GH_REPO か origin から決める */
   readonly repo?: string | undefined;
   readonly now: () => Date;
   readonly env?: NodeJS.ProcessEnv;

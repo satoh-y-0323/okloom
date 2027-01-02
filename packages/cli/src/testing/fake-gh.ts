@@ -7,71 +7,45 @@
  *   OKLOOM_GH=<このファイルのパス>         ランナーが本物の代わりにこれを起動する
  *   OKLOOM_FAKE_GH_STATE=<状態の JSON>     Issue とラベル（形は下の FakeGhState）。コマンドが書き換える
  *
- * 呼び出しは状態の隣の <状態>.calls.jsonl に 1 行ずつ残す。対応するのは次のコマンドだけで、
- * それ以外は終了コード 2 で止まる（テストが、想定していない操作に気づける）。
- *   gh issue list --state open --limit <n> [--label <l>]... [--assignee <名前|@me>] --json <fields>
- *     （--assignee は状態の assignees で絞る。@me は状態の viewer）
- *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
- *   gh repo view [<o/r>] --json nameWithOwner|url（example/repo か、指定したもの）
- *   gh api graphql -f query=<Issue の題名・本文・書き手の問い合わせ> -F owner=<o> -F name=<n> -F number=<番号>
- *     （Issue の author・bodyEditors・titleEditors から、本物と同じ形で返す。問い合わせの中身は読まない）
- *   gh api graphql -f query=<Issue のコメントの問い合わせ（comments を含む）> -F owner=<o> -F name=<n> -F number=<番号>
- *     （Okloom が gh issue comment で書いたコメント（書いた人は状態の viewer、既定は maintainer）と、状態の
- *       replies（ほかの人のコメント）を、書いた時刻の順に本物と同じ形で返す）
- *   gh api user --jq .login（gh を使う人：環境変数 OKLOOM_FAKE_GH_VIEWER、なければ状態の viewer、既定は maintainer）
- *   gh api graphql -f query=<ラベルを付けた出来事の問い合わせ（LabeledEvent を含む）> -F owner=<o> -F name=<n> -F number=<番号>
- *     （Issue の labelEvents を本物と同じ形で返す。gh issue create の --label と gh issue edit の --add-label は、
- *       付けた人を状態の viewer として labelEvents に足す）
- *   gh api graphql -f query=<PR の操作の問い合わせ（PullRequestActivity。PR ごとに別名 p0・p1… を付けてまとめたもの）>
- *     （PR の activity を本物と同じ形で、別名ごとに返す。無い PR は本物と同じく、答えを null にして errors に書き、
- *       答えを出したうえで 1 で終わる）
- *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
- *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
- *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
- *   gh api repos/<o>/<r>/security-advisories/<GHSA ID>
- *     （状態の advisories から ghsa_id の合うものを、本物の REST API と同じ形のまま返す。一時的な非公開フォークは
- *       本物と同じくアドバイザリーの private_fork に書く。無ければ本物と同じく HTTP 404）
- *   gh api --paginate repos/<o>/<r>/dependabot/alerts?state=open&per_page=100 --jq .[]
- *     （状態の dependabotAlerts のうち state が open のものを、本物の --jq .[] と同じく 1 件 1 行で返す）
- *   gh api repos/<o>/<r>/dependabot/alerts/<番号>
- *     （状態の dependabotAlerts から番号の合うものを返す。無ければ HTTP 404。dependabotUnreadable なら どちらも HTTP 403）
- *   gh issue list --state all --limit <n> --label <l>... --json number,state,body
- *   gh api repos/<o>/<r>
- *     （状態の repositories から full_name の合うものを返す（一時的な非公開フォークの clone_url・default_branch・
- *       private）。無ければ本物と同じく HTTP 404）
- *   gh issue comment <番号> --body-file -
- *   gh label list --limit <n> --json name,color,description
- *   gh label create <名前> [--color <c>] [--description <d>] [--force]
- *     （本物と同じく、大文字と小文字だけ違う名前は同じラベルとみなす。--force は名前を変えずに色と説明を直す）
- *   gh pr list --state open --limit <n> --json headRefName,isCrossRepository
- *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
- *     （ラベルが状態に無ければ、本物と同じく失敗する）
- *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
- *   gh pr create --base <b> --head <h> --title <t> --body-file - --repo <o/r>
- *     （状態の repositories にあるリポジトリ（非公開フォーク）の PR。head のブランチは、そのリポジトリの clone_url
- *       （手元の bare リポジトリ）に無ければ失敗する。PR には repo を書く）
- *   gh issue view <番号> --json labels|state
- *   gh issue close <番号> --reason completed
- *   gh issue create --title <t> [--label <l>]... --body-file -
- *   gh pr view <URL> --json <fields>
- *     （head は origin のブランチの先端を読む。マージした PR の head はマージしたときの先端。reviews は状態の reviews。mergeStateStatus は、ベースの先端を含めば CLEAN、
- *       含まず衝突しなければ CLEAN、衝突すれば DIRTY。チェックは状態の ci に従う）
- *   gh run list --commit <sha> --limit <n> --json <fields>
- *     （head がそのコミットの開いている PR の、状態の ci のうち workflow のあるものを、ワークフローごとの
- *       pull_request の実行として返す）
- *   gh api repos/<o>/<r>/branches/<b>・gh api repos/<o>/<r>/rules/branches/<b>
- *     （状態の requiredChecks・rulesetChecks を必須チェックとして返す。branchUnreadable なら前者は HTTP 403）
- *   gh pr edit <URL> --add-label <a,b>
- *   gh pr comment <URL> --body-file -
- *     （number・url・createdAt・mergedAt・closedAt も返す。head とマージできるかを聞かれたときだけ origin を読む）
- *   gh pr merge <URL> --squash --match-head-commit <sha> --body-file -
- *     （origin の bare リポジトリで squash のコミットを作り、ベースのブランチを進める。本文の
- *       `Closes #<番号>` の Issue を、本物と同じくベースが既定のブランチ（状態の defaultBranch、無ければ main）の
- *       ときだけ閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
+ * 答えるのは `gh api` の REST だけ（decisions.md「#493」）。GraphQL と、中で GraphQL を使う `gh issue`・`gh pr`・`gh repo`・
+ * `gh label` は、Claude の Cloud 環境のプロキシと同じ文の 403 で断る。例外は Issue とコメントを書き換えた人の履歴の
+ * 問い合わせで、状態の denyHistory があればそれも断る。ほかの対応していない呼び出しは終了コード 2 で止まる（テストが、
+ * 想定していない操作に気づける）。
+ *
+ * 呼び出しは状態の隣の <状態>.calls.jsonl に 1 行ずつ残す（FakeGhCall。op は下の操作の名前、target は番号など）。
+ * 一覧は per_page・page で分け、--include なら本物と同じ Link の見出しを付ける。
+ *
+ *   repo view       GET repos/<o>/<r>（{owner}/{repo} と example/repo はこの状態のリポジトリ。ほかは状態の repositories。なければ 404）
+ *   issue list      GET issues?state=open|all[&labels=][&assignee=]（本物と同じく、PR も pull_request を付けて混ぜる）
+ *   issue view      GET issues/<番号>
+ *   issue create    POST issues（ラベルが状態になければ失敗する。本物は勝手に作るが、作り忘れに気づけるようにする）
+ *   issue close     PATCH issues/<番号>（state=closed・state_reason=completed）
+ *   issue comment   POST issues/<番号>/comments（PR の番号なら pr comment）
+ *   issue edit      POST issues/<番号>/labels（PR の番号なら pr edit）
+ *   issue unlabel   DELETE issues/<番号>/labels/<名前>（付いていなければ 404）
+ *   timeline        GET issues/<番号>/timeline（Issue の labelEvents か、PR の activity）
+ *   label list・label create・label edit   GET・POST labels、PATCH labels/<名前>（もうあるラベルの POST は 422 の already_exists）
+ *   pr list         GET pulls?state=open。pr merged は GET pulls?state=closed&base=
+ *   pr create       POST pulls（head のブランチが origin（非公開フォークなら repositories の clone_url）になければ 422）
+ *   pr view         GET pulls/<番号>（head は origin のブランチの先端。マージした PR はマージしたときの先端。mergeable_state は、衝突すれば dirty、必須チェックが通っていなければ blocked）
+ *   pr reviews      GET pulls/<番号>/reviews
+ *   pr checks・pr status   GET commits/<sha>/check-runs・GET commits/<sha>/status（状態の ci に従う）
+ *   pr merge        PUT pulls/<番号>/merge（origin の bare リポジトリで squash のコミットを作り、ベースを進める。sha が head と違えば
+ *                   409。本文の `Closes #<番号>` の Issue を、ベースが既定のブランチのときだけ閉じる。状態の raceBeforeMerge
+ *                   があれば、先にベースをそこへ進める）
+ *   commit pulls    GET commits/<sha>/pulls
+ *   run list・workflow view   GET actions/runs?head_sha=・GET actions/workflows/<id>（状態の ci のうち workflow のあるものを、
+ *                   ワークフローごとの実行として返す）
+ *   branch          GET branches/<b>・rules/branches/<b>（状態の requiredChecks・rulesetChecks。branchUnreadable なら前者は 403）
+ *   permission      GET collaborators/<名前>/permission（状態の permissions。なければ maintainer は admin、ほかは read。null なら 404）
+ *   user            GET user --jq .login（環境変数 OKLOOM_FAKE_GH_VIEWER、なければ状態の viewer、既定は maintainer）
+ *   advisory        GET security-advisories/<GHSA ID>（状態の advisories。なければ 404）
+ *   alerts・alert   GET dependabot/alerts・dependabot/alerts/<番号>（状態の dependabotAlerts。dependabotUnreadable なら 403）
+ *   issue history・comment history   GraphQL の、Issue・コメントを書き換えた人の履歴の問い合わせ（中身は読まず、本物と同じ形で返す）
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
  * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにも、close で閉じたことにもできる。
- * 状態の failOnce で、引数が決まった並びで始まる次の呼び出しを、決まったエラー出力と終了コードで 1 回だけ失敗させる
+ * 状態の failOnce で、決まった操作の次の呼び出しを、決まったエラー出力と終了コードで 1 回だけ失敗させる
  * （自動マージの途中の失敗の試験）。状態の loseMergeReply で、pr merge がマージした後に失敗で返る。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
@@ -101,13 +75,13 @@ export type FakeGhIssue = {
   labels: string[];
   /** 担当者のログイン名 */
   assignees?: string[];
-  /** Okloom が gh issue comment で書いたコメント（書いた順） */
+  /** Okloom が書いたコメント（書いた順） */
   comments?: string[];
-  /** comments を書いた時刻（ISO 8601。gh issue comment が足す。無い分は 2026-01-01） */
+  /** comments を書いた時刻（ISO 8601。書いたときに足す。無い分は 2026-01-01） */
   commentedAt?: string[];
   /** ほかの人のコメント（返事の試験） */
   replies?: FakeGhComment[];
-  /** ラベルを付けた出来事（古い順。gh issue create・gh issue edit と issueEdits の addLabels が足す） */
+  /** ラベルを付けた出来事（古い順。issue create・issue edit と issueEdits の addLabels が足す） */
   labelEvents?: FakeGhLabelEvent[];
 };
 
@@ -142,7 +116,7 @@ export type FakeGhCheck = {
    */
   readonly hiddenViews?: number;
   /**
-   * このチェックを動かすワークフローの名前。gh run list --commit が、同じ名前のチェックをまとめて
+   * このチェックを動かすワークフローの名前。run list が、同じ名前のチェックをまとめて
    * event の実行 1 つとして返す（チェックがすべて終われば completed、1 つでも FAILURE なら failure）
    */
   readonly workflow?: string;
@@ -151,7 +125,7 @@ export type FakeGhCheck = {
 };
 
 export type FakeGhPullRequest = {
-  /** --repo で作った PR のリポジトリ（非公開フォーク）。origin の PR なら無い */
+  /** 非公開フォークに作った PR のリポジトリ。origin の PR なら無い */
   readonly repo?: string;
   readonly number: number;
   readonly base: string;
@@ -181,13 +155,13 @@ export type FakeGhPullRequest = {
   /** レビュー（pr view の reviews で返す） */
   reviews?: FakeGhReview[];
   /**
-   * PR にした操作（古い順。監査ログの試験）。pr create の --label・pr edit の --add-label・pr merge が、した人を
+   * PR にした操作（古い順。監査ログの試験）。pr edit・pr merge が、した人を
    * 状態の viewer として足す。人の操作は試験が状態に直接書く
    */
   activity?: FakeGhPrActivity[];
 };
 
-/** PR にした操作 1 件（gh api graphql の PullRequestActivity で返す） */
+/** PR にした操作 1 件（timeline で返す） */
 export type FakeGhPrActivity = {
   /** ノード ID。無ければ PRA_<PR の番号>_<並びの番号> */
   readonly id?: string;
@@ -213,8 +187,8 @@ export type FakeGhReview = {
 };
 
 /**
- * ほかの人が Issue を書き換える（取り込んだ後の書き換えの試験）。on のコマンド（`pr create`・`pr view`・
- * `issue edit` など、gh の最初の 2 語）が最初に呼ばれた後に当て、使ったら消す
+ * ほかの人が Issue を書き換える（取り込んだ後の書き換えの試験）。on の操作（`pr create`・`pr view`・
+ * `issue edit` など。このファイルの先頭の名前）が最初に呼ばれた後に当て、使ったら消す
  */
 export type FakeGhIssueEdit = {
   readonly on: string;
@@ -230,8 +204,18 @@ export type FakeGhIssueEdit = {
   readonly editor: FakeGhActor;
 };
 
+/** 呼び出しの記録 1 行 */
+export type FakeGhCall = {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  /** 操作の名前（このファイルの先頭） */
+  readonly op: string;
+  /** Issue・PR の番号など */
+  readonly target: string;
+};
+
 export type FakeGhState = {
-  /** コミットごとの、main にマージされた PR の番号（gh api graphql の CommitPullRequests で返す）。無いコミットは PR なし */
+  /** コミットごとの、main にマージされた PR の番号（commit pulls で返す）。無いコミットは PR なし */
   commitPullRequests?: Record<string, number>;
   issueEdits?: FakeGhIssueEdit[];
   /** gh を使う人（Okloom のコメントの書き手）。既定は "maintainer" */
@@ -240,7 +224,7 @@ export type FakeGhState = {
   permissions?: Record<string, "admin" | "write" | "read" | null>;
   /** 本物と同じく、ここにないラベルを Issue に付けようとすると失敗する */
   labels: Array<{ name: string; color?: string; description?: string }>;
-  /** 次の gh label list が答えた後に、ほかの okloom が作ったことにするラベル（#399）。使ったら消す */
+  /** 次の label list が答えた後に、ほかの okloom が作ったことにするラベル（#399）。使ったら消す */
   labelsAfterList?: Array<{ name: string; color?: string; description?: string }>;
   issues: FakeGhIssue[];
   pullRequests?: FakeGhPullRequest[];
@@ -261,10 +245,12 @@ export type FakeGhState = {
    */
   raceBeforeMerge?: string;
   /**
-   * 引数がこの並び（args）で始まる次の gh の呼び出しを、決まったエラー出力（stderr）と終了コード（exitCode）で
+   * この操作（on。target があれば、その番号のものだけ）の次の呼び出しを、決まったエラー出力（stderr）と終了コード（exitCode）で
    * 1 回だけ失敗させる（自動マージの途中の失敗の再現。M7 #286）。使ったら消す
    */
-  failOnce?: Array<{ args: string[]; stderr: string; exitCode: number }>;
+  failOnce?: Array<{ on: string; target?: string; stderr: string; exitCode: number }>;
+  /** true なら、書き換えた人の履歴の問い合わせも断る（GraphQL をすべて断る環境） */
+  denyHistory?: boolean;
   /**
    * 次の pr merge が、マージした後に、このエラー出力と終了コード 1 で返る（マージの返事だけが届かない。#467）。
    * 続く pr view も failNextViews 回だけ同じエラー出力で失敗する（既定 0）。使ったら消す
@@ -275,7 +261,7 @@ export type FakeGhState = {
   };
   /**
    * リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く。
-   * `gh repo view --json defaultBranchRef` もこれを返す
+   * repo view の default_branch もこれを返す
    */
   defaultBranch?: string;
   /**
@@ -303,63 +289,30 @@ export type FakeGhState = {
   dependabotUnreadable?: boolean;
 };
 
-/** 本物と同じく、Dependabot alerts を読む権限がなければ HTTP 403 で終わる */
-function dependabotReadable(state: FakeGhState): void {
-  if (state.dependabotUnreadable !== true) return;
-  process.stdout.write(`{"message":"Resource not accessible by integration","status":"403"}`);
-  process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n");
-  process.exit(1);
-}
-
 function fail(message: string): never {
   process.stderr.write(`fake-gh: ${message}\n`);
   process.exit(2);
 }
 
-function options(args: readonly string[]): { positional: string[]; named: Map<string, string[]> } {
-  const positional: string[] = [];
-  const named = new Map<string, string[]>();
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i] ?? "";
-    if (arg === "--force" || arg === "--squash") {
-      named.set(arg, [""]);
-    } else if (arg.startsWith("--")) {
-      const value = args[i + 1];
-      if (value === undefined) {
-        fail(`${arg} に値がありません`);
-      }
-      named.set(arg, [...(named.get(arg) ?? []), value]);
-      i++;
-    } else {
-      positional.push(arg);
-    }
-  }
-  return { positional, named };
+/** 本物の gh api と同じく、応答の本体を標準出力に、`gh: <文> (HTTP <番号>)` をエラー出力に書いて 1 で終わる */
+function reject(status: number, message: string, errors?: readonly unknown[]): never {
+  const body = { message, ...(errors === undefined ? {} : { errors }), status: String(status) };
+  process.stdout.write(JSON.stringify(body));
+  process.stderr.write(`gh: ${message} (HTTP ${status})\n`);
+  process.exit(1);
 }
 
+/** Claude の Cloud 環境のプロキシが GraphQL を断る文 */
+const GRAPHQL_DENIED =
+  "GitHub GraphQL is not available from Claude Code sessions; use the REST API (gh api repos/{owner}/{repo}/...).";
+
 function findIssue(state: FakeGhState, number: string | undefined): FakeGhIssue {
-  const issue = state.issues.find((i) => String(i.number) === number);
-  if (issue === undefined) {
-    process.stderr.write(`GraphQL: Could not resolve to an issue with the number of ${number}.\n`);
-    process.exit(1);
-  }
-  return issue;
+  return state.issues.find((i) => String(i.number) === number) ?? reject(404, "Not Found");
 }
 
 /** pr view の回数で、もう現れたチェック（hiddenViews を過ぎたもの） */
 function visibleChecks(state: FakeGhState, pr: FakeGhPullRequest): FakeGhCheck[] {
   return (state.ci ?? []).filter((check) => (pr.views ?? 0) > (check.hiddenViews ?? 0));
-}
-
-function findPullRequest(state: FakeGhState, ref: string | undefined): FakeGhPullRequest {
-  const pr = (state.pullRequests ?? []).find(
-    (p) => p.url === ref || String(p.number) === ref || p.head === ref,
-  );
-  if (pr === undefined) {
-    process.stderr.write(`no pull requests found for ${ref}\n`);
-    process.exit(1);
-  }
-  return pr;
 }
 
 /** origin（手元の bare リポジトリ）に対する git */
@@ -408,8 +361,46 @@ function actorJson(actor: FakeGhActor | null): unknown {
     : { __typename: actor.type, login: actor.login };
 }
 
+/** REST の人。本物と同じく、bot の名前に `[bot]` を付け、消えた人を ghost にする */
+function userJson(actor: FakeGhActor | null): unknown {
+  if (actor === null) return { login: "ghost", type: "User" };
+  if (typeof actor === "string") return { login: actor, type: "User" };
+  return {
+    login: actor.type === "Bot" ? `${actor.login}[bot]` : (actor.login ?? "ghost"),
+    type: actor.type,
+  };
+}
+
+/**
+ * gh を使う人。環境変数 OKLOOM_FAKE_GH_VIEWER があればそれ（チームの試験で、同じ状態を共有する clone ごとに
+ * 別の人にする）、なければ状態の viewer、既定は maintainer
+ */
+function viewerOf(state: FakeGhState): string {
+  return process.env.OKLOOM_FAKE_GH_VIEWER ?? state.viewer ?? "maintainer";
+}
+
+/** Issue の中身と書き換えた人を、本物の GraphQL と同じ形で返す */
+function issueHistory(issue: FakeGhIssue): unknown {
+  const edits = (issue.bodyEditors ?? []).map((editor) => ({ editor: actorJson(editor) }));
+  const renames = (issue.titleEditors ?? []).map((actor) => ({ actor: actorJson(actor) }));
+  return {
+    number: issue.number,
+    title: issue.title,
+    body: issue.body,
+    url: `https://github.com/example/repo/issues/${issue.number}`,
+    state: issue.state ?? "OPEN",
+    labels: {
+      totalCount: issue.labels.length,
+      nodes: issue.labels.slice(0, 100).map((name) => ({ name })),
+    },
+    author: actorJson(issue.author === undefined ? "maintainer" : issue.author),
+    userContentEdits: { totalCount: edits.length, nodes: edits },
+    timelineItems: { totalCount: renames.length, nodes: renames },
+  };
+}
+
 /** Issue のコメントを、書いた時刻の順に本物の GraphQL と同じ形で返す */
-function handleComments(state: FakeGhState, issue: FakeGhIssue): void {
+function commentHistory(state: FakeGhState, issue: FakeGhIssue): unknown {
   const viewer = viewerOf(state);
   const own = (issue.comments ?? []).map((body, i) => ({
     id: `IC_okloom_${issue.number}_${i}`,
@@ -431,201 +422,590 @@ function handleComments(state: FakeGhState, issue: FakeGhIssue): void {
       ...node,
       userContentEdits: { totalCount: edits.length, nodes: edits },
     }));
-  process.stdout.write(
-    `${JSON.stringify({
-      data: {
-        repository: { issue: { comments: { totalCount: nodes.length, nodes } } },
-      },
-    })}\n`,
+  return { comments: { totalCount: nodes.length, nodes } };
+}
+
+// ---- 呼び出しの読み取り ----
+
+type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+
+type Request = {
+  readonly op: string;
+  readonly target: string;
+  readonly method: Method;
+  /** `<o>/<r>`。{owner}/{repo} なら example/repo */
+  readonly repo: string;
+  /** パスから取った値（ブランチ・ログイン名など） */
+  readonly value: string;
+  readonly query: URLSearchParams;
+  readonly include: boolean;
+  /** -f・-F の欄（GraphQL） */
+  readonly fields: ReadonlyMap<string, string>;
+};
+
+/** `repos/<o>/<r>` の後のパスと、操作の名前。1 つ目の括弧が target */
+const ROUTES: readonly (readonly [Method, RegExp, string])[] = [
+  ["GET", /^$/, "repo view"],
+  ["GET", /^\/issues$/, "issue list"],
+  ["POST", /^\/issues$/, "issue create"],
+  ["GET", /^\/issues\/(\d+)$/, "issue view"],
+  ["PATCH", /^\/issues\/(\d+)$/, "issue close"],
+  ["POST", /^\/issues\/(\d+)\/comments$/, "issue comment"],
+  ["POST", /^\/issues\/(\d+)\/labels$/, "issue edit"],
+  ["DELETE", /^\/issues\/(\d+)\/labels\/([^/]+)$/, "issue unlabel"],
+  ["GET", /^\/issues\/(\d+)\/timeline$/, "timeline"],
+  ["GET", /^\/labels$/, "label list"],
+  ["POST", /^\/labels$/, "label create"],
+  ["PATCH", /^\/labels\/([^/]+)$/, "label edit"],
+  ["GET", /^\/pulls$/, "pr list"],
+  ["POST", /^\/pulls$/, "pr create"],
+  ["GET", /^\/pulls\/(\d+)$/, "pr view"],
+  ["GET", /^\/pulls\/(\d+)\/reviews$/, "pr reviews"],
+  ["PUT", /^\/pulls\/(\d+)\/merge$/, "pr merge"],
+  ["GET", /^\/commits\/([0-9a-f]+)\/check-runs$/, "pr checks"],
+  ["GET", /^\/commits\/([0-9a-f]+)\/status$/, "pr status"],
+  ["GET", /^\/commits\/([0-9a-f]+)\/pulls$/, "commit pulls"],
+  ["GET", /^\/actions\/runs$/, "run list"],
+  ["GET", /^\/actions\/workflows\/(\d+)$/, "workflow view"],
+  ["GET", /^\/branches\/(.+)$/, "branch"],
+  ["GET", /^\/rules\/branches\/(.+)$/, "branch rules"],
+  ["GET", /^\/collaborators\/([^/]+)\/permission$/, "permission"],
+  ["GET", /^\/security-advisories\/([^/]+)$/, "advisory"],
+  ["GET", /^\/dependabot\/alerts$/, "alerts"],
+  ["GET", /^\/dependabot\/alerts\/(\d+)$/, "alert"],
+];
+
+/** PR の番号への操作は、Issue と同じパスでも pr の名前にする */
+const PULL_REQUEST_OPS: Readonly<Record<string, string>> = {
+  "issue comment": "pr comment",
+  "issue edit": "pr edit",
+};
+
+/** 引数を読む。対応していなければ null（呼び出しを記録してから止まる） */
+function parseRequest(state: FakeGhState, args: readonly string[]): Request | null {
+  if (args[0] !== "api") return null;
+  let endpoint: string | undefined;
+  let method: string | undefined;
+  let include = false;
+  const fields = new Map<string, string>();
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg === "--include") include = true;
+    else if (arg === "--paginate") continue;
+    else if (arg === "--method") method = args[++i];
+    else if (arg === "--input") {
+      if (args[++i] !== "-") return null;
+    } else if (arg === "--jq" || arg === "--hostname") i++;
+    else if (arg === "-f" || arg === "-F") {
+      const [key = "", ...value] = (args[++i] ?? "").split("=");
+      fields.set(key, value.join("="));
+    } else if (arg.startsWith("-") || endpoint !== undefined) return null;
+    else endpoint = arg;
+  }
+  const [path = "", search = ""] = (endpoint ?? "").split("?");
+  const common = {
+    method: (method ?? "GET") as Method,
+    repo: "example/repo",
+    value: "",
+    query: new URLSearchParams(search),
+    include,
+    fields,
+  };
+  if (path === "graphql") {
+    const query = fields.get("query") ?? "";
+    const history = query.includes("userContentEdits") && !/\bmutation\b/.test(query);
+    const op = !history
+      ? "graphql"
+      : query.includes("comments(")
+        ? "comment history"
+        : "issue history";
+    return { ...common, op, target: fields.get("number") ?? "" };
+  }
+  if (path === "user" && common.method === "GET") return { ...common, op: "user", target: "" };
+  const own = /^repos\/([^/]+\/[^/]+)(.*)$/.exec(path);
+  if (own === null) return null;
+  const repo = own[1] === "{owner}/{repo}" ? "example/repo" : (own[1] ?? "");
+  for (const [routeMethod, pattern, op] of ROUTES) {
+    const match = routeMethod === common.method ? pattern.exec(own[2] ?? "") : null;
+    if (match === null) continue;
+    const target = decodeURIComponent(match[1] ?? "");
+    const isPull = (state.pullRequests ?? []).some((p) =>
+      p.url.endsWith(`/${repo}/pull/${target}`),
+    );
+    return {
+      ...common,
+      op: isPull ? (PULL_REQUEST_OPS[op] ?? op) : op,
+      target,
+      repo,
+      value: decodeURIComponent(match[2] ?? ""),
+    };
+  }
+  return null;
+}
+
+// ---- 応答 ----
+
+function print(value: unknown): undefined {
+  process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+/** 一覧の 1 ページを返す。wrap があれば、total_count のあるオブジェクトに包む */
+function printPage(
+  request: Request,
+  all: readonly unknown[],
+  wrap?: (items: readonly unknown[]) => unknown,
+): undefined {
+  const perPage = Number(request.query.get("per_page") ?? "30");
+  const page = Number(request.query.get("page") ?? "1");
+  const items = all.slice((page - 1) * perPage, page * perPage);
+  if (request.include) {
+    const next = `<https://api.github.com/repositories/1/x?per_page=${perPage}&page=${page + 1}>; rel="next"`;
+    const more = page * perPage < all.length;
+    process.stdout.write(
+      `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n${more ? `Link: ${next}\r\n` : ""}\r\n`,
+    );
+  }
+  print(wrap === undefined ? items : wrap(items));
+}
+
+function findPullRequest(state: FakeGhState, request: Request): FakeGhPullRequest {
+  return (
+    (state.pullRequests ?? []).find((p) =>
+      p.url.endsWith(`/${request.repo}/pull/${request.target}`),
+    ) ?? reject(404, "Not Found")
   );
 }
 
-/** gh api（graphql と collaborators の権限だけ） */
-/**
- * gh を使う人。環境変数 OKLOOM_FAKE_GH_VIEWER があればそれ（チームの試験で、同じ状態を共有する clone ごとに
- * 別の人にする）、なければ状態の viewer、既定は maintainer
- */
-function viewerOf(state: FakeGhState): string {
-  return process.env.OKLOOM_FAKE_GH_VIEWER ?? state.viewer ?? "maintainer";
+/** head がこのコミットの PR（偽の CI を返す相手） */
+function pullRequestAt(state: FakeGhState, commit: string): FakeGhPullRequest | undefined {
+  return (state.pullRequests ?? []).find(
+    (p) => (p.state ?? "OPEN") === "OPEN" && remoteRef(p.head) === commit,
+  );
 }
 
-function handleApi(state: FakeGhState, args: readonly string[]): void {
-  if (args[0] === "--paginate") {
-    const [, endpoint, ...rest] = args;
-    const list = /^repos\/[^/]+\/[^/]+\/dependabot\/alerts\?state=open&per_page=100$/.exec(
-      endpoint ?? "",
-    );
-    if (list === null || rest.join(" ") !== "--jq .[]") {
-      fail(`対応していない gh api です: ${args.join(" ")}`);
+function requireLabels(state: FakeGhState, labels: readonly string[]): void {
+  for (const label of labels) {
+    if (!state.labels.some((l) => l.name === label)) {
+      reject(422, `could not add label: '${label}' not found`);
     }
-    dependabotReadable(state);
-    for (const alert of state.dependabotAlerts ?? []) {
-      if (alert.state === "open") process.stdout.write(`${JSON.stringify(alert)}\n`);
-    }
-    return;
   }
-  const [endpoint, ...rest] = args;
-  // gh でログインしている人（状態の viewer）
-  if (endpoint === "user") {
-    if (rest.join(" ") !== "--jq .login") fail(`対応していない gh api です: ${args.join(" ")}`);
-    process.stdout.write(`${viewerOf(state)}\n`);
-    return;
-  }
-  const dependabot = /^repos\/[^/]+\/[^/]+\/dependabot\/alerts\/(\d+)$/.exec(endpoint ?? "");
-  if (dependabot !== null) {
-    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
-    dependabotReadable(state);
-    const found = (state.dependabotAlerts ?? []).find((a) => String(a.number) === dependabot[1]);
-    if (found === undefined) {
-      process.stdout.write(`{"message":"Not Found","status":"404"}`);
-      process.stderr.write("gh: Not Found (HTTP 404)\n");
-      process.exit(1);
+}
+
+const labelsJson = (labels: readonly string[]): unknown[] =>
+  labels.map((name) => ({ id: 1, node_id: `LA_${name}`, name, color: "", description: "" }));
+
+function issueJson(issue: FakeGhIssue): unknown {
+  return {
+    number: issue.number,
+    title: issue.title,
+    body: issue.body,
+    state: (issue.state ?? "OPEN").toLowerCase(),
+    html_url: `https://github.com/example/repo/issues/${issue.number}`,
+    user: userJson(issue.author === undefined ? "maintainer" : issue.author),
+    labels: labelsJson(issue.labels),
+  };
+}
+
+/** PR 1 件。detail なら、本物と同じく 1 件の読み取りにだけあるもの（マージできるか）を足し、head を origin から読む */
+function pullRequestJson(state: FakeGhState, pr: FakeGhPullRequest, detail: boolean): unknown {
+  const prState = pr.state ?? "OPEN";
+  const open = prState === "OPEN";
+  // origin の git を読むのは、開いている PR の 1 件の読み取りだけ（指標のテストは origin を持たない）
+  const head = detail && open ? remoteRef(pr.head) : (pr.mergedHeadCommit ?? pr.headCommit);
+  const conflict = detail && open && mergedTree(remoteRef(pr.base), head) === null;
+  // 必須チェックに、まだ現れないか通っていないものがあれば、本物と同じく blocked になる
+  const required = [...(state.requiredChecks ?? []), ...(state.rulesetChecks ?? [])];
+  const passed = visibleChecks(state, pr)
+    .filter((check) => (pr.views ?? 0) > (check.pendingViews ?? 0))
+    .filter((check) => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(check.conclusion))
+    .map((check) => check.name);
+  const blocked = required.some((name) => !passed.includes(name));
+  const mergeable_state = !open ? "unknown" : conflict ? "dirty" : blocked ? "blocked" : "clean";
+  return {
+    number: pr.number,
+    html_url: pr.url,
+    title: pr.title,
+    body: pr.body,
+    state: open ? "open" : "closed",
+    draft: false,
+    created_at: pr.createdAt ?? "2026-01-01T00:00:00Z",
+    merged_at: pr.mergedAt ?? (prState === "MERGED" ? "2026-01-01T00:00:00Z" : null),
+    closed_at: pr.closedAt ?? null,
+    // 本物と同じく、マージする前は試しのマージのコミットが入る
+    merge_commit_sha: pr.mergeCommit ?? (open ? "e".repeat(40) : null),
+    labels: labelsJson(pr.labels ?? []),
+    head: {
+      ref: pr.head,
+      sha: head,
+      repo: pr.fromFork === true ? { id: 2, fork: true } : { id: 1, fork: false },
+    },
+    base: { ref: pr.base, repo: { id: 1, fork: false } },
+    ...(detail ? { mergeable_state } : {}),
+  };
+}
+
+const ACTIVITY_EVENTS = {
+  MergedEvent: "merged",
+  ClosedEvent: "closed",
+  ReopenedEvent: "reopened",
+  LabeledEvent: "labeled",
+  UnlabeledEvent: "unlabeled",
+  PullRequestReview: "reviewed",
+} as const;
+
+/** PR の操作を、本物の timeline と同じ形にする */
+function timelineOf(pr: FakeGhPullRequest): unknown[] {
+  // 本物の timeline には、ほかの種類の出来事も混ざる
+  const committed = { event: "committed", node_id: `C_${pr.number}`, sha: pr.headCommit };
+  const events = (pr.activity ?? []).map((a, index) => {
+    const event = ACTIVITY_EVENTS[a.kind];
+    const base = { event, node_id: a.id ?? `PRA_${pr.number}_${index + 1}` };
+    if (a.kind === "PullRequestReview") {
+      const state = (a.state ?? "").toLowerCase();
+      return { ...base, submitted_at: a.at, state, user: userJson(a.actor), body: "" };
     }
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    return;
-  }
-  if (endpoint === "graphql") {
-    const fields = new Map<string, string>();
-    for (let i = 0; i < rest.length; i += 2) {
-      if (rest[i] !== "-f" && rest[i] !== "-F") fail(`gh api graphql の引数が違います: ${rest[i]}`);
-      const [key = "", ...value] = (rest[i + 1] ?? "").split("=");
-      fields.set(key, value.join("="));
+    return {
+      ...base,
+      created_at: a.at,
+      actor: userJson(a.actor),
+      commit_id: a.commit ?? null,
+      ...(a.label === undefined ? {} : { label: { name: a.label } }),
+    };
+  });
+  return [committed, ...events];
+}
+
+/** ワークフローの名前ごとの ID（状態の ci に出てくる順） */
+function workflowNames(state: FakeGhState): string[] {
+  return [
+    ...new Set((state.ci ?? []).flatMap((c) => (c.workflow === undefined ? [] : [c.workflow]))),
+  ];
+}
+
+function nextNumber(state: FakeGhState): number {
+  const numbers = [...state.issues, ...(state.pullRequests ?? [])].map((i) => i.number);
+  return Math.max(0, ...numbers) + 1;
+}
+
+function respond(state: FakeGhState, request: Request): unknown {
+  const { op, target, repo, query } = request;
+  // 書き込みの中身は標準入力の JSON か、本物と同じ -f の欄（`labels[]=名前` は一覧）で渡される
+  const input = (): Record<string, unknown> =>
+    request.fields.size === 0
+      ? JSON.parse(readFileSync(0, "utf8"))
+      : Object.fromEntries(
+          [...request.fields].map(([key, value]) =>
+            key.endsWith("[]") ? [key.slice(0, -2), [value]] : [key, value],
+          ),
+        );
+  const now = new Date().toISOString();
+  switch (op) {
+    case "graphql":
+      return reject(403, GRAPHQL_DENIED);
+    case "issue history":
+    case "comment history": {
+      if (state.denyHistory === true) reject(403, GRAPHQL_DENIED);
+      const issue = findIssue(state, target);
+      const found = op === "issue history" ? issueHistory(issue) : commentHistory(state, issue);
+      return print({ data: { repository: { issue: found } } });
     }
-    const query = fields.get("query") ?? "";
-    if (query.includes("CommitPullRequests")) {
-      const objects = [...query.matchAll(/(c\d+): object\(oid: "([0-9a-f]+)"\)/g)].map(
-        ([, alias = "", oid = ""]) => {
-          const merged = (state.pullRequests ?? []).find((pr) => pr.mergeCommit === oid);
-          const number = state.commitPullRequests?.[oid] ?? merged?.number;
-          const nodes =
-            number === undefined ? [] : [{ number, state: "MERGED", baseRefName: "main" }];
-          return [alias, { associatedPullRequests: { nodes } }] as const;
-        },
-      );
-      process.stdout.write(
-        `${JSON.stringify({ data: { repository: Object.fromEntries(objects) } })}\n`,
-      );
+    case "user":
+      process.stdout.write(`${viewerOf(state)}\n`);
       return;
-    }
-    if (query.includes("PullRequestActivity")) {
-      // 本物と同じく、PR ごとの別名（p0: repository(owner: "o", name: "n") { pullRequest(number: N) …）で返す
-      const data: Record<string, unknown> = {};
-      const aliases =
-        /(p\d+): repository\(owner: "[^"]*", name: "[^"]*"\) \{ pullRequest\(number: (\d+)\)/g;
-      const errors: { type: string; path: string[]; message: string }[] = [];
-      for (const [, alias = "", number] of query.matchAll(aliases)) {
-        const pr = (state.pullRequests ?? []).find((p) => String(p.number) === number);
-        if (pr === undefined) {
-          data[alias] = { pullRequest: null };
-          errors.push({
-            type: "NOT_FOUND",
-            path: [alias, "pullRequest"],
-            message: `Could not resolve to a PullRequest with the number of ${number}.`,
-          });
-          continue;
-        }
-        const nodes = (pr.activity ?? []).slice(-100).map((a, index) => {
-          const base = { __typename: a.kind, id: a.id ?? `PRA_${pr.number}_${index + 1}` };
-          if (a.kind === "PullRequestReview") {
-            return { ...base, submittedAt: a.at, state: a.state ?? "", author: actorJson(a.actor) };
-          }
-          return {
-            ...base,
-            createdAt: a.at,
-            actor: actorJson(a.actor),
-            ...(a.label === undefined ? {} : { label: { name: a.label } }),
-            ...(a.commit === undefined ? {} : { commit: { oid: a.commit } }),
-          };
-        });
-        data[alias] = { pullRequest: { timelineItems: { nodes } } };
+    case "repo view": {
+      const listed = (state.repositories ?? []).find((r) => r.full_name === repo);
+      if (listed !== undefined) {
+        return print({ html_url: `https://github.com/${repo}`, ...listed });
       }
-      // 本物の gh と同じく、エラーがあっても答えを出し、エラーを stderr に書いて 1 で終わる
-      process.stdout.write(
-        `${JSON.stringify(errors.length === 0 ? { data } : { data, errors })}\n`,
-      );
-      if (errors.length > 0) {
-        process.stderr.write(`gh: ${errors.map((e) => e.message).join("\n")}\n`);
-        process.exit(1);
-      }
-      return;
+      if (repo !== "example/repo") reject(404, "Not Found");
+      return print({
+        full_name: repo,
+        html_url: `https://github.com/${repo}`,
+        default_branch: state.defaultBranch ?? "main",
+        private: false,
+      });
     }
-    if (query.includes("LabeledEvent")) {
-      const issue = findIssue(state, fields.get("number"));
-      const nodes = (issue.labelEvents ?? []).slice(-100).map((event) => ({
-        createdAt: event.createdAt,
-        label: { name: event.label },
-        actor: actorJson(event.actor),
-      }));
-      process.stdout.write(
-        `${JSON.stringify({ data: { repository: { issue: { timelineItems: { nodes } } } } })}\n`,
-      );
-      return;
-    }
-    if (query.includes("comments(")) {
-      handleComments(state, findIssue(state, fields.get("number")));
-      return;
-    }
-    if (!query.includes("userContentEdits")) {
-      fail("gh api graphql は Issue の書き手とコメントの問い合わせだけに対応しています");
-    }
-    const issue = findIssue(state, fields.get("number"));
-    const edits = (issue.bodyEditors ?? []).map((editor) => ({ editor: actorJson(editor) }));
-    const renames = (issue.titleEditors ?? []).map((actor) => ({ actor: actorJson(actor) }));
-    process.stdout.write(
-      `${JSON.stringify({
-        data: {
-          repository: {
-            issue: {
-              number: issue.number,
-              title: issue.title,
-              body: issue.body,
-              url: `https://github.com/example/repo/issues/${issue.number}`,
-              state: issue.state ?? "OPEN",
-              labels: {
-                totalCount: issue.labels.length,
-                nodes: issue.labels.slice(0, 100).map((name) => ({ name })),
-              },
-              author: actorJson(issue.author === undefined ? "maintainer" : issue.author),
-              userContentEdits: { totalCount: edits.length, nodes: edits },
-              timelineItems: { totalCount: renames.length, nodes: renames },
-            },
+    case "issue list": {
+      const wanted = (query.get("labels") ?? "").split(",").filter(Boolean);
+      const assignee = query.get("assignee");
+      const all = query.get("state") === "all";
+      const issues = state.issues
+        .filter((issue) => all || (issue.state ?? "OPEN") === "OPEN")
+        .filter((issue) => wanted.every((label) => issue.labels.includes(label)))
+        .filter((issue) => assignee === null || (issue.assignees ?? []).includes(assignee))
+        .map((issue) => ({ number: issue.number, json: issueJson(issue) }));
+      const pulls = (state.pullRequests ?? [])
+        .filter((pr) => pr.repo === undefined && assignee === null)
+        .filter((pr) => all || (pr.state ?? "OPEN") === "OPEN")
+        .filter((pr) => wanted.every((label) => (pr.labels ?? []).includes(label)))
+        .map((pr) => ({
+          number: pr.number,
+          json: {
+            number: pr.number,
+            title: pr.title,
+            body: pr.body,
+            state: (pr.state ?? "OPEN") === "OPEN" ? "open" : "closed",
+            html_url: pr.url,
+            labels: labelsJson(pr.labels ?? []),
+            pull_request: { html_url: pr.url },
           },
-        },
-      })}\n`,
-    );
-    return;
-  }
-  const branch = /^repos\/[^/]+\/[^/]+\/(rules\/)?branches\/([^?]+)(?:\?.*)?$/.exec(endpoint ?? "");
-  if (branch !== null) {
-    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
-    const name = decodeURIComponent(branch[2] ?? "");
-    if (branch[1] !== undefined) {
-      const checks = state.rulesetChecks ?? [];
-      const rules =
-        checks.length === 0
-          ? []
-          : [
-              {
-                type: "required_status_checks",
-                ruleset_id: 1,
-                parameters: {
-                  required_status_checks: checks.map((context) => ({ context })),
-                  strict_required_status_checks_policy: false,
-                },
-              },
-            ];
-      process.stdout.write(`${JSON.stringify(rules)}\n`);
+        }));
+      return printPage(
+        request,
+        [...issues, ...pulls].sort((a, b) => b.number - a.number).map(({ json }) => json),
+      );
+    }
+    case "issue view":
+      return print(issueJson(findIssue(state, target)));
+    case "issue create": {
+      const {
+        title,
+        body,
+        labels = [],
+      } = input() as { [key: string]: unknown } & {
+        labels?: string[];
+      };
+      requireLabels(state, labels);
+      const actor = viewerOf(state);
+      const issue: FakeGhIssue = {
+        number: nextNumber(state),
+        title: String(title),
+        body: String(body),
+        labels,
+        labelEvents: labels.map((label) => ({ label, actor, createdAt: now })),
+      };
+      state.issues.push(issue);
+      return print(issueJson(issue));
+    }
+    case "issue close": {
+      const { state: next, state_reason } = input();
+      if (next !== "closed" || state_reason !== "completed") {
+        fail("issue close は state=closed・state_reason=completed で呼んでください");
+      }
+      const issue = findIssue(state, target);
+      issue.state = "CLOSED";
+      return print(issueJson(issue));
+    }
+    case "issue comment": {
+      const issue = findIssue(state, target);
+      const at = (issue.comments ?? []).map(
+        (_, i) => issue.commentedAt?.[i] ?? "2026-01-01T00:00:00Z",
+      );
+      issue.comments = [...(issue.comments ?? []), String(input().body)];
+      issue.commentedAt = [...at, now];
+      return print({ id: 1 });
+    }
+    case "pr comment": {
+      const pr = findPullRequest(state, request);
+      pr.comments = [...(pr.comments ?? []), String(input().body)];
+      return print({ id: 1 });
+    }
+    case "issue edit": {
+      const issue = findIssue(state, target);
+      const added = input().labels as string[];
+      requireLabels(state, added);
+      const actor = viewerOf(state);
+      for (const label of added.filter((l) => !issue.labels.includes(l))) {
+        issue.labels.push(label);
+        issue.labelEvents = [...(issue.labelEvents ?? []), { label, actor, createdAt: now }];
+      }
+      return print(labelsJson(issue.labels));
+    }
+    case "pr edit": {
+      const pr = findPullRequest(state, request);
+      const added = input().labels as string[];
+      requireLabels(state, added);
+      const actor = viewerOf(state);
+      const fresh = added.filter((l) => !(pr.labels ?? []).includes(l));
+      const labels = [...(pr.labels ?? []), ...fresh];
+      const activity = [
+        ...(pr.activity ?? []),
+        ...fresh.map((label) => ({ kind: "LabeledEvent" as const, actor, at: now, label })),
+      ];
+      state.pullRequests = (state.pullRequests ?? []).map((p) =>
+        p === pr ? { ...p, labels, activity } : p,
+      );
+      return print(labelsJson(labels));
+    }
+    case "issue unlabel": {
+      const issue = findIssue(state, target);
+      if (!issue.labels.includes(request.value)) reject(404, "Label does not exist");
+      issue.labels = issue.labels.filter((label) => label !== request.value);
+      return print(labelsJson(issue.labels));
+    }
+    case "timeline": {
+      const issue = state.issues.find((i) => String(i.number) === target);
+      if (issue === undefined) {
+        return printPage(request, timelineOf(findPullRequest(state, request)));
+      }
+      const events = (issue.labelEvents ?? []).map((event) => ({
+        event: "labeled",
+        created_at: event.createdAt,
+        label: { name: event.label },
+        actor: userJson(event.actor),
+      }));
+      return printPage(request, [{ event: "subscribed", created_at: now }, ...events]);
+    }
+    case "label list": {
+      printPage(
+        request,
+        state.labels.map((label) => ({ color: "", description: "", ...label })),
+      );
+      state.labels.push(...(state.labelsAfterList ?? []));
+      delete state.labelsAfterList;
       return;
     }
-    if (state.branchUnreadable === true) {
-      process.stdout.write(`{"message":"Resource not accessible by integration","status":"403"}`);
-      process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n");
-      process.exit(1);
+    case "label create": {
+      const { name, color, description } = input() as FakeGhState["labels"][number];
+      // 本物と同じく、大文字と小文字だけ違う名前は同じラベルとみなす
+      if (state.labels.some((l) => l.name.toLowerCase() === name.toLowerCase())) {
+        reject(422, "Validation Failed", [
+          { resource: "Label", code: "already_exists", field: "name" },
+        ]);
+      }
+      const label = { name, color: color ?? "", description: description ?? "" };
+      state.labels.push(label);
+      return print(label);
     }
-    const contexts = state.requiredChecks ?? [];
-    process.stdout.write(
-      `${JSON.stringify({
-        name,
+    case "label edit": {
+      const label =
+        state.labels.find((l) => l.name.toLowerCase() === target.toLowerCase()) ??
+        reject(404, "Not Found");
+      const { color, description } = input() as FakeGhState["labels"][number];
+      Object.assign(label, { color, description });
+      return print(label);
+    }
+    case "pr list": {
+      const closed = query.get("state") === "closed";
+      const base = query.get("base");
+      const found = (state.pullRequests ?? [])
+        .filter((pr) => ((pr.state ?? "OPEN") === "OPEN") !== closed)
+        .filter((pr) => base === null || pr.base === base)
+        .sort((a, b) => b.number - a.number);
+      return printPage(
+        request,
+        found.map((pr) => pullRequestJson(state, pr, false)),
+      );
+    }
+    case "pr create": {
+      const { title, body, head, base } = input() as Record<string, string>;
+      const fork = (state.repositories ?? []).find((r) => r.full_name === repo);
+      if (fork === undefined && repo !== "example/repo") {
+        fail(`PR を作るリポジトリが状態の repositories にありません: ${repo}`);
+      }
+      // 本物と同じく、head のブランチがリモートになければ PR を作れない
+      const remote = spawnSync(
+        "git",
+        ["ls-remote", "--exit-code", fork?.clone_url ?? "origin", `refs/heads/${head}`],
+        { encoding: "utf8" },
+      );
+      if (remote.status !== 0) {
+        reject(422, "Validation Failed", [
+          { resource: "PullRequest", field: "head", code: "invalid" },
+        ]);
+      }
+      const number = nextNumber(state);
+      const pr: FakeGhPullRequest = {
+        ...(fork === undefined ? {} : { repo }),
+        number,
+        base: base ?? "",
+        head: head ?? "",
+        title: title ?? "",
+        body: body ?? "",
+        headCommit: remote.stdout.split("\t")[0] ?? "",
+        labels: [],
+        url: `https://github.com/${repo}/pull/${number}`,
+        createdAt: now,
+        activity: [],
+      };
+      state.pullRequests = [...(state.pullRequests ?? []), pr];
+      return print(pullRequestJson(state, pr, false));
+    }
+    case "pr view": {
+      const pr = findPullRequest(state, request);
+      pr.views = (pr.views ?? 0) + 1;
+      return print(pullRequestJson(state, pr, true));
+    }
+    case "pr reviews":
+      return printPage(
+        request,
+        (findPullRequest(state, request).reviews ?? []).map((review, index) => ({
+          node_id: `PRR_${index + 1}`,
+          user: userJson(review.author),
+          body: review.body,
+          state: review.state,
+          submitted_at: "2026-01-01T00:00:00Z",
+        })),
+      );
+    case "pr checks": {
+      const pr = pullRequestAt(state, target);
+      const checks = (pr === undefined ? [] : visibleChecks(state, pr)).map((check) => {
+        const pending = (pr?.views ?? 0) <= (check.pendingViews ?? 0);
+        return {
+          name: check.name,
+          status: pending ? "in_progress" : "completed",
+          conclusion: pending ? null : check.conclusion.toLowerCase(),
+        };
+      });
+      return printPage(request, checks, (items) => ({
+        total_count: checks.length,
+        check_runs: items,
+      }));
+    }
+    case "pr status":
+      return printPage(request, [], (items) => ({
+        state: "pending",
+        total_count: 0,
+        statuses: items,
+      }));
+    case "commit pulls": {
+      const merged = (state.pullRequests ?? []).find((pr) => pr.mergeCommit === target);
+      const number = state.commitPullRequests?.[target] ?? merged?.number;
+      const found =
+        number === undefined
+          ? []
+          : [{ number, state: "closed", merged_at: now, base: { ref: merged?.base ?? "main" } }];
+      return printPage(request, found);
+    }
+    case "run list": {
+      // head がこのコミットの、開いている PR の CI を返す
+      const commit = query.get("head_sha") ?? "";
+      const pr = pullRequestAt(state, commit);
+      const groups = new Map<string, FakeGhCheck[]>();
+      for (const check of pr === undefined ? [] : visibleChecks(state, pr)) {
+        if (check.workflow === undefined) continue;
+        const key = JSON.stringify([check.workflow, check.event ?? "pull_request"]);
+        groups.set(key, [...(groups.get(key) ?? []), check]);
+      }
+      const runs = [...groups].map(([key, checks]) => {
+        const [workflow, event] = JSON.parse(key) as [string, string];
+        const pending = checks.some((check) => (pr?.views ?? 0) <= (check.pendingViews ?? 0));
+        const failed = checks.some((check) => check.conclusion === "FAILURE");
+        return {
+          // 本物では、実行の name がワークフローの名前と違うことがある
+          name: `${workflow} の実行`,
+          workflow_id: workflowNames(state).indexOf(workflow) + 1,
+          event,
+          head_sha: commit,
+          status: pending ? "in_progress" : "completed",
+          conclusion: pending ? null : failed ? "failure" : "success",
+        };
+      });
+      return printPage(request, runs, (items) => ({
+        total_count: runs.length,
+        workflow_runs: items,
+      }));
+    }
+    case "workflow view":
+      return print({
+        id: Number(target),
+        name: workflowNames(state)[Number(target) - 1] ?? reject(404, "Not Found"),
+      });
+    case "branch": {
+      if (state.branchUnreadable === true) reject(403, "Resource not accessible by integration");
+      const contexts = state.requiredChecks ?? [];
+      return print({
+        name: target,
         protected: contexts.length > 0,
         protection: {
           enabled: contexts.length > 0,
@@ -635,508 +1015,187 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
             checks: contexts.map((context) => ({ context, app_id: null })),
           },
         },
-      })}\n`,
-    );
-    return;
-  }
-  const advisory = /^repos\/[^/]+\/[^/]+\/security-advisories\/([^/]+)$/.exec(endpoint ?? "");
-  if (advisory !== null) {
-    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
-    const found = (state.advisories ?? []).find((a) => a.ghsa_id === advisory[1]);
-    if (found === undefined) {
-      process.stdout.write(`{"message":"Not Found","status":"404"}`);
-      process.stderr.write("gh: Not Found (HTTP 404)\n");
-      process.exit(1);
+      });
     }
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    return;
-  }
-  const repository = /^repos\/([^/]+\/[^/]+)$/.exec(endpoint ?? "");
-  if (repository !== null) {
-    const forHost = rest.length === 2 && rest[0] === "--hostname";
-    if (rest.length > 0 && !forHost) fail(`対応していない gh api です: ${args.join(" ")}`);
-    const found = (state.repositories ?? []).find((r) => r.full_name === repository[1]);
-    if (found === undefined) {
-      process.stdout.write(`{"message":"Not Found","status":"404"}`);
-      process.stderr.write("gh: Not Found (HTTP 404)\n");
-      process.exit(1);
+    case "branch rules": {
+      const required = (state.rulesetChecks ?? []).map((context) => ({ context }));
+      const parameters = {
+        required_status_checks: required,
+        strict_required_status_checks_policy: false,
+      };
+      return printPage(
+        request,
+        required.length === 0
+          ? []
+          : [{ type: "required_status_checks", ruleset_id: 1, parameters }],
+      );
     }
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    return;
+    case "permission": {
+      const permissions = state.permissions ?? {};
+      const permission =
+        target in permissions ? permissions[target] : target === "maintainer" ? "admin" : "read";
+      if (permission === null || permission === undefined) {
+        return reject(404, `${target} is not a user`);
+      }
+      return print({ permission, role_name: permission, user: { login: target } });
+    }
+    case "advisory":
+      return print(
+        (state.advisories ?? []).find((a) => a.ghsa_id === target) ?? reject(404, "Not Found"),
+      );
+    case "alerts":
+    case "alert": {
+      if (state.dependabotUnreadable === true) {
+        reject(403, "Resource not accessible by integration");
+      }
+      const alerts = state.dependabotAlerts ?? [];
+      if (op === "alert") {
+        return print(alerts.find((a) => String(a.number) === target) ?? reject(404, "Not Found"));
+      }
+      // --paginate と --jq .[] で、1 件 1 行で返す
+      for (const alert of alerts) if (alert.state === "open") print(alert);
+      return;
+    }
+    case "pr merge":
+      return mergePullRequest(state, findPullRequest(state, request), input());
+    default:
+      fail(`対応していない操作です: ${op}`);
   }
-  const match = /^repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/.exec(endpoint ?? "");
-  if (match === null || rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
-  const login = match[1] ?? "";
-  const permissions = state.permissions ?? {};
-  const permission =
-    login in permissions ? permissions[login] : login === "maintainer" ? "admin" : "read";
-  if (permission === null || permission === undefined) {
-    process.stdout.write(`{"message":"${login} is not a user","status":"404"}`);
-    process.stderr.write(`gh: ${login} is not a user (HTTP 404)\n`);
-    process.exit(1);
+}
+
+function mergePullRequest(
+  state: FakeGhState,
+  pr: FakeGhPullRequest,
+  input: Record<string, unknown>,
+): unknown {
+  if (input.merge_method !== "squash") fail("pr merge は merge_method=squash だけに対応しています");
+  if (typeof input.sha !== "string") fail("pr merge に、判定したコミットの sha がありません");
+  if ((pr.state ?? "OPEN") !== "OPEN") reject(405, "Pull Request is not mergeable");
+  const head = remoteRef(pr.head);
+  if (input.sha !== head) {
+    reject(409, "Head branch was modified. Review and try the merge again.");
   }
-  process.stdout.write(
-    `${JSON.stringify({ permission, role_name: permission, user: { login } })}\n`,
-  );
+  if (state.raceBeforeMerge !== undefined) {
+    const moved = remoteGit(["update-ref", `refs/heads/${pr.base}`, state.raceBeforeMerge]);
+    if (moved.status !== 0) fail("raceBeforeMerge のコミットにベースを進められません");
+    delete state.raceBeforeMerge;
+  }
+  const base = remoteRef(pr.base);
+  const tree = mergedTree(base, head);
+  if (tree === null) return reject(405, "Pull Request is not mergeable");
+  const message = `${pr.title} (#${pr.number})\n\n${String(input.commit_message)}`;
+  const commit = remoteGit(["commit-tree", tree, "-p", base, "-m", message]);
+  if (commit.status !== 0) fail("squash のコミットを作れません");
+  if (remoteGit(["update-ref", `refs/heads/${pr.base}`, commit.stdout, base]).status !== 0) {
+    reject(405, "Base branch was modified. Review and try the merge again.");
+  }
+  pr.state = "MERGED";
+  pr.mergeCommit = commit.stdout;
+  pr.mergedHeadCommit = head;
+  pr.mergedAt = new Date().toISOString();
+  pr.closedAt = pr.mergedAt;
+  pr.activity = [
+    ...(pr.activity ?? []),
+    { kind: "MergedEvent", actor: viewerOf(state), at: pr.mergedAt, commit: commit.stdout },
+  ];
+  // GitHub は、既定のブランチへのマージでだけ本文の Closes で Issue を閉じる
+  if (pr.base === (state.defaultBranch ?? "main")) {
+    for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
+      const issue = state.issues.find((i) => String(i.number) === match[1]);
+      if (issue !== undefined) issue.state = "CLOSED";
+    }
+  }
+  const lost = state.loseMergeReply;
+  if (lost === undefined) {
+    return print({ sha: commit.stdout, merged: true, message: "Pull Request successfully merged" });
+  }
+  delete state.loseMergeReply;
+  const { stderr, failNextViews = 0 } = lost;
+  state.failOnce = [
+    ...(state.failOnce ?? []),
+    ...Array.from({ length: failNextViews }, () => ({ on: "pr view", stderr, exitCode: 1 })),
+  ];
+  process.stderr.write(`${stderr}\n`);
+  process.exitCode = 1;
+}
+
+/** 状態の issueEdits のうち、この操作の後に当てる最初の 1 つを当てる */
+function applyIssueEdit(state: FakeGhState, op: string): void {
+  const edit = (state.issueEdits ?? []).find((e) => e.on === op);
+  if (edit === undefined) return;
+  state.issueEdits = (state.issueEdits ?? []).filter((e) => e !== edit);
+  const issue =
+    state.issues.find((i) => i.number === edit.issue) ??
+    fail(`書き換える Issue がありません: ${edit.issue}`);
+  if (edit.title !== undefined) {
+    issue.title = edit.title;
+    issue.titleEditors = [...(issue.titleEditors ?? []), edit.editor];
+  }
+  if (edit.body !== undefined) {
+    issue.body = edit.body;
+    issue.bodyEditors = [...(issue.bodyEditors ?? []), edit.editor];
+  }
+  if (edit.close === true) issue.state = "CLOSED";
+  for (const label of edit.addLabels ?? []) {
+    if (!issue.labels.includes(label)) issue.labels.push(label);
+    issue.labelEvents = [
+      ...(issue.labelEvents ?? []),
+      { label, actor: edit.editor, createdAt: new Date().toISOString() },
+    ];
+  }
+  if (edit.reply !== undefined) {
+    const { id, body } = edit.reply;
+    const replies = issue.replies ?? [];
+    const index = replies.findIndex((reply, i) => (reply.id ?? `IC_reply_${i}`) === id);
+    const target = replies[index];
+    if (target === undefined) fail(`書き換えるコメントがありません: ${id}`);
+    if (body === null) {
+      // 消しても、ほかのコメントの既定の ID が変わらないように、ID を書いて残す
+      issue.replies = replies.flatMap((reply, i) =>
+        i === index ? [] : [{ ...reply, id: reply.id ?? `IC_reply_${i}` }],
+      );
+    } else {
+      target.body = body;
+      target.editors = [...(target.editors ?? []), edit.editor];
+    }
+  }
 }
 
 function handle(statePath: string): void {
   const args = process.argv.slice(2);
-  appendFileSync(`${statePath}.calls.jsonl`, `${JSON.stringify({ args, cwd: process.cwd() })}\n`);
-  const state = JSON.parse(readFileSync(statePath, "utf8")) as FakeGhState;
-  const failing = (state.failOnce ?? []).findIndex((f) =>
-    f.args.every((arg, i) => args[i] === arg),
+  const state: FakeGhState = {
+    labels: [],
+    issues: [],
+    ...(JSON.parse(readFileSync(statePath, "utf8")) as Partial<FakeGhState>),
+  };
+  const pulls = (state.pullRequests ?? []).filter((pr) => pr.repo === undefined);
+  const shared = state.issues.find((issue) => pulls.some((pr) => pr.number === issue.number));
+  // 本物では、Issue と PR は 1 つの番号の並びを分け合う
+  if (shared !== undefined) fail(`Issue と PR の番号が重なっています: ${shared.number}`);
+  const request = parseRequest(state, args);
+  const call: FakeGhCall = {
+    args,
+    cwd: process.cwd(),
+    op: request?.op ?? "",
+    target: request?.target ?? "",
+  };
+  appendFileSync(`${statePath}.calls.jsonl`, `${JSON.stringify(call)}\n`);
+  if (["issue", "pr", "repo", "label"].includes(args[0] ?? "")) reject(403, GRAPHQL_DENIED);
+  if (request === null) fail(`対応していないコマンドです: ${args.join(" ")}`);
+  const save = (): void => writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+  const failing = (state.failOnce ?? []).findIndex(
+    (f) => f.on === request.op && (f.target ?? request.target) === request.target,
   );
   if (failing >= 0) {
     const [injected] = (state.failOnce ?? []).splice(failing, 1);
-    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    save();
     process.stderr.write(`${injected?.stderr ?? ""}\n`);
     process.exitCode = injected?.exitCode ?? 1;
     return;
   }
-  const [group, command, ...rest] = args;
-  if (group === "api") {
-    handleApi(state, args.slice(1));
-    return;
-  }
-  if (group === "repo" && command === "view") {
-    const json = rest.indexOf("--json");
-    const field = rest[json + 1];
-    const repo = rest.find((arg, i) => i !== json && i !== json + 1) ?? "example/repo";
-    if (field === "nameWithOwner") {
-      process.stdout.write(`${JSON.stringify({ nameWithOwner: repo })}\n`);
-      return;
-    }
-    if (field === "defaultBranchRef") {
-      const name = state.defaultBranch ?? "main";
-      process.stdout.write(`${JSON.stringify({ defaultBranchRef: { name } })}\n`);
-      return;
-    }
-    if (field === "url") {
-      process.stdout.write(`${JSON.stringify({ url: `https://github.com/${repo}` })}\n`);
-      return;
-    }
-    fail("gh repo view は --json nameWithOwner・defaultBranchRef・url だけに対応しています");
-  }
-  const { positional, named } = options(rest);
-  const one = (name: string): string | undefined => named.get(name)?.at(-1);
-
-  if (group === "issue" && command === "list") {
-    const wanted = named.get("--label") ?? [];
-    // 担当者で絞る。@me は状態の viewer（gh を使う人）
-    const assigneeArg = one("--assignee");
-    const assignee = assigneeArg === "@me" ? viewerOf(state) : (assigneeArg ?? null);
-    const fields = (one("--json") ?? fail("--json がありません")).split(",");
-    const limit = Number(one("--limit") ?? "30");
-    const listState = one("--state") ?? "open";
-    if (listState !== "open" && listState !== "all")
-      fail(`--state ${listState} には対応していません`);
-    const found = state.issues
-      .filter((issue) => listState === "all" || (issue.state ?? "OPEN") === "OPEN")
-      .filter((issue) => wanted.every((label) => issue.labels.includes(label)))
-      .filter((issue) => assignee === null || (issue.assignees ?? []).includes(assignee))
-      .sort((a, b) => b.number - a.number)
-      .slice(0, limit)
-      .map((issue) => {
-        const full: Record<string, unknown> = {
-          number: issue.number,
-          title: issue.title,
-          body: issue.body,
-          state: issue.state ?? "OPEN",
-          url: `https://github.com/example/repo/issues/${issue.number}`,
-          labels: issue.labels.map((name) => ({
-            id: `L_${name}`,
-            name,
-            description: "",
-            color: "",
-          })),
-        };
-        return Object.fromEntries(fields.map((field) => [field, full[field]]));
-      });
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    return;
-  }
-  if (group === "issue" && command === "view") {
-    const field = one("--json");
-    const issue = findIssue(state, positional[0]);
-    if (field === "state") {
-      process.stdout.write(`${JSON.stringify({ state: issue.state ?? "OPEN" })}\n`);
-      return;
-    }
-    if (field !== "labels") fail("gh issue view は --json labels か state だけに対応しています");
-    process.stdout.write(
-      `${JSON.stringify({ labels: issue.labels.map((name) => ({ id: `L_${name}`, name })) })}\n`,
-    );
-    return;
-  }
-  if (group === "run" && command === "list") {
-    const commit = one("--commit") ?? fail("gh run list は --commit だけに対応しています");
-    const fields = (one("--json") ?? fail("--json がありません")).split(",");
-    // head がこのコミットの、開いている PR の CI を返す
-    const pr = (state.pullRequests ?? []).find(
-      (p) => (p.state ?? "OPEN") === "OPEN" && remoteRef(p.head) === commit,
-    );
-    const groups = new Map<string, FakeGhCheck[]>();
-    for (const check of pr === undefined ? [] : visibleChecks(state, pr)) {
-      if (check.workflow === undefined) continue;
-      const key = JSON.stringify([check.workflow, check.event ?? "pull_request"]);
-      groups.set(key, [...(groups.get(key) ?? []), check]);
-    }
-    const runs = [...groups].map(([key, checks]) => {
-      const [workflowName, event] = JSON.parse(key) as [string, string];
-      const pending = checks.some((check) => (pr?.views ?? 0) <= (check.pendingViews ?? 0));
-      const full: Record<string, unknown> = {
-        workflowName,
-        event,
-        headSha: commit,
-        status: pending ? "in_progress" : "completed",
-        conclusion: pending
-          ? ""
-          : checks.some((check) => check.conclusion === "FAILURE")
-            ? "failure"
-            : "success",
-      };
-      return Object.fromEntries(fields.map((field) => [field, full[field]]));
-    });
-    process.stdout.write(`${JSON.stringify(runs)}\n`);
-    return;
-  }
-  if (group === "pr" && command === "view") {
-    const pr = findPullRequest(state, positional[0]);
-    pr.views = (pr.views ?? 0) + 1;
-    const prState = pr.state ?? "OPEN";
-    const fields = (one("--json") ?? fail("--json がありません")).split(",");
-    // origin の git を読むのは、head とマージできるかを聞かれたときだけ（指標のテストは origin を持たない）
-    const needsGit = fields.includes("headRefOid") || fields.includes("mergeStateStatus");
-    const head = needsGit ? remoteRef(pr.head) : "";
-    const mergeable =
-      !needsGit || prState !== "OPEN" || mergedTree(remoteRef(pr.base), head) !== null;
-    const full: Record<string, unknown> = {
-      number: pr.number,
-      url: pr.url,
-      state: prState,
-      createdAt: pr.createdAt ?? "2026-01-01T00:00:00Z",
-      mergedAt: pr.mergedAt ?? null,
-      closedAt: pr.closedAt ?? null,
-      isDraft: false,
-      labels: (pr.labels ?? []).map((name) => ({ id: `L_${name}`, name })),
-      baseRefName: pr.base,
-      headRefOid: prState === "OPEN" ? head : (pr.mergedHeadCommit ?? pr.headCommit),
-      mergeStateStatus: mergeable ? "CLEAN" : "DIRTY",
-      reviewDecision: "",
-      statusCheckRollup: visibleChecks(state, pr).map((check) => {
-        const pending = (pr.views ?? 0) <= (check.pendingViews ?? 0);
-        return {
-          __typename: "CheckRun",
-          name: check.name,
-          status: pending ? "IN_PROGRESS" : "COMPLETED",
-          conclusion: pending ? "" : check.conclusion,
-        };
-      }),
-      mergeCommit: pr.mergeCommit === undefined ? null : { oid: pr.mergeCommit },
-      reviews: (pr.reviews ?? []).map((review) => ({
-        author: { login: review.author },
-        authorAssociation: "NONE",
-        body: review.body,
-        state: review.state,
-        submittedAt: "2026-01-01T00:00:00Z",
-      })),
-    };
-    process.stdout.write(
-      `${JSON.stringify(Object.fromEntries(fields.map((field) => [field, full[field]])))}\n`,
-    );
-  } else if (group === "pr" && command === "edit") {
-    const pr = findPullRequest(state, positional[0]);
-    const added = (named.get("--add-label") ?? []).flatMap((value) => value.split(","));
-    if (added.length === 0) fail("gh pr edit は --add-label だけに対応しています");
-    for (const label of added) {
-      if (!state.labels.some((l) => l.name === label)) {
-        process.stderr.write(`'${label}' not found\n`);
-        process.exit(1);
-      }
-    }
-    const labels = pr.labels ?? [];
-    const at = new Date().toISOString();
-    const actor = viewerOf(state);
-    state.pullRequests = (state.pullRequests ?? []).map((p) =>
-      p === pr
-        ? {
-            ...p,
-            labels: [...labels, ...added.filter((l) => !labels.includes(l))],
-            activity: [
-              ...(p.activity ?? []),
-              ...added
-                .filter((l) => !labels.includes(l))
-                .map((label) => ({ kind: "LabeledEvent" as const, actor, at, label })),
-            ],
-          }
-        : p,
-    );
-  } else if (group === "pr" && command === "comment") {
-    const pr = findPullRequest(state, positional[0]);
-    if (one("--body-file") !== "-") {
-      fail("--body-file - で本文を標準入力から渡してください");
-    }
-    pr.comments = [...(pr.comments ?? []), readFileSync(0, "utf8")];
-  } else if (group === "pr" && command === "merge") {
-    const pr = findPullRequest(state, positional[0]);
-    if (!named.has("--squash")) fail("gh pr merge は --squash だけに対応しています");
-    if (one("--body-file") !== "-") {
-      fail("--body-file - で本文を標準入力から渡してください");
-    }
-    if ((pr.state ?? "OPEN") !== "OPEN") {
-      process.stderr.write(`Pull request #${pr.number} is not open\n`);
-      process.exit(1);
-    }
-    const head = remoteRef(pr.head);
-    const match = one("--match-head-commit");
-    if (match !== undefined && match !== head) {
-      process.stderr.write("GraphQL: Head branch was modified. Review and try the merge again.\n");
-      process.exit(1);
-    }
-    if (state.raceBeforeMerge !== undefined) {
-      const moved = remoteGit(["update-ref", `refs/heads/${pr.base}`, state.raceBeforeMerge]);
-      if (moved.status !== 0) fail("raceBeforeMerge のコミットにベースを進められません");
-      delete state.raceBeforeMerge;
-    }
-    const base = remoteRef(pr.base);
-    const tree = mergedTree(base, head);
-    if (tree === null) {
-      process.stderr.write("GraphQL: Pull Request is not mergeable\n");
-      process.exit(1);
-    }
-    const message = `${pr.title} (#${pr.number})\n\n${readFileSync(0, "utf8")}`;
-    const commit = remoteGit(["commit-tree", tree, "-p", base, "-m", message]);
-    if (commit.status !== 0) fail("squash のコミットを作れません");
-    if (remoteGit(["update-ref", `refs/heads/${pr.base}`, commit.stdout, base]).status !== 0) {
-      process.stderr.write("GraphQL: Base branch was modified. Review and try the merge again.\n");
-      process.exit(1);
-    }
-    pr.state = "MERGED";
-    pr.mergeCommit = commit.stdout;
-    pr.mergedHeadCommit = head;
-    pr.mergedAt = new Date().toISOString();
-    pr.closedAt = pr.mergedAt;
-    pr.activity = [
-      ...(pr.activity ?? []),
-      {
-        kind: "MergedEvent",
-        actor: viewerOf(state),
-        at: pr.mergedAt,
-        commit: commit.stdout,
-      },
-    ];
-    // GitHub は、既定のブランチへのマージでだけ本文の Closes で Issue を閉じる
-    if (pr.base === (state.defaultBranch ?? "main")) {
-      for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
-        const issue = state.issues.find((i) => String(i.number) === match[1]);
-        if (issue !== undefined) issue.state = "CLOSED";
-      }
-    }
-    const lost = state.loseMergeReply;
-    if (lost !== undefined) {
-      delete state.loseMergeReply;
-      const { stderr, failNextViews = 0 } = lost;
-      state.failOnce = [
-        ...(state.failOnce ?? []),
-        ...Array.from({ length: failNextViews }, () => ({
-          args: ["pr", "view"],
-          stderr,
-          exitCode: 1,
-        })),
-      ];
-      process.stderr.write(`${stderr}\n`);
-      process.exitCode = 1;
-    }
-  } else if (group === "issue" && command === "close") {
-    if (one("--reason") !== "completed")
-      fail("gh issue close は --reason completed で呼んでください");
-    findIssue(state, positional[0]).state = "CLOSED";
-  } else if (group === "issue" && command === "create") {
-    const title = one("--title") ?? fail("--title がありません");
-    if (one("--body-file") !== "-") {
-      fail("--body-file - で本文を標準入力から渡してください");
-    }
-    const labels = named.get("--label") ?? [];
-    for (const label of labels) {
-      if (!state.labels.some((l) => l.name === label)) {
-        process.stderr.write(`could not add label: '${label}' not found\n`);
-        process.exit(1);
-      }
-    }
-    const number =
-      Math.max(
-        0,
-        ...state.issues.map((i) => i.number),
-        ...(state.pullRequests ?? []).map((p) => p.number),
-      ) + 1;
-    const createdAt = new Date().toISOString();
-    state.issues.push({
-      number,
-      title,
-      body: readFileSync(0, "utf8"),
-      labels,
-      labelEvents: labels.map((label) => ({
-        label,
-        actor: viewerOf(state),
-        createdAt,
-      })),
-    });
-    process.stdout.write(`https://github.com/example/repo/issues/${number}\n`);
-  } else if (group === "issue" && command === "edit") {
-    const issue = findIssue(state, positional[0]);
-    const split = (name: string): string[] =>
-      (named.get(name) ?? []).flatMap((value) => value.split(",")).filter(Boolean);
-    for (const label of split("--add-label")) {
-      if (!state.labels.some((l) => l.name === label)) {
-        process.stderr.write(`'${label}' not found\n`);
-        process.exit(1);
-      }
-      if (!issue.labels.includes(label)) {
-        issue.labels.push(label);
-        issue.labelEvents = [
-          ...(issue.labelEvents ?? []),
-          { label, actor: viewerOf(state), createdAt: new Date().toISOString() },
-        ];
-      }
-    }
-    const removed = split("--remove-label");
-    issue.labels = issue.labels.filter((label) => !removed.includes(label));
-  } else if (group === "issue" && command === "comment") {
-    const issue = findIssue(state, positional[0]);
-    if (one("--body-file") !== "-") {
-      fail("--body-file - で本文を標準入力から渡してください");
-    }
-    const at = (issue.comments ?? []).map(
-      (_, i) => issue.commentedAt?.[i] ?? "2026-01-01T00:00:00Z",
-    );
-    issue.comments = [...(issue.comments ?? []), readFileSync(0, "utf8")];
-    issue.commentedAt = [...at, new Date().toISOString()];
-  } else if (group === "pr" && command === "list") {
-    if (one("--state") !== "open" || one("--json") !== "headRefName,isCrossRepository") {
-      fail("gh pr list は --state open --json headRefName,isCrossRepository だけに対応しています");
-    }
-    const found = (state.pullRequests ?? [])
-      .filter((pr) => (pr.state ?? "OPEN") === "OPEN")
-      .slice(0, Number(one("--limit") ?? "30"))
-      .map((pr) => ({ headRefName: pr.head, isCrossRepository: pr.fromFork === true }));
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    return;
-  } else if (group === "pr" && command === "create") {
-    const base = one("--base") ?? fail("--base がありません");
-    const head = one("--head") ?? fail("--head がありません");
-    const title = one("--title") ?? fail("--title がありません");
-    if (one("--body-file") !== "-") {
-      fail("--body-file - で本文を標準入力から渡してください");
-    }
-    const labels = named.get("--label") ?? [];
-    for (const label of labels) {
-      if (!state.labels.some((l) => l.name === label)) {
-        process.stderr.write(`could not add label: '${label}' not found\n`);
-        process.exit(1);
-      }
-    }
-    // 本物と同じく、head のブランチがリモートに無ければ PR を作れない。--repo なら、状態の repositories のリポジトリ
-    const repo = one("--repo");
-    const target =
-      repo === undefined
-        ? "origin"
-        : ((state.repositories ?? []).find((r) => r.full_name === repo)?.clone_url ??
-          fail(`--repo のリポジトリが状態の repositories にありません: ${repo}`));
-    const remote = spawnSync("git", ["ls-remote", "--exit-code", target, `refs/heads/${head}`], {
-      encoding: "utf8",
-    });
-    if (remote.status !== 0) {
-      process.stderr.write(`pull request create failed: Head ref must be a branch (${head})\n`);
-      process.exit(1);
-    }
-    const pulls = state.pullRequests ?? [];
-    const number =
-      Math.max(0, ...state.issues.map((i) => i.number), ...pulls.map((p) => p.number)) + 1;
-    const url = `https://github.com/${repo ?? "example/repo"}/pull/${number}`;
-    state.pullRequests = [
-      ...pulls,
-      {
-        ...(repo === undefined ? {} : { repo }),
-        number,
-        base,
-        head,
-        title,
-        body: readFileSync(0, "utf8"),
-        headCommit: remote.stdout.split("\t")[0] ?? "",
-        labels,
-        url,
-        createdAt: new Date().toISOString(),
-        activity: labels.map((label) => ({
-          kind: "LabeledEvent" as const,
-          actor: viewerOf(state),
-          at: new Date().toISOString(),
-          label,
-        })),
-      },
-    ];
-    process.stdout.write(`${url}\n`);
-  } else if (group === "label" && command === "list") {
-    const fields = (one("--json") ?? fail("--json がありません")).split(",");
-    const found = state.labels.slice(0, Number(one("--limit") ?? "30")).map((label) => {
-      const full: Record<string, unknown> = { color: "", description: "", ...label };
-      return Object.fromEntries(fields.map((field) => [field, full[field]]));
-    });
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    if (state.labelsAfterList === undefined) return;
-    state.labels.push(...state.labelsAfterList);
-    delete state.labelsAfterList;
-  } else if (group === "label" && command === "create") {
-    const name = positional[0] ?? fail("ラベルの名前がありません");
-    const existing = state.labels.find((l) => l.name.toLowerCase() === name.toLowerCase());
-    if (existing !== undefined && !named.has("--force")) {
-      process.stderr.write(`label with name "${name}" already exists; use \`--force\` to update\n`);
-      process.exit(1);
-    }
-    const look = { color: one("--color") ?? "", description: one("--description") ?? "" };
-    if (existing === undefined) state.labels.push({ name, ...look });
-    else Object.assign(existing, look);
-  } else {
-    fail(`対応していないコマンドです: ${args.join(" ")}`);
-  }
-  const edit = (state.issueEdits ?? []).find((e) => e.on === `${group} ${command}`);
-  if (edit !== undefined) {
-    state.issueEdits = (state.issueEdits ?? []).filter((e) => e !== edit);
-    const issue = findIssue(state, String(edit.issue));
-    if (edit.title !== undefined) {
-      issue.title = edit.title;
-      issue.titleEditors = [...(issue.titleEditors ?? []), edit.editor];
-    }
-    if (edit.body !== undefined) {
-      issue.body = edit.body;
-      issue.bodyEditors = [...(issue.bodyEditors ?? []), edit.editor];
-    }
-    if (edit.close === true) issue.state = "CLOSED";
-    for (const label of edit.addLabels ?? []) {
-      if (!issue.labels.includes(label)) issue.labels.push(label);
-      issue.labelEvents = [
-        ...(issue.labelEvents ?? []),
-        { label, actor: edit.editor, createdAt: new Date().toISOString() },
-      ];
-    }
-    if (edit.reply !== undefined) {
-      const { id, body } = edit.reply;
-      const replies = issue.replies ?? [];
-      const index = replies.findIndex((reply, i) => (reply.id ?? `IC_reply_${i}`) === id);
-      const target = replies[index];
-      if (target === undefined) fail(`書き換えるコメントがありません: ${id}`);
-      if (body === null) {
-        // 消しても、ほかのコメントの既定の ID が変わらないように、ID を書いて残す
-        issue.replies = replies.flatMap((reply, i) =>
-          i === index ? [] : [{ ...reply, id: reply.id ?? `IC_reply_${i}` }],
-        );
-      } else {
-        target.body = body;
-        target.editors = [...(target.editors ?? []), edit.editor];
-      }
-    }
-  }
-  writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+  respond(state, request);
+  applyIssueEdit(state, request.op);
+  save();
 }
 
 main();

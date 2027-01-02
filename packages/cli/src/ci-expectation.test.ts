@@ -428,6 +428,14 @@ test("そろったか：name: を読めないワークフローが 2 つあれ�
   });
   assert.equal(ciProgress(judged, [], [run("A"), run("A")]).kind, "wait");
   assert.equal(ciProgress(judged, [], [run("A"), run("B")]).kind, "done");
+  // リポジトリにないワークフロー（名前が空）は、現れたものの数に入れず、合否と終わったかだけに使う（#493）
+  assert.equal(ciProgress(judged, [], [run("A"), run("")]).kind, "wait");
+  const named = [run("A"), run("B")];
+  assert.equal(ciProgress(judged, [], [...named, run("")]).kind, "done");
+  const failed = ciProgress(judged, [], [...named, { ...run(""), conclusion: "failure" }]);
+  assert.equal(failed.kind, "fail");
+  const queued = ciProgress(judged, [], [...named, { ...run(""), status: "queued" }]);
+  assert.equal(queued.kind, "wait");
 });
 
 test("判定：ベースにある CI の定義が head になければ、ほかの CI があっても待たずに人に回す（#453）", () => {

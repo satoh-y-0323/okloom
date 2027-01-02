@@ -23,7 +23,7 @@ import { INCIDENT_FIELDS } from "../incident.ts";
 import { readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./cli-run.ts";
 import type { FakeCall, FakeRun, FakeTry } from "./fake-claude.ts";
-import type { FakeGhIssue, FakeGhState } from "./fake-gh.ts";
+import type { FakeGhCall, FakeGhIssue, FakeGhState } from "./fake-gh.ts";
 import { SECRET_PROJECT_FILES } from "./secret-e2e.ts";
 
 export const baseEnv = (() => {
@@ -622,11 +622,12 @@ export function scenario(
       writeFileSync(ghState, JSON.stringify(next));
     },
     issue: (number: number) => state().issues.find((i) => i.number === number),
-    ghCalls: (): string[][] =>
+    /** gh の呼び出し（fake-gh.ts の記録。呼んだ順） */
+    ghCalls: (): FakeGhCall[] =>
       readFileSync(`${ghState}.calls.jsonl`, "utf8")
         .split("\n")
         .filter(Boolean)
-        .map((line) => (JSON.parse(line) as { args: string[] }).args),
+        .map((line) => JSON.parse(line) as FakeGhCall),
     calls: () => callsIn(`${script}.calls.jsonl`),
     /** 会話の続きの起動 */
     resumes: () => callsIn(`${script}.resumes.jsonl`),
